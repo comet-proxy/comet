@@ -24,7 +24,7 @@
 | `COMET_MAX_CONCURRENCY` | `512` | 同时处理的请求数，超过返回 503 |
 | `COMET_HEADER_TIMEOUT` | `120s` | 流式请求等待上游响应头的时间 |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求的超时 |
-| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流式响应空闲超时 |
+| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用） |
 | `COMET_KEEPALIVE` | `25s` | 在 SSE 事件边界发 `: ping`；设为 `0` 关闭 |
 | `COMET_DRAIN_TIMEOUT` | `60s` | 优雅退出时等待在途请求的时间 |
 | `COMET_COOLDOWN_402` | `6h` | 拿不到额度重置日时，402 的冷却时长 |

@@ -262,6 +262,33 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// serveModel answers OpenAI's GET /v1/models/{id} from the merged catalog.
+func (s *server) serveModel(w http.ResponseWriter, r *http.Request, id string) {
+	s.waitCatalog(r)
+	if p := s.cat.rendered.Load(); p != nil {
+		b := *p
+		var m [1]member
+		var found span
+		if scanTop(b, m[:], "data") {
+			forEachElem(b, m[0].value, func(e span) bool {
+				if strValue(b, field(b, e, "id")) == id {
+					found = e
+					return false
+				}
+				return true
+			})
+		}
+		if found.end > found.start {
+			out := b[found.start:found.end]
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			_, _ = w.Write(out)
+			return
+		}
+	}
+	s.writeError(w, epChat, 404, "invalid_request_error", "The model '"+id+"' does not exist")
+}
+
 // waitCatalog waits up to 10s for the first model catalog.
 func (s *server) waitCatalog(r *http.Request) {
 	if s.cat.loaded() || len(s.pool.list()) == 0 {

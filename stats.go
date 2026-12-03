@@ -94,7 +94,7 @@ func (s *server) accountStats() []acctStat {
 	now := s.pool.now()
 	var out []acctStat
 	for _, a := range s.pool.list() {
-		as := acctStat{ID: a.id, Label: a.label, Kind: a.kind.String(), Available: a.available(now, ""),
+		as := acctStat{ID: a.id, Label: *a.label.Load(), Kind: a.kind.String(), Available: a.available(now, ""),
 			OK: a.ok.Load(), Failed: a.failed.Load(), Inflight: a.inflight.Load()}
 		if d := time.Duration(a.coolUntil.Load() - now.UnixNano()); d > 0 {
 			as.CoolSeconds = int(d.Seconds())

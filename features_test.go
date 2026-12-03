@@ -126,7 +126,7 @@ func TestPublicIPAndFetchGuard(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("secret")) }))
 	defer srv.Close()
-	if _, _, err := fetchURL(context.Background(), srv.URL+"/x", 1<<20); err == nil || !strings.Contains(err.Error(), "not allowed") {
+	if _, _, err := fetchURL(context.Background(), srv.URL+"/x", 1<<20, nil); err == nil || !strings.Contains(err.Error(), "not allowed") {
 		t.Fatalf("loopback fetch must be refused: %v", err)
 	}
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.FetchURLs = true })

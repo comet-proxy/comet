@@ -144,6 +144,15 @@ func (m *nameMap) get(orig string) string {
 	return u
 }
 
+// normCallID maps a client call id to one Copilot accepts; responses go
+// through the same mapping so pairing still matches.
+func normCallID(s string) string {
+	if validCallID(s) {
+		return s
+	}
+	return "call_" + strconv.FormatUint(hashStr(s), 16)
+}
+
 func validCallID(s string) bool {
 	if len(s) == 0 || len(s) > 64 {
 		return false
@@ -499,9 +508,8 @@ func (t *gtr) modelCall(msg *cmsg, fc span) {
 	cid := strValue(b, field(b, fc, "id"))
 	clientID := cid != ""
 	switch {
-	case validCallID(cid):
 	case cid != "":
-		cid = "call_" + strconv.FormatUint(hashStr(cid), 16)
+		cid = normCallID(cid)
 	default:
 		cid = "call_" + up + "_" + strconv.Itoa(t.nameCount[up])
 	}
@@ -523,6 +531,7 @@ func (t *gtr) fillPending() {
 func (t *gtr) pair(id, name string) (pendCall, bool) {
 	idx := -1
 	if id != "" {
+		id = normCallID(id)
 		for i, p := range t.pending {
 			if p.id == id {
 				idx = i

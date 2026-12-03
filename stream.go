@@ -68,6 +68,10 @@ const writeTimeout = 60 * time.Second
 func (st *streamState) write(p []byte, flush bool) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.writeLocked(p, flush)
+}
+
+func (st *streamState) writeLocked(p []byte, flush bool) error {
 	_ = st.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	n, err := st.w.Write(p)
 	st.written += int64(n)
@@ -97,43 +101,49 @@ func copyResponseHeaders(dst, src http.Header, sse bool) {
 }
 
 // relay streams the upstream body to the client. For SSE it flushes every
-// read, sends ": ping" comments at event boundaries while upstream is quiet,
-// and cancels the upstream request after the idle timeout.
+// read and sends ": ping" comments at event boundaries while upstream is
+// quiet. Any body is cancelled after the idle timeout without data.
 func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin streamFilter) error {
 	bp := copyBufs.Get().(*[]byte)
 	defer copyBufs.Put(bp)
 	buf := *bp
 	st.lastData.Store(time.Now().UnixNano())
-	if sse {
+	if sse || s.cfg.IdleTimeout > 0 {
 		period := s.cfg.Keepalive
-		if period <= 0 || (s.cfg.IdleTimeout > 0 && s.cfg.IdleTimeout < period) {
+		if !sse || period <= 0 || (s.cfg.IdleTimeout > 0 && s.cfg.IdleTimeout < period) {
 			period = s.cfg.IdleTimeout
 		}
 		if period > 0 {
+			// done (guarded by st.mu) ends the timer for good: Stop does not
+			// wait for a callback already running, and a callback must never
+			// write or re-arm after relay returned (the handler may be gone).
+			done := false
+			defer func() {
+				st.mu.Lock()
+				done = true
+				st.mu.Unlock()
+			}()
 			var tp atomic.Pointer[time.Timer]
 			tp.Store(time.AfterFunc(period, func() {
 				now := time.Now().UnixNano()
 				quiet := time.Duration(now - st.lastData.Load())
+				st.mu.Lock()
+				defer st.mu.Unlock()
+				if done {
+					return
+				}
 				if s.cfg.IdleTimeout > 0 && quiet >= s.cfg.IdleTimeout {
 					st.idle.Store(true)
 					cancel()
 					return
 				}
-				if s.cfg.Keepalive > 0 && quiet >= s.cfg.Keepalive {
-					st.mu.Lock()
-					sincePing := time.Duration(now - st.lastPing)
-					canPing := st.boundary && sincePing >= s.cfg.Keepalive
-					if canPing {
-						st.lastPing = now
+				if sse && s.cfg.Keepalive > 0 && quiet >= s.cfg.Keepalive && st.boundary && time.Duration(now-st.lastPing) >= s.cfg.Keepalive {
+					st.lastPing = now
+					p := st.ping
+					if p == nil {
+						p = pingComment
 					}
-					st.mu.Unlock()
-					if canPing {
-						p := st.ping
-						if p == nil {
-							p = pingComment
-						}
-						_ = st.write(p, true)
-					}
+					_ = st.writeLocked(p, true)
 				}
 				if t := tp.Load(); t != nil {
 					t.Reset(period)

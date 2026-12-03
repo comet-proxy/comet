@@ -33,7 +33,7 @@ features that are on.
 | `COMET_MAX_CONCURRENCY` | `512` | requests in flight (503 above it) |
 | `COMET_HEADER_TIMEOUT` | `120s` | streaming: wait for upstream headers |
 | `COMET_REQUEST_TIMEOUT` | `15m` | non-streaming |
-| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | |
+| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming) |
 | `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries; `0` disables |
 | `COMET_DRAIN_TIMEOUT` | `60s` | graceful shutdown |
 | `COMET_COOLDOWN_402` | `6h` | 402 cooldown when the reset date is unknown |

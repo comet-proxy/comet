@@ -65,7 +65,8 @@ func (p *pool) setTokens(lines []tokenLine) (added, removed int) {
 	next := make([]*account, 0, len(lines))
 	for _, tl := range lines {
 		if a, ok := old[tl.token]; ok {
-			a.label = tl.label
+			label := tl.label
+			a.label.Store(&label)
 			next = append(next, a)
 			delete(old, tl.token)
 			continue

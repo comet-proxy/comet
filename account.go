@@ -61,7 +61,7 @@ type quotaSnapshot struct {
 type account struct {
 	id     string // first 8 hex of sha256(token): the only identifier ever logged
 	idHash uint64
-	label  string
+	label  atomic.Pointer[string] // rewritten on tokens reload while /stats reads it
 	kind   credKind
 	gh     string // never logged
 
@@ -88,7 +88,9 @@ func newAccount(token, label string) (*account, bool) {
 		return nil, false
 	}
 	h := sha256.Sum256([]byte(token))
-	return &account{id: hex.EncodeToString(h[:4]), idHash: binary.BigEndian.Uint64(h[8:16]), label: label, kind: kind, gh: token}, true
+	a := &account{id: hex.EncodeToString(h[:4]), idHash: binary.BigEndian.Uint64(h[8:16]), kind: kind, gh: token}
+	a.label.Store(&label)
+	return a, true
 }
 
 func (a *account) cool(now time.Time, d time.Duration, reason, model string) {
@@ -239,7 +241,8 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 		return err
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("%s: bad JSON: %s", path, clip(bytes.TrimSpace(body), 200))
+		// the body may hold a credential (the token endpoint): never echo it
+		return fmt.Errorf("%s: unexpected response (%d bytes): %v", path, len(body), err)
 	}
 	return nil
 }

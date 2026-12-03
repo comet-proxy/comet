@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,9 +193,11 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 	if contentLength > max {
 		return nil, errTooLarge
 	}
+	// Without a length, reserve as the buffer grows: reserving max up front
+	// let a few stalled chunked uploads hold the whole budget.
 	reserve := contentLength
 	if reserve < 0 {
-		reserve = max
+		reserve = min(16<<10, max+1)
 	}
 	if bud != nil {
 		if err := bud.acquire(ctx, reserve, wait); err != nil {
@@ -215,7 +218,16 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 		buf = getBuf(16 << 10)
 		for {
 			if len(buf) == cap(buf) {
-				nb := getBuf(cap(buf) * 2)
+				nb := getBuf(int(min(int64(cap(buf))*2, max+1)))
+				if grow := int64(cap(nb)) - bb.cost; grow > 0 && bud != nil {
+					if err := bud.acquire(ctx, grow, wait); err != nil {
+						putBuf(nb)
+						bb.own(buf)
+						bb.release()
+						return nil, err
+					}
+					bb.cost += grow
+				}
 				nb = append(nb, buf...)
 				putBuf(buf)
 				buf = nb
@@ -238,11 +250,36 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 		}
 		// give back the unused part of the reservation
 		if bud != nil {
-			bud.release(reserve - int64(len(buf)))
+			bud.release(bb.cost - int64(len(buf)))
 			bb.cost = int64(len(buf))
 		}
 	}
 	bb.own(buf)
 	bb.b = buf
 	return bb, nil
+}
+
+// bodyStall bounds how long a request body may go without progress. The
+// header timeout does not cover the body, and a body holds budget while it
+// is read.
+const bodyStall = 30 * time.Second
+
+// stallReader extends the connection's read deadline on every read, so a
+// slow but moving upload is fine and a stalled one fails.
+type stallReader struct {
+	r  io.Reader
+	rc *http.ResponseController
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	_ = s.rc.SetReadDeadline(time.Now().Add(bodyStall))
+	return s.r.Read(p)
+}
+
+// readRequest reads r's body through readBody with the stall deadline set,
+// and clears the deadline afterwards (the connection may be reused).
+func (s *server) readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (*bodyBuf, error) {
+	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	return readBody(ctx, &stallReader{r: r.Body, rc: rc}, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
 }

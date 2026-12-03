@@ -40,7 +40,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		s.logAccess(&le)
 	}()
 
-	bb, err := readBody(ctx, r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	bb, err := s.readRequest(ctx, w, r)
 	if err != nil {
 		switch {
 		case errors.Is(err, errTooLarge):
@@ -314,8 +314,13 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	if timeout > 0 {
 		timer = time.AfterFunc(timeout, func() { timedOut.Store(true); cancel() })
 	}
-	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.upPath(), bb.reader())
+	rd := bb.reader()
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.upPath(), rd)
 	if err != nil {
+		rd.Close() // gives back the body reference reader() took
+		if timer != nil {
+			timer.Stop()
+		}
 		cancel()
 		return nil, nil, err
 	}

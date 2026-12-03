@@ -44,6 +44,19 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 	name := rest[len("/models/"):]
 	model, action, hasAction := strings.Cut(name, ":")
 	model = strings.TrimPrefix(model, "models/")
+	if !hasAction && !strings.HasPrefix(path, "/v1beta/") && !hasGeminiCreds(r) {
+		// GET /v1/models/{id} from an OpenAI client: OpenAI's shape
+		if r.Method != http.MethodGet {
+			s.writeError(w, epChat, 405, "invalid_request_error", "method not allowed")
+			return true
+		}
+		if !s.authorized(r) {
+			s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
+			return true
+		}
+		s.serveModel(w, r, model)
+		return true
+	}
 	if !s.authorizedGemini(r) {
 		s.writeError(w, epGemini, 401, "", "invalid API key")
 		return true
@@ -153,8 +166,21 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		le.status = status
 		s.writeError(w, epGemini, status, "", msg)
 	}
-	bb, err := readBody(ctx, r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	// Room for the translated copy. With a known length it is taken before the
+	// body, so no request holds one reservation while waiting for another.
+	var extra int64
+	if n := r.ContentLength; n > 0 && n <= s.cfg.MaxBody {
+		if err := s.bud.acquire(ctx, n, 5*time.Second); err != nil {
+			w.Header().Set("Retry-After", "5")
+			fail(503, "server busy, retry later")
+			return
+		}
+		extra = n
+	}
+	bb, err := s.readRequest(ctx, w, r)
 	if err != nil {
+		s.bud.release(extra)
+		extra = 0
 		switch {
 		case errors.Is(err, errTooLarge):
 			fail(413, "request body too large")
@@ -171,6 +197,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		if held {
 			bb.release()
 		}
+		s.bud.release(extra) // whatever is still held of the translation reservation
 	}()
 	le.in = int64(len(bb.b))
 	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id")}
@@ -192,12 +219,14 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		return
 	}
 
-	// reserve room for the translated copy while both exist
-	extra := int64(len(bb.b))
-	if err := s.bud.acquire(ctx, extra, 5*time.Second); err != nil {
-		w.Header().Set("Retry-After", "5")
-		fail(503, "server busy, retry later")
-		return
+	// chunked body: reserve room for the translated copy now
+	if extra == 0 {
+		if err := s.bud.acquire(ctx, int64(len(bb.b)), 5*time.Second); err != nil {
+			w.Header().Set("Retry-After", "5")
+			fail(503, "server busy, retry later")
+			return
+		}
+		extra = int64(len(bb.b))
 	}
 	opts := gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts, search: s.cfg.WebSearch}
 	if len(s.converters()) > 0 {
@@ -208,12 +237,14 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	out, res, gerr := translateGemini(bb.b, dst, opts)
 	if gerr != nil {
 		s.bud.release(extra)
+		extra = 0
 		putBuf(dst)
 		fail(gerr.status, gerr.msg)
 		return
 	}
 	if int64(len(out)) > 2*s.cfg.MaxBody {
 		s.bud.release(extra)
+		extra = 0
 		fail(413, "translated request too large")
 		return
 	}
@@ -222,6 +253,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	}
 	bb.replace(out)
 	s.bud.release(extra)
+	extra = 0
 
 	res.g.action, res.g.sse = act, sse
 	ri.gem = &res.g
@@ -519,7 +551,7 @@ func (s *server) handleGeminiCount(w http.ResponseWriter, r *http.Request) {
 		s.stats.observe(epGeminiCount, le.status, 0)
 		s.logAccess(&le)
 	}()
-	bb, err := readBody(r.Context(), r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	bb, err := s.readRequest(r.Context(), w, r)
 	if err != nil {
 		le.status = 400
 		s.writeError(w, epGeminiCount, 400, "", "cannot read request body")

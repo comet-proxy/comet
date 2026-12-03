@@ -83,7 +83,7 @@ func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
 		s.stats.observe(epCount, le.status, 0)
 		s.logAccess(&le)
 	}()
-	bb, err := readBody(r.Context(), r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	bb, err := s.readRequest(r.Context(), w, r)
 	if err != nil {
 		le.status = 400
 		s.writeError(w, epCount, 400, "invalid_request_error", "cannot read request body")

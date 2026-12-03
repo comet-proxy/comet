@@ -114,8 +114,11 @@ func (s *server) coolAfter(a *account, resp *http.Response, model string) {
 	now := s.pool.now()
 	switch st := resp.StatusCode; {
 	case st == 401:
-		a.cool(now, 30*time.Minute, "upstream 401", "")
 		a.dropCred()
+		if a.kind == credOAuth {
+			return // the next use re-exchanges; a failed exchange cools it there
+		}
+		a.cool(now, 30*time.Minute, "upstream 401", "")
 	case st == 402:
 		a.cool(now, s.cfg.Cool402, "quota exhausted (402)", model)
 	case st == 403:
@@ -459,11 +462,17 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 			resp.Body.Close()
 			cancel()
 			if clientStream {
-				out := conv
-				if !array {
+				var out []byte
+				switch {
+				case !ok: // fail framed the error event; close ends an array
+					f.close()
+					out = f.out
+				case !array:
 					out = append(append([]byte("data: "), conv...), "\n\n"...)
-				} else if f.events == 0 {
+				case f.events == 0:
 					out = append(append([]byte("["), conv...), ']')
+				default: // later round: the array is already open
+					out = append(append([]byte(","), conv...), ']')
 				}
 				_ = st.write(out, true)
 			} else {

@@ -15,7 +15,12 @@ type onode struct {
 	raw  []byte
 	keys []string
 	vals []*onode
+	ix   map[string]int // key index, built once an object grows large; nil after a delete or rename
 }
+
+// onodeIndexAt is the key count from which lookups use an index (a schema
+// with very many keys would otherwise make parsing quadratic).
+const onodeIndexAt = 32
 
 const maxSchemaDepth = 64
 
@@ -91,6 +96,20 @@ func (n *onode) idx(k string) int {
 	if n == nil || n.kind != 'o' {
 		return -1
 	}
+	if len(n.keys) >= onodeIndexAt {
+		if n.ix == nil {
+			n.ix = make(map[string]int, len(n.keys))
+			for i, kk := range n.keys {
+				if _, dup := n.ix[kk]; !dup {
+					n.ix[kk] = i
+				}
+			}
+		}
+		if i, ok := n.ix[k]; ok {
+			return i
+		}
+		return -1
+	}
 	for i, kk := range n.keys {
 		if kk == k {
 			return i
@@ -113,6 +132,9 @@ func (n *onode) set(k string, v *onode) {
 	}
 	n.keys = append(n.keys, k)
 	n.vals = append(n.vals, v)
+	if n.ix != nil {
+		n.ix[k] = len(n.keys) - 1
+	}
 }
 
 func (n *onode) del(k string) bool {
@@ -120,6 +142,7 @@ func (n *onode) del(k string) bool {
 	if i < 0 {
 		return false
 	}
+	n.ix = nil
 	n.keys = append(n.keys[:i], n.keys[i+1:]...)
 	n.vals = append(n.vals[:i], n.vals[i+1:]...)
 	return true
@@ -134,6 +157,7 @@ func (n *onode) rename(from, to string) bool {
 		return n.del(from)
 	}
 	n.keys[i] = to
+	n.ix = nil
 	return true
 }
 

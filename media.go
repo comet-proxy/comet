@@ -21,7 +21,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -141,7 +140,13 @@ func noteParts(msg string) []cpart {
 
 // fetchParts downloads one fileData URL; nil leaves the part to the translator.
 func (s *server) fetchParts(ctx context.Context, uri, declared string, mu *sync.Mutex, total *int64) []cpart {
-	data, ctype, err := fetchURL(ctx, uri, s.cfg.FetchMaxBytes)
+	// the download is charged to the body budget while it is held
+	buf, ctype, err := fetchURL(ctx, uri, s.cfg.FetchMaxBytes, s.bud)
+	var data []byte
+	if buf != nil {
+		defer buf.release() // every part below copies what it keeps
+		data = buf.b
+	}
 	if err == nil {
 		mu.Lock()
 		if *total+int64(len(data)) > fetchMaxTotal {
@@ -240,6 +245,15 @@ func publicIP(ip net.IP) bool {
 			return false
 		}
 	}
+	if len(ip) == net.IPv6len {
+		switch {
+		case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b, // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64
+			ip[0] == 0x20 && ip[1] == 0x02,         // 2002::/16 6to4
+			ip[0] == 0xfe && ip[1]&0xc0 == 0xc0,    // fec0::/10 site-local
+			bytes.Equal(ip[:12], make([]byte, 12)): // ::/96 IPv4-compatible
+			return false
+		}
+	}
 	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified())
 }
@@ -277,10 +291,10 @@ var fetchClient = &http.Client{
 	},
 }
 
-func fetchURL(ctx context.Context, uri string, maxBytes int64) ([]byte, string, error) {
+func fetchURL(ctx context.Context, uri string, maxBytes int64, bud *budget) (*bodyBuf, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", errors.New("invalid URL") // the error would quote the URL, query included
 	}
 	req.Header.Set("User-Agent", "comet/"+version)
 	resp, err := fetchClient.Do(req)
@@ -295,17 +309,16 @@ func fetchURL(ctx context.Context, uri string, maxBytes int64) ([]byte, string, 
 	if resp.StatusCode != 200 {
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if resp.ContentLength > maxBytes {
+	bb, err := readBody(ctx, resp.Body, resp.ContentLength, maxBytes, bud, 5*time.Second)
+	switch {
+	case errors.Is(err, errTooLarge):
 		return nil, "", fmt.Errorf("file larger than %d bytes", maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
+	case errors.Is(err, errBudget):
+		return nil, "", errors.New("server busy")
+	case err != nil:
 		return nil, "", err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", fmt.Errorf("file larger than %d bytes", maxBytes)
-	}
-	return data, resp.Header.Get("Content-Type"), nil
+	return bb, resp.Header.Get("Content-Type"), nil
 }
 
 // --- video contact sheets (ffmpeg) ---
