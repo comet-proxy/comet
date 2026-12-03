@@ -55,6 +55,10 @@ type stats struct {
 	contextRejected atomic.Uint64 // COMET_CONTEXT_CHECK rejections
 	docxConverted   atomic.Uint64
 	docxFailed      atomic.Uint64
+	imagesShrunk    atomic.Uint64
+	imagesTrimmed   atomic.Uint64
+	imagesCleaned   atomic.Uint64 // corrupt images dropped or ICC profiles stripped
+	imageRetries    atomic.Uint64 // requests resent after cleaning
 	videoConverted  atomic.Uint64
 	videoFailed     atomic.Uint64
 	urlsFetched     atomic.Uint64
@@ -158,6 +162,10 @@ func (s *server) featureStats() map[string]uint64 {
 		"context_rejected":         st.contextRejected.Load(),
 		"docx_converted":           st.docxConverted.Load(),
 		"docx_failed":              st.docxFailed.Load(),
+		"images_shrunk":            st.imagesShrunk.Load(),
+		"images_trimmed":           st.imagesTrimmed.Load(),
+		"images_cleaned":           st.imagesCleaned.Load(),
+		"image_retries":            st.imageRetries.Load(),
 		"video_converted":          st.videoConverted.Load(),
 		"video_failed":             st.videoFailed.Load(),
 		"urls_fetched":             st.urlsFetched.Load(),

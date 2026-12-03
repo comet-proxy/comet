@@ -22,6 +22,10 @@ OpenAI-, Anthropic- and Gemini-compatible APIs from a single static binary.
   own Responses `web_search` in hidden rounds inside one stream, with
   `groundingMetadata` sources. The same search also serves Codex's
   `/v1/alpha/search`.
+- **Images that would fail.** Copilot's chat endpoint rejects bodies over 5 MiB, Claude
+  rejects images over 10 MiB or 8000 px, and a corrupt image fails every later turn.
+  comet downscales, trims the oldest images, or drops broken ones, but only when the
+  request would otherwise fail, and the result is the same on every turn.
 - **Attachments Copilot can't read.** Word `.docx` files become text on the Gemini,
   chat and messages endpoints. *(Opt-in:)* videos become frame contact sheets, and
   `fileData` URLs are downloaded with an SSRF guard.
@@ -102,7 +106,9 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-my-key
 Every path also works without the `/v1` prefix; Gemini paths also work under `/v1/`.
 Apart from the Gemini API, comet does not translate between protocols. Copilot serves each model on specific endpoints: GPT models on
 `/responses`, Claude models on `/v1/messages`. If a model is called through the
-wrong endpoint, comet returns a 400 that names the right one.
+wrong endpoint, comet returns a 400 that names the right one. A model that no
+account's catalog lists gets a 404 in the SDK's own shape (`model_not_found`,
+`not_found_error`, or Gemini's `NOT_FOUND`).
 
 ## Gemini API
 

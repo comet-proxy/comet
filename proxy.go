@@ -138,6 +138,11 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		bb.b = out
 	}
 
+	if nb := s.fitImages(r.Context(), ep, bb.b); nb != nil {
+		bb.replace(nb) // still the sole holder
+		le.upIn = int64(len(nb))
+	}
+
 	held = false // dispatch takes over the body reference
 	s.dispatch(w, r, ri, bb, &le, start)
 }
@@ -164,7 +169,11 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 
 	var last *failure
 	var lastErr error
-	strippedStale := false
+	strippedStale, cleaned := false, false
+	upEp := ri.ep
+	if ri.gem != nil {
+		upEp = epChat
+	}
 	for i := 0; i < len(cands); i++ {
 		a := cands[i]
 		reauthed := false
@@ -253,6 +262,16 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 			a.failed.Add(1)
 			a.cool(now, 15*time.Second, "upstream "+strconv.Itoa(st), "")
 		default:
+			if st == 400 && s.cfg.ImageClean && !cleaned {
+				// a corrupt image or an ICC profile Copilot cannot handle
+				cleaned = true
+				if nb := s.cleanImages(bb.b, upEp); nb != nil {
+					bb.b = nb
+					s.stats.imageRetries.Add(1)
+					s.stats.attempts.add("image_clean")
+					goto retrySame
+				}
+			}
 			// the request itself is wrong: another account will not help
 			s.stats.attempts.add("4xx")
 			le.status = st

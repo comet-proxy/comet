@@ -63,6 +63,12 @@ type Config struct {
 	FetchURLs     bool
 	FetchMaxBytes int64
 
+	ImageShrink     bool  // downscale images that do not fit (images.go)
+	ImageTrim       bool  // replace the oldest images when the body still does not fit
+	ImageClean      bool  // on an upstream 400, drop corrupt images / ICC profiles and retry once
+	ImageMaxSide    int   // long side of a downscaled image
+	ChatUpstreamMax int64 // Copilot's /chat/completions body limit (413 above it)
+
 	WebSearch     bool
 	SearchModel   string
 	SearchRounds  int
@@ -175,52 +181,57 @@ func defaultTokensFile() string {
 // loadConfig reads env vars, then flags from args (flags win).
 func loadConfig(args []string) (*Config, error) {
 	c := &Config{
-		Listen:        env("COMET_LISTEN", "127.0.0.1:8787"),
-		TokensFile:    env("COMET_TOKENS_FILE", defaultTokensFile()),
-		Tokens:        splitList(env("COMET_TOKEN", "")),
-		APIKeys:       splitList(env("COMET_API_KEYS", "")),
-		APIKeysFile:   env("COMET_API_KEYS_FILE", ""),
-		NoAuth:        envBool("COMET_NO_AUTH", false),
-		ModelMap:      env("COMET_MODEL_MAP", ""),
-		Log:           env("COMET_LOG", "access"),
-		MaxTries:      envInt("COMET_MAX_TRIES", 3),
-		MaxBody:       envSize("COMET_MAX_BODY", 16<<20),
-		BodyBudget:    envSize("COMET_BODY_BUDGET", 128<<20),
-		MaxConc:       envInt("COMET_MAX_CONCURRENCY", 512),
-		HeaderTimeout: envDur("COMET_HEADER_TIMEOUT", 120*time.Second),
-		ReqTimeout:    envDur("COMET_REQUEST_TIMEOUT", 15*time.Minute),
-		IdleTimeout:   envDur("COMET_STREAM_IDLE_TIMEOUT", 5*time.Minute),
-		Keepalive:     envDur("COMET_KEEPALIVE", 25*time.Second),
-		Drain:         envDur("COMET_DRAIN_TIMEOUT", 60*time.Second),
-		Reload:        envDur("COMET_RELOAD_INTERVAL", 5*time.Second),
-		Cool402:       envDur("COMET_COOLDOWN_402", 6*time.Hour),
-		StripParts:    envBool("COMET_STRIP_PARTS", true),
-		StripStale:    envBool("COMET_STRIP_STALE_REASONING", true),
-		PinItemIDs:    envBool("COMET_PIN_ITEM_IDS", true),
-		LogFile:       env("COMET_LOG_FILE", ""),
-		LogMaxSize:    envSize("COMET_LOG_MAX_SIZE", 64<<20),
-		LogMaxFiles:   envInt("COMET_LOG_MAX_FILES", 5),
-		ContextErrors: envBool("COMET_CONTEXT_ERRORS", true),
-		ContextCheck:  envBool("COMET_CONTEXT_CHECK", false),
-		DocxText:      envBool("COMET_DOCX_TEXT", true),
-		VideoFrames:   envBool("COMET_VIDEO_FRAMES", false),
-		FFmpeg:        env("COMET_FFMPEG", "ffmpeg"),
-		FFprobe:       env("COMET_FFPROBE", "ffprobe"),
-		VideoSheets:   envInt("COMET_VIDEO_MAX_SHEETS", 4),
-		FetchURLs:     envBool("COMET_FETCH_URLS", false),
-		FetchMaxBytes: envSize("COMET_FETCH_MAX_BYTES", 20<<20),
-		WebSearch:     envBool("COMET_WEB_SEARCH", false),
-		SearchModel:   env("COMET_SEARCH_MODEL", "gpt-6-luna"),
-		SearchRounds:  envInt("COMET_SEARCH_MAX_ROUNDS", 2),
-		SearchTimeout: envDur("COMET_SEARCH_TIMEOUT", 60*time.Second),
-		SearchContext: env("COMET_SEARCH_CONTEXT_SIZE", "low"),
-		SearchEffort:  env("COMET_SEARCH_REASONING_EFFORT", "low"),
-		UserAgent:     env("COMET_USER_AGENT", defUserAgent),
-		IntegrationID: env("COMET_INTEGRATION_ID", defIntegrationID),
-		APIVersion:    env("COMET_API_VERSION", defAPIVersion),
-		APIBase:       strings.TrimRight(env("COMET_API_BASE", ""), "/"),
-		GitHubAPI:     strings.TrimRight(env("COMET_GITHUB_API", "https://api.github.com"), "/"),
-		GitHubWeb:     strings.TrimRight(env("COMET_GITHUB_WEB", "https://github.com"), "/"),
+		Listen:          env("COMET_LISTEN", "127.0.0.1:8787"),
+		TokensFile:      env("COMET_TOKENS_FILE", defaultTokensFile()),
+		Tokens:          splitList(env("COMET_TOKEN", "")),
+		APIKeys:         splitList(env("COMET_API_KEYS", "")),
+		APIKeysFile:     env("COMET_API_KEYS_FILE", ""),
+		NoAuth:          envBool("COMET_NO_AUTH", false),
+		ModelMap:        env("COMET_MODEL_MAP", ""),
+		Log:             env("COMET_LOG", "access"),
+		MaxTries:        envInt("COMET_MAX_TRIES", 3),
+		MaxBody:         envSize("COMET_MAX_BODY", 16<<20),
+		BodyBudget:      envSize("COMET_BODY_BUDGET", 128<<20),
+		MaxConc:         envInt("COMET_MAX_CONCURRENCY", 512),
+		HeaderTimeout:   envDur("COMET_HEADER_TIMEOUT", 120*time.Second),
+		ReqTimeout:      envDur("COMET_REQUEST_TIMEOUT", 15*time.Minute),
+		IdleTimeout:     envDur("COMET_STREAM_IDLE_TIMEOUT", 5*time.Minute),
+		Keepalive:       envDur("COMET_KEEPALIVE", 25*time.Second),
+		Drain:           envDur("COMET_DRAIN_TIMEOUT", 60*time.Second),
+		Reload:          envDur("COMET_RELOAD_INTERVAL", 5*time.Second),
+		Cool402:         envDur("COMET_COOLDOWN_402", 6*time.Hour),
+		StripParts:      envBool("COMET_STRIP_PARTS", true),
+		StripStale:      envBool("COMET_STRIP_STALE_REASONING", true),
+		PinItemIDs:      envBool("COMET_PIN_ITEM_IDS", true),
+		LogFile:         env("COMET_LOG_FILE", ""),
+		LogMaxSize:      envSize("COMET_LOG_MAX_SIZE", 64<<20),
+		LogMaxFiles:     envInt("COMET_LOG_MAX_FILES", 5),
+		ContextErrors:   envBool("COMET_CONTEXT_ERRORS", true),
+		ContextCheck:    envBool("COMET_CONTEXT_CHECK", false),
+		DocxText:        envBool("COMET_DOCX_TEXT", true),
+		VideoFrames:     envBool("COMET_VIDEO_FRAMES", false),
+		FFmpeg:          env("COMET_FFMPEG", "ffmpeg"),
+		FFprobe:         env("COMET_FFPROBE", "ffprobe"),
+		VideoSheets:     envInt("COMET_VIDEO_MAX_SHEETS", 4),
+		FetchURLs:       envBool("COMET_FETCH_URLS", false),
+		FetchMaxBytes:   envSize("COMET_FETCH_MAX_BYTES", 20<<20),
+		ImageShrink:     envBool("COMET_IMAGE_SHRINK", true),
+		ImageTrim:       envBool("COMET_IMAGE_TRIM", true),
+		ImageClean:      envBool("COMET_IMAGE_CLEAN", true),
+		ImageMaxSide:    envInt("COMET_IMAGE_MAX_SIDE", 2048),
+		ChatUpstreamMax: envSize("COMET_CHAT_UPSTREAM_MAX_BODY", 5<<20),
+		WebSearch:       envBool("COMET_WEB_SEARCH", false),
+		SearchModel:     env("COMET_SEARCH_MODEL", "gpt-6-luna"),
+		SearchRounds:    envInt("COMET_SEARCH_MAX_ROUNDS", 2),
+		SearchTimeout:   envDur("COMET_SEARCH_TIMEOUT", 60*time.Second),
+		SearchContext:   env("COMET_SEARCH_CONTEXT_SIZE", "low"),
+		SearchEffort:    env("COMET_SEARCH_REASONING_EFFORT", "low"),
+		UserAgent:       env("COMET_USER_AGENT", defUserAgent),
+		IntegrationID:   env("COMET_INTEGRATION_ID", defIntegrationID),
+		APIVersion:      env("COMET_API_VERSION", defAPIVersion),
+		APIBase:         strings.TrimRight(env("COMET_API_BASE", ""), "/"),
+		GitHubAPI:       strings.TrimRight(env("COMET_GITHUB_API", "https://api.github.com"), "/"),
+		GitHubWeb:       strings.TrimRight(env("COMET_GITHUB_WEB", "https://github.com"), "/"),
 	}
 	fs := flag.NewFlagSet("comet", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "listen address (COMET_LISTEN)")
@@ -255,6 +266,9 @@ func loadConfig(args []string) (*Config, error) {
 	if c.SearchRounds < 1 {
 		c.SearchRounds = 1
 	}
+	if c.ImageMaxSide < 256 || c.ImageMaxSide > 8000 {
+		c.ImageMaxSide = 2048
+	}
 	if c.SearchTimeout <= 0 {
 		c.SearchTimeout = 60 * time.Second
 	}
@@ -271,6 +285,7 @@ func (c *Config) features() string {
 		on   bool
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
+		{c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
 		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}} {
 		if x.on {
 			f = append(f, x.name)

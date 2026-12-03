@@ -1693,6 +1693,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 |---|---|---|
 | `COMET_CONTEXT_ERRORS` 超长报错改写 | 开 | 只改写报错，三条都满足 |
 | `COMET_DOCX_TEXT` Word 转文本 | 开 | 纯 Go 实现，原本只会得到占位说明 |
+| `COMET_IMAGE_SHRINK` / `COMET_IMAGE_TRIM` / `COMET_IMAGE_CLEAN` 图片处理 | 开 | 纯 Go 标准库实现，只在请求原本会被拒时才动，见 14.7 |
 | `COMET_CONTEXT_CHECK` 本地预检 | 关 | 估算不精确，目录上限也不严格，见 14.2 |
 | `COMET_VIDEO_FRAMES` 视频抽帧 | 关 | 依赖宿主机的 ffmpeg，耗 CPU |
 | `COMET_FETCH_URLS` 下载链接 | 关 | 会去访问客户端指定的地址 |
@@ -1743,6 +1744,26 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - **门控**：请求体里不含 `wordprocessingml`、`.docx"`、`application/octet-stream`、`application/zip` 中任何一个时直接跳过。5 MB 的请求体扫一遍约 0.7 ms，零分配；端到端基准没有变化。
 - **data URL**：判断 MIME 前先把开头的 `\/` 还原成 `/`，因为有的 JSON 编码器会转义斜杠。
 - **实测**：gpt-4.1 走 chat 的 `file` part、claude-haiku-4.5 走 messages 的 `document`，都正确读出了内容。关掉转换时，Copilot 对 messages 入口的 docx 返回 400 `media_type must be application/pdf`。
+
+### 14.7 图片（images.go）
+
+Copilot 实测的限制（2026-12）：
+
+| 情况 | 结果 |
+|---|---|
+| `/chat/completions` 请求体 5,240,106 字节 | 200 |
+| `/chat/completions` 请求体 5,250,106 字节 | 413 Request Entity Too Large（上限就是 5 MiB） |
+| `/v1/messages`、`/responses` 请求体 16 MB | 200（再大就超过 comet 自己的 `COMET_MAX_BODY`） |
+| Claude 单图 base64 超过 10 MiB | 400 `image exceeds 10 MB maximum` |
+| Claude 图片一边超过 8000 px | 400，messages 和 chat 入口都一样；GPT、Gemini 接受 |
+| 截断的 PNG | 所有入口 400：`Could not process image`、`could not parse image`、`invalid request body`、`Bad Request` |
+
+- **找图**：只在 `messages` 和 `input` 里递归找，所以工具结果里的截图也算；system 不碰。识别三种块：chat 的 `image_url`（data URL）、messages 的 `image`（base64 source）、responses 的 `input_image`。按出现顺序就是从旧到新。
+- **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸只解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB。50 张截图的请求检查一遍约 1.3 ms，不带图的请求只多一次 `bytes.Contains`。
+- **缩图**：DecodeConfig 先查像素数（上限 5000 万，防解码炸弹），铺白底，按面积平均缩小，JPEG 质量 85。结果按 sha256 缓存（64 MiB），同一张图每轮得到同样的字节。全局最多 2 个请求同时解码，每个请求 3 个 worker。
+- **裁图**：算出需要裁几张，再向上取整到 5 的倍数，从最早的开始换成对应协议的文字块（responses 用 `input_text`）。
+- **清洗**：只在 dispatch 收到 400、请求体里有图片时做一次。解不开的换成文字说明，JPEG 去掉 APP2 `ICC_PROFILE` 段。什么都没改就原样返回 400，不重试。
+- **实测**：8.7 MB 的大图在 chat（gpt-4.1、claude-haiku-4.5）、messages、Gemini 入口原来分别是 413 或 400，开启后都是 200；9000 px 宽的图在 messages 和 Claude 的 chat 上原来是 400，现在是 200；截断的 PNG 在四个入口都是清洗后重发成功。
 
 ### 14.5 日志轮转
 

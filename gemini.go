@@ -264,7 +264,10 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	if h := r.Header.Get("X-Session-Id"); h != "" {
 		ri.sess = hashStr(h)
 	}
-	le.init, le.upIn = ri.initiator, int64(len(out))
+	if nb := s.fitImages(ctx, epChat, bb.b); nb != nil {
+		bb.replace(nb)
+	}
+	le.init, le.upIn = ri.initiator, int64(len(bb.b))
 	held = false
 	s.dispatch(w, r, ri, bb, &le, start)
 }

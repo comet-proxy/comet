@@ -40,6 +40,11 @@
 | `COMET_CONTEXT_ERRORS` | `1` | 按各协议格式改写 Copilot 的超长上下文报错 |
 | `COMET_CONTEXT_CHECK` | `0` | 估算超出目录上限时在本地拒绝 |
 | `COMET_DOCX_TEXT` | `1` | Word 附件转纯文本（Gemini、chat、messages 三个入口） |
+| `COMET_IMAGE_SHRINK` | `1` | 缩小 Copilot 会拒收或放不下的图片 |
+| `COMET_IMAGE_TRIM` | `1` | 缩完还放不下时，把最早的图片换成文字说明 |
+| `COMET_IMAGE_CLEAN` | `1` | 上游返回 400 时，去掉解不开的图片和 JPEG 的 ICC 色彩配置，重发一次 |
+| `COMET_IMAGE_MAX_SIDE` | `2048` | 缩图后长边的像素数（256–8000） |
+| `COMET_CHAT_UPSTREAM_MAX_BODY` | `5MiB` | Copilot `/chat/completions` 的请求体上限（超过返回 413）；Gemini 请求翻译后也走 chat |
 | `COMET_VIDEO_FRAMES` | `0` | Gemini：视频转宫格图（需要 ffmpeg） |
 | `COMET_FFMPEG`、`COMET_FFPROBE` | `ffmpeg`、`ffprobe` | 两个程序的路径 |
 | `COMET_VIDEO_MAX_SHEETS` | `4` | 每段视频最多几张宫格图（每张 16 帧） |
@@ -74,6 +79,9 @@
 |---|---|---|---|
 | 超长上下文报错改写 | `COMET_CONTEXT_ERRORS` | **开** | Copilot 对超长提示词返回 `model_max_prompt_tokens_exceeded`，客户端都不认识。comet 把它改写成各协议自己的报错，客户端就会自动压缩历史：OpenAI/Codex 用 `context_length_exceeded`，Anthropic/Claude Code 用 `prompt is too long: N tokens > M maximum`，Gemini 用 `The input token count (N) exceeds …`。只改写报错，没有风险。 |
 | Word 转文本 | `COMET_DOCX_TEXT` | **开** | `.docx` 附件转成一段文本，保留段落、表格和换行，上限 1 MiB。覆盖的位置：Gemini 的 `inlineData` 和下载来的 `fileData`、chat 里带 data URL 的 `{"type":"file"}`、Anthropic 里 base64 来源的 `{"type":"document"}`。不开的话 Copilot 收不了这个文件：`/v1/messages` 直接返回 400（`media_type must be application/pdf`），chat 里只剩一段占位说明。纯 Go 实现，有 zip 炸弹防护。读不出来的文件换成一句说明，请求照常发出。PDF 等其他类型原样不动。 |
+| 缩图 | `COMET_IMAGE_SHRINK` | **开** | Copilot 的 `/chat/completions` 请求体超过 5 MiB 就返回 413，几张截图就能到；Gemini 请求翻译后走 chat，受同样的限制。Claude 模型还会拒收超过 10 MiB 或某一边超过 8000 px 的图，messages 和 chat 入口都一样。只有这些情况下，comet 才把内联的 PNG、JPEG、GIF 缩到长边 `COMET_IMAGE_MAX_SIDE` 并转成 JPEG（透明处铺白底）；放得下的请求一个字节都不改。为了请求体上限而缩图时，200 KB 以下的图不动，缩完更小才替换。结果是确定的，并按内容哈希缓存，同一段历史每轮得到同样的字节，提示词缓存的前缀不会被打乱。 |
+| 裁旧图 | `COMET_IMAGE_TRIM` | **开** | 缩完 chat 请求体仍然超限时，从对话里最早的图片开始换成一句文字说明，每次按 5 张一批裁，会话变长时被裁的集合很少变化。system 提示词里的图不动。不开的话，从这一轮起每一轮都会 413。 |
+| 坏图清洗 | `COMET_IMAGE_CLEAN` | **开** | 所有入口遇到解不开的图片（截断的 PNG、损坏的数据）都返回 400，而这张图会一直留在历史里，之后每一轮都失败。上游对带图的请求返回 400 时，comet 把图片逐张解码，解不开的换成文字说明，JPEG 去掉 ICC 色彩配置，然后重发一次。平时没有任何开销；如果没有需要清洗的图，原样返回这个 400。 |
 | 本地超限预检 | `COMET_CONTEXT_CHECK` | 关 | 按估算 token 数和模型目录里的 `max_prompt_tokens` 在本地拒绝。Copilot 自己 1 秒内就会拒绝真正超限的请求；估算本来不精确；目录里的上限也不是每个模型都严格执行（实测 Claude 接受了 18 万 token，而目录写的是 12.8 万）。收益小，还可能误拒正常请求。 |
 | 视频抽帧 | `COMET_VIDEO_FRAMES` | 关 | Gemini 入口的 `video/*` 均匀抽帧，每 16 帧拼成一张 4x4 宫格 JPEG，最多 `COMET_VIDEO_MAX_SHEETS` 张，并附说明告诉模型没有音轨。需要宿主机装 ffmpeg 和 ffprobe，比较耗 CPU。播放列表和 concat 脚本一律拒绝，ffmpeg 只允许读本地文件。 |
 | 下载 `fileData` 链接 | `COMET_FETCH_URLS` | 关 | 下载 http(s) 链接的 `fileData`，按内联数据处理：图片、视频（配合抽帧）、docx、文本和 JSON。这会让 comet 去访问客户端指定的地址，所以要手动开启。内网、回环、链路本地和 CGNAT 地址在建立连接时拦截，重定向和 DNS 重绑定也在拦截范围内。限额：单个文件 `COMET_FETCH_MAX_BYTES`，每个请求最多 10 个文件、合计 64 MiB。链接的查询串不会写进日志，也不会出现在发给模型的说明里。 |

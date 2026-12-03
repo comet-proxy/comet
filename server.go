@@ -349,6 +349,10 @@ func (s *server) writeFailure(w http.ResponseWriter, f *failure) {
 }
 
 func (s *server) writeNoAccount(w http.ResponseWriter, ep endpoint, model string) {
+	if _, known := s.cat.lookup(model); model != "" && s.cat.loaded() && !known && len(s.pool.list()) > 0 {
+		s.writeModelNotFound(w, ep, model)
+		return
+	}
 	d := s.pool.soonest(model)
 	secs := int(d.Seconds() + 0.999)
 	if secs < 1 {
@@ -362,6 +366,22 @@ func (s *server) writeNoAccount(w http.ResponseWriter, ep endpoint, model string
 		msg += " for model \"" + model + "\""
 	}
 	s.writeError(w, ep, 503, "overloaded_error", msg)
+}
+
+// writeModelNotFound answers a model no account's catalog lists, in the
+// shape each SDK recognises.
+func (s *server) writeModelNotFound(w http.ResponseWriter, ep endpoint, model string) {
+	switch ep {
+	case epGemini, epGeminiCount:
+		s.writeError(w, ep, 404, "", "models/"+model+" is not found for API version v1beta, or is not supported for generateContent. Call ListModels to see the list of available models and their supported methods.")
+	case epMessages, epCount:
+		s.writeError(w, ep, 404, "not_found_error", "model: "+model)
+	default:
+		b := []byte(`{"error":{"message":`)
+		b = append(b, quoteJSON("The model `"+model+"` does not exist or you do not have access to it.")...)
+		b = append(b, `,"type":"invalid_request_error","param":null,"code":"model_not_found"}}`...)
+		writeJSON(w, 404, b)
+	}
 }
 
 func isLoopback(addr string) bool {

@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -167,4 +172,31 @@ func BenchmarkAttachmentGate5MB(b *testing.B) {
 			b.Fatal("false positive")
 		}
 	}
+}
+
+func BenchmarkFitImagesMessages50(b *testing.B) {
+	s := &server{cfg: &Config{ImageShrink: true, ImageTrim: true, ImageClean: true, ImageMaxSide: 2048}, stats: newStats()}
+	var parts []string
+	img := base64.StdEncoding.EncodeToString(benchPNG(1280, 800))
+	for i := 0; i < 50; i++ {
+		parts = append(parts, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"`+img+`"}}`)
+	}
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":[` + strings.Join(parts, ",") + `]}]}`)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if s.fitImages(context.Background(), epMessages, body) != nil {
+			b.Fatal("changed")
+		}
+	}
+}
+
+func benchPNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i)
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
 }

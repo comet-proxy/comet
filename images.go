@@ -1,0 +1,566 @@
+package main
+
+// Images that Copilot would reject, fixed on the upstream body of every
+// protocol. Measured on Copilot (2026-12):
+//
+//   - /chat/completions answers 413 to a body over 5 MiB (5,240,106 bytes
+//     passed, 5,250,106 failed). Gemini requests are translated to chat, so
+//     they share the limit. /v1/messages and /responses took 16 MB.
+//   - Claude models reject an image whose base64 is over 10 MiB, or with a
+//     side over 8000 px, on /v1/messages and on /chat/completions alike.
+//   - every endpoint answers 400 to an image it cannot decode ("Could not
+//     process image", "could not parse image", "invalid request body", or a
+//     bare "Bad Request").
+//
+// Three switches, all on by default and all inert on a request that fits:
+//
+//	COMET_IMAGE_SHRINK  downscale inline PNG/JPEG/GIF to COMET_IMAGE_MAX_SIDE
+//	                    (JPEG; transparency on white) when the chat body is
+//	                    over the limit, and on any endpoint for an image over
+//	                    10 MiB or 8000 px (Claude's limits; Copilot's chat
+//	                    endpoint enforces them for Claude models too). A
+//	                    result is kept only if smaller, except for those.
+//	COMET_IMAGE_TRIM    if still over, replace the oldest images with a text
+//	                    note, in batches of 5 so the trimmed set changes
+//	                    rarely and the prompt cache keeps its prefix.
+//	COMET_IMAGE_CLEAN   on an upstream 400 for a body with images, drop the
+//	                    images that do not decode and strip JPEG ICC
+//	                    profiles, then resend once.
+//
+// Results are deterministic and cached by content hash, so the same history
+// becomes the same bytes on every turn.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif" // image.Decode
+	"image/jpeg"
+	_ "image/png" // image.Decode
+	"net/http"
+	"strings"
+	"sync"
+)
+
+const (
+	imgQuality       = 85
+	imgMinShrink     = 200 << 10 // decoded bytes; smaller images are left alone when only the body is too big
+	imgMaxPixels     = 50_000_000
+	imgHardBase64    = 10 << 20 // Claude per-image limit
+	imgHardSide      = 8000     // Claude per-side limit
+	imgTrimBatch     = 5
+	imgCacheMaxBytes = 64 << 20
+)
+
+var (
+	imgTrimmedNote = "[earlier image omitted to fit Copilot's request size limit]"
+	imgCorruptNote = "[an attached image was omitted because it could not be decoded]"
+	imgSem         = make(chan struct{}, 2) // requests decoding images at once
+)
+
+// imgRef is one inline image in a request body.
+type imgRef struct {
+	part  span   // the content block, replaced when trimmed
+	ptype string // image_url (chat), image (messages), input_image (responses)
+	data  span   // JSON string: a data URL, or bare base64 (messages)
+	url   bool
+	mtype span // messages: source.media_type
+	mime  string
+}
+
+// findImages lists the inline images of the conversation (messages or input,
+// at any depth, so tool results count too), oldest first. System prompts
+// are never touched.
+func findImages(b []byte) []imgRef {
+	var m [2]member
+	if !scanTop(b, m[:], "messages", "input") {
+		return nil
+	}
+	var out []imgRef
+	for _, mm := range m {
+		if isArray(b, mm.value) {
+			walkImages(b, mm.value, 0, &out)
+		}
+	}
+	return out
+}
+
+func walkImages(b []byte, sp span, depth int, out *[]imgRef) {
+	if depth > 64 {
+		return
+	}
+	switch {
+	case isArray(b, sp):
+		forEachElem(b, sp, func(el span) bool {
+			walkImages(b, el, depth+1, out)
+			return true
+		})
+	case isObject(b, sp):
+		if r, ok := imageBlock(b, sp); ok {
+			*out = append(*out, r)
+			return
+		}
+		eachMember(b, sp, func(_ []byte, v span) bool {
+			if v.ok() && (b[v.start] == '{' || b[v.start] == '[') {
+				walkImages(b, v, depth+1, out)
+			}
+			return true
+		})
+	}
+}
+
+// imageBlock recognises an inline image content block of any protocol.
+func imageBlock(b []byte, obj span) (imgRef, bool) {
+	t := field(b, obj, "type")
+	if !isString(b, t) {
+		return imgRef{}, false
+	}
+	switch typ := strValue(b, t); typ {
+	case "image_url", "input_image":
+		u := field(b, obj, "image_url")
+		if isObject(b, u) {
+			u = field(b, u, "url")
+		}
+		if !isString(b, u) {
+			return imgRef{}, false
+		}
+		head := interior(b, u)
+		head = bytes.ReplaceAll(head[:min(len(head), 128)], []byte(`\/`), []byte("/"))
+		mt, _, ok := parseDataURL(string(head))
+		if !ok || !strings.HasPrefix(mt, "image/") {
+			return imgRef{}, false
+		}
+		return imgRef{part: obj, ptype: typ, data: u, url: true, mime: mt}, true
+	case "image":
+		src := field(b, obj, "source")
+		if strValue(b, field(b, src, "type")) != "base64" {
+			return imgRef{}, false
+		}
+		d, mt := field(b, src, "data"), field(b, src, "media_type")
+		if !isString(b, d) || !isString(b, mt) {
+			return imgRef{}, false
+		}
+		return imgRef{part: obj, ptype: typ, data: d, mtype: mt, mime: lower(strValue(b, mt))}, true
+	}
+	return imgRef{}, false
+}
+
+// payload returns the base64 of an image.
+func (r imgRef) payload(b []byte) string {
+	s := strValue(b, r.data)
+	if r.url {
+		_, p, _ := parseDataURL(s)
+		return p
+	}
+	return s
+}
+
+// head returns about the first n base64 characters without copying the
+// whole payload (escaped slashes in that prefix are undone).
+func (r imgRef) head(b []byte, n int) string {
+	in := interior(b, r.data)
+	if r.url {
+		if i := bytes.IndexByte(in[:min(len(in), 256)], ','); i >= 0 {
+			in = in[i+1:]
+		}
+	}
+	in = in[:min(len(in), n+n/8)]
+	if bytes.IndexByte(in, '\\') >= 0 {
+		in = bytes.ReplaceAll(in, []byte(`\/`), []byte("/"))
+	}
+	return string(in[:min(len(in), n)])
+}
+
+// replaceData returns the edits that set an image to a JPEG payload.
+func (r imgRef) replaceData(b64 string) []edit {
+	if r.url {
+		return []edit{{span: r.data, rep: quoteJSON("data:image/jpeg;base64," + b64)}}
+	}
+	return []edit{{span: r.data, rep: quoteJSON(b64)}, {span: r.mtype, rep: []byte(`"image/jpeg"`)}}
+}
+
+// textBlock is the protocol's text block replacing a removed image.
+func (r imgRef) textBlock(note string) []byte {
+	typ := "text"
+	if r.ptype == "input_image" {
+		typ = "input_text"
+	}
+	return []byte(`{"type":"` + typ + `","text":` + string(quoteJSON(note)) + `}`)
+}
+
+// upstreamLimit is Copilot's body limit for an upstream endpoint, 0 if none known.
+func (s *server) upstreamLimit(ep endpoint) int64 {
+	if ep == epChat {
+		return s.cfg.ChatUpstreamMax
+	}
+	return 0
+}
+
+// fitImages makes the images of an upstream body acceptable to Copilot
+// (shrink, then trim). ep is the upstream endpoint. nil: nothing changed.
+func (s *server) fitImages(ctx context.Context, ep endpoint, b []byte) []byte {
+	if !s.cfg.ImageShrink && !s.cfg.ImageTrim {
+		return nil
+	}
+	limit := s.upstreamLimit(ep)
+	over := limit > 0 && int64(len(b)) > limit
+	if !hasImage(b, ep) {
+		return nil
+	}
+	imgs := findImages(b)
+	if len(imgs) == 0 {
+		return nil
+	}
+	select {
+	case imgSem <- struct{}{}:
+		defer func() { <-imgSem }()
+	case <-ctx.Done():
+		return nil
+	}
+
+	// per image: the bytes it will take, and its edits
+	size := make([]int, len(imgs))
+	edits := make([][]edit, len(imgs))
+	total := len(b)
+	for i, r := range imgs {
+		size[i] = r.part.end - r.part.start
+	}
+	setShrunk := func(i int, b64 string) {
+		es := imgs[i].replaceData(b64)
+		delta := 0
+		for _, e := range es {
+			delta += len(e.rep) - (e.end - e.start)
+		}
+		edits[i] = es
+		size[i] += delta
+		total += delta
+		s.stats.imagesShrunk.Add(1)
+	}
+
+	if s.cfg.ImageShrink {
+		// hard per-image limits of Claude models (on /v1/messages and on chat,
+		// which Copilot converts); harmless for the others
+		{
+			for i, r := range imgs {
+				// cheap checks on the raw bytes first; the payload is copied only to shrink
+				big := r.data.end-r.data.start > imgHardBase64 && len(r.payload(b)) > imgHardBase64
+				if big || r.side(b) > imgHardSide {
+					if out, ok := shrinkCached(r.payload(b), s.cfg.ImageMaxSide, false); ok {
+						setShrunk(i, out)
+					}
+				}
+			}
+		}
+		// body limit: every sizeable image, in parallel
+		if over && int64(total) > limit {
+			type res struct {
+				out string
+				ok  bool
+			}
+			results := make([]res, len(imgs))
+			var wg sync.WaitGroup
+			work := make(chan int)
+			for w := 0; w < 3; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range work {
+						p := imgs[i].payload(b)
+						if len(p)*3/4 < imgMinShrink {
+							continue
+						}
+						results[i].out, results[i].ok = shrinkCached(p, s.cfg.ImageMaxSide, true)
+					}
+				}()
+			}
+			for i := range imgs {
+				if edits[i] == nil && ctx.Err() == nil {
+					work <- i
+				}
+			}
+			close(work)
+			wg.Wait()
+			for i, r := range results {
+				if r.ok {
+					setShrunk(i, r.out)
+				}
+			}
+		}
+	}
+
+	if s.cfg.ImageTrim && over && int64(total) > limit {
+		// oldest first, whole batches
+		n, t := 0, total
+		for ; n < len(imgs) && int64(t) > limit; n++ {
+			t -= size[n] - len(imgs[n].textBlock(imgTrimmedNote))
+		}
+		n = min(len(imgs), (n+imgTrimBatch-1)/imgTrimBatch*imgTrimBatch)
+		for i := 0; i < n; i++ {
+			rep := imgs[i].textBlock(imgTrimmedNote)
+			total -= size[i] - len(rep)
+			edits[i] = []edit{{span: imgs[i].part, rep: rep}}
+			s.stats.imagesTrimmed.Add(1)
+		}
+	}
+
+	var all []edit
+	for _, es := range edits {
+		all = append(all, es...)
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	if over && int64(total) > limit {
+		logEvent("request still over Copilot's body limit after image fitting", "bytes", itoa(total), "limit", itoa(int(limit)))
+	}
+	return applyEdits(b, all, make([]byte, 0, total+64))
+}
+
+// imageSide returns the longer side of an image from its header, 0 if unknown.
+// side returns the longer side of the image, 0 if unknown. PNG and GIF keep
+// the size in the first bytes; a JPEG may need more (EXIF comes first).
+func (r imgRef) side(b []byte) int {
+	for _, n := range []int{4 << 10, 256 << 10} {
+		b64 := r.head(b, n)
+		head, err := base64.StdEncoding.DecodeString(b64[:len(b64)/4*4])
+		if err != nil {
+			return 0
+		}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(head)); err == nil {
+			return max(cfg.Width, cfg.Height)
+		}
+		if len(b64) < n || !bytes.HasPrefix(head, []byte{0xFF, 0xD8}) {
+			break // that was all of it, or not a JPEG (others keep the size up front)
+		}
+	}
+	return 0
+}
+
+// --- shrinking ---
+
+var imgCache = struct {
+	sync.Mutex
+	m     map[[32]byte]string
+	order [][32]byte
+	bytes int
+}{m: map[[32]byte]string{}}
+
+// shrinkCached downscales one base64 image to JPEG. With onlySmaller the
+// result must be smaller than the input. "" results are cached too.
+func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
+	h := sha256.New()
+	var hdr [9]byte
+	binary.BigEndian.PutUint32(hdr[:4], uint32(side))
+	if onlySmaller {
+		hdr[4] = 1
+	}
+	h.Write(hdr[:])
+	h.Write([]byte(b64))
+	var k [32]byte
+	h.Sum(k[:0])
+	imgCache.Lock()
+	v, hit := imgCache.m[k]
+	imgCache.Unlock()
+	if !hit {
+		v, _ = shrinkImage(b64, side, onlySmaller)
+		imgCache.Lock()
+		if _, dup := imgCache.m[k]; !dup {
+			imgCache.m[k] = v
+			imgCache.order = append(imgCache.order, k)
+			imgCache.bytes += len(v) + 64
+			for imgCache.bytes > imgCacheMaxBytes && len(imgCache.order) > 0 {
+				old := imgCache.order[0]
+				imgCache.order = imgCache.order[1:]
+				imgCache.bytes -= len(imgCache.m[old]) + 64
+				delete(imgCache.m, old)
+			}
+		}
+		imgCache.Unlock()
+	}
+	return v, v != ""
+}
+
+// shrinkImage: long side at most side, JPEG, transparency on white.
+func shrinkImage(b64 string, side int, onlySmaller bool) (string, bool) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > imgMaxPixels {
+		return "", false
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", false
+	}
+	bnd := src.Bounds()
+	w, h := bnd.Dx(), bnd.Dy()
+	nw, nh := w, h
+	if max(w, h) > side {
+		if w >= h {
+			nw, nh = side, max(1, h*side/w)
+		} else {
+			nw, nh = max(1, w*side/h), side
+		}
+	}
+	flat := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(flat, flat.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
+	draw.Draw(flat, flat.Bounds(), src, bnd.Min, draw.Over)
+	dst := flat
+	if nw != w || nh != h {
+		dst = boxResize(flat, nw, nh)
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: imgQuality}); err != nil {
+		return "", false
+	}
+	if onlySmaller && out.Len() >= len(raw) {
+		return "", false
+	}
+	return base64.StdEncoding.EncodeToString(out.Bytes()), true
+}
+
+// boxResize averages source pixels per target pixel (downscaling only).
+func boxResize(src *image.RGBA, nw, nh int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < nh; y++ {
+		y0, y1 := y*h/nh, (y+1)*h/nh
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := 0; x < nw; x++ {
+			x0, x1 := x*w/nw, (x+1)*w/nw
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var r, g, bl, a, n uint32
+			for sy := y0; sy < y1; sy++ {
+				row := src.Pix[sy*src.Stride+x0*4 : sy*src.Stride+x1*4]
+				for i := 0; i < len(row); i += 4 {
+					r += uint32(row[i])
+					g += uint32(row[i+1])
+					bl += uint32(row[i+2])
+					a += uint32(row[i+3])
+					n++
+				}
+			}
+			o := y*dst.Stride + x*4
+			dst.Pix[o] = uint8(r / n)
+			dst.Pix[o+1] = uint8(g / n)
+			dst.Pix[o+2] = uint8(bl / n)
+			dst.Pix[o+3] = uint8(a / n)
+		}
+	}
+	return dst
+}
+
+// --- cleaning after an upstream 400 ---
+
+// cleanImages drops images that do not decode and strips JPEG ICC profiles.
+// nil: nothing to clean (the 400 had another cause).
+func (s *server) cleanImages(b []byte, ep endpoint) []byte {
+	if !hasImage(b, ep) {
+		return nil
+	}
+	var edits []edit
+	for _, r := range findImages(b) {
+		raw, err := decodeB64(r.payload(b))
+		if err != nil {
+			edits = append(edits, edit{span: r.part, rep: r.textBlock(imgCorruptNote)})
+			s.stats.imagesCleaned.Add(1)
+			continue
+		}
+		if fixed, ok := stripJPEGICC(raw); ok {
+			enc := base64.StdEncoding.EncodeToString(fixed)
+			if r.url {
+				edits = append(edits, edit{span: r.data, rep: quoteJSON("data:image/jpeg;base64," + enc)})
+			} else {
+				edits = append(edits, edit{span: r.data, rep: quoteJSON(enc)}, edit{span: r.mtype, rep: []byte(`"image/jpeg"`)})
+			}
+			s.stats.imagesCleaned.Add(1)
+			continue
+		}
+		if !decodes(raw) {
+			edits = append(edits, edit{span: r.part, rep: r.textBlock(imgCorruptNote)})
+			s.stats.imagesCleaned.Add(1)
+		}
+	}
+	if len(edits) == 0 {
+		return nil
+	}
+	return applyEdits(b, edits, nil)
+}
+
+func decodeB64(s string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
+	}
+	return raw, err
+}
+
+// decodes reports whether Go can decode the image. Formats Go does not read
+// (WebP and others) and images too large to try count as fine.
+func decodes(raw []byte) bool {
+	switch http.DetectContentType(raw) {
+	case "image/png", "image/jpeg", "image/gif":
+	default:
+		return true
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return false
+	}
+	if cfg.Width*cfg.Height > imgMaxPixels {
+		return true
+	}
+	_, _, err = image.Decode(bytes.NewReader(raw))
+	return err == nil
+}
+
+// stripJPEGICC removes APP2 "ICC_PROFILE" segments; false when there are none.
+func stripJPEGICC(raw []byte) ([]byte, bool) {
+	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		return nil, false
+	}
+	out := make([]byte, 0, len(raw))
+	out = append(out, raw[:2]...)
+	found := false
+	i := 2
+	for i+4 <= len(raw) {
+		if raw[i] != 0xFF {
+			return nil, false
+		}
+		marker := raw[i+1]
+		if marker == 0xDA { // start of scan: entropy-coded data follows
+			break
+		}
+		if marker == 0xFF { // fill byte
+			out = append(out, raw[i])
+			i++
+			continue
+		}
+		n := int(binary.BigEndian.Uint16(raw[i+2 : i+4]))
+		end := i + 2 + n
+		if n < 2 || end > len(raw) {
+			return nil, false
+		}
+		if marker == 0xE2 && bytes.HasPrefix(raw[i+4:end], []byte("ICC_PROFILE\x00")) {
+			found = true
+		} else {
+			out = append(out, raw[i:end]...)
+		}
+		i = end
+	}
+	if !found {
+		return nil, false
+	}
+	return append(out, raw[i:]...), true
+}
