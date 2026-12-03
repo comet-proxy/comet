@@ -300,3 +300,14 @@ func TestEstimateTokens(t *testing.T) {
 		t.Fatalf("estimate %d", n)
 	}
 }
+
+func TestEmbeddingsStringInputWrapped(t *testing.T) {
+	body := `{"model":"text-embedding-3-small","input":"hi"}`
+	ri := scan(t, epEmbeddings, body)
+	if got := string(applyEdits([]byte(body), ri.edits, nil)); got != `{"model":"text-embedding-3-small","input":["hi"]}` {
+		t.Fatalf("got %s", got)
+	}
+	if ri = scan(t, epEmbeddings, `{"model":"m","input":["a","b"]}`); len(ri.edits) != 0 {
+		t.Fatal("array input must pass unchanged")
+	}
+}

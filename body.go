@@ -53,7 +53,18 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	ri.modelSpan = m[kModel].value
 	ri.model = strValue(b, m[kModel].value)
 	ri.stream = isTrue(b, m[kStream].value)
-	if ri.ep == epEmbeddings || ri.ep == epCount {
+	if ri.ep == epCount {
+		return nil
+	}
+	if ri.ep == epEmbeddings {
+		// Copilot's /embeddings only accepts an array input (a string is a bare 400).
+		var in [1]member
+		if scanTop(b, in[:], "input") && in[0].found() && b[in[0].value.start] == '"' {
+			sp := in[0].value
+			rep := make([]byte, 0, sp.end-sp.start+2)
+			rep = append(append(append(rep, '['), b[sp.start:sp.end]...), ']')
+			ri.edits = append(ri.edits, edit{span: sp, rep: rep})
+		}
 		return nil
 	}
 
