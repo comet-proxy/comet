@@ -35,9 +35,9 @@ type gemOpts struct {
 	upModel     string
 	stream      bool
 	stripParts  bool
-	media       map[int][]cpart                       // prepared parts by part offset (media.go)
-	docx        func(name string, data []byte) []byte // nil: docx not converted
-	search      bool                                  // emulate googleSearch (search.go)
+	media       map[int][]cpart // prepared parts by part offset (media.go)
+	attach      *server         // attachment-to-text converters (attach.go); nil: none
+	search      bool            // emulate googleSearch (search.go)
 }
 
 type gemResult struct {
@@ -666,10 +666,12 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 			if err == nil && len(dec) <= 1<<20 {
 				return cpart{text: appendQuoted(nil, dec)}, true
 			}
-		case t.o.docx != nil && (mime == docxMime || mime == "" || mime == "application/octet-stream" || mime == "application/zip"):
-			if dec, err := base64.StdEncoding.DecodeString(strValue(b, data)); err == nil && isDocx(mime, dec) {
+		case t.o.attach != nil && t.o.attach.acceptsAttachment(mime):
+			if dec, err := base64.StdEncoding.DecodeString(strValue(b, data)); err == nil {
 				name := strValue(b, field2(b, id, "displayName", "display_name"))
-				return cpart{text: t.o.docx(name, dec)}, true
+				if text, ok := t.o.attach.attachmentText(mime, name, dec); ok {
+					return cpart{text: text}, true
+				}
 			}
 		}
 		return t.unsupported(mime, ci, pi)

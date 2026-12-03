@@ -200,8 +200,8 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		return
 	}
 	opts := gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts, search: s.cfg.WebSearch}
-	if s.cfg.DocxText {
-		opts.docx = s.docxPart
+	if len(s.converters()) > 0 {
+		opts.attach = s
 	}
 	opts.media = s.prepareMedia(ctx, bb.b)
 	dst := getBuf(len(bb.b) + len(bb.b)/8 + 4096)

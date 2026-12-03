@@ -157,3 +157,14 @@ func BenchmarkGeminiStreamText(b *testing.B) {
 		f.feed(ev)
 	}
 }
+
+func BenchmarkAttachmentGate5MB(b *testing.B) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("lorem ipsum ", 5<<20/12) + `"}]}`)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if mayHaveAttachments(body) {
+			b.Fatal("false positive")
+		}
+	}
+}

@@ -39,7 +39,7 @@
 | `COMET_PIN_ITEM_IDS` | `1` | Responses：保持流里输出条目的 id 一致 |
 | `COMET_CONTEXT_ERRORS` | `1` | 按各协议格式改写 Copilot 的超长上下文报错 |
 | `COMET_CONTEXT_CHECK` | `0` | 估算超出目录上限时在本地拒绝 |
-| `COMET_DOCX_TEXT` | `1` | Gemini：Word 文档转纯文本 |
+| `COMET_DOCX_TEXT` | `1` | Word 附件转纯文本（Gemini、chat、messages 三个入口） |
 | `COMET_VIDEO_FRAMES` | `0` | Gemini：视频转宫格图（需要 ffmpeg） |
 | `COMET_FFMPEG`、`COMET_FFPROBE` | `ffmpeg`、`ffprobe` | 两个程序的路径 |
 | `COMET_VIDEO_MAX_SHEETS` | `4` | 每段视频最多几张宫格图（每张 16 帧） |
@@ -73,7 +73,7 @@
 | 功能 | 开关 | 默认 | 理由 |
 |---|---|---|---|
 | 超长上下文报错改写 | `COMET_CONTEXT_ERRORS` | **开** | Copilot 对超长提示词返回 `model_max_prompt_tokens_exceeded`，客户端都不认识。comet 把它改写成各协议自己的报错，客户端就会自动压缩历史：OpenAI/Codex 用 `context_length_exceeded`，Anthropic/Claude Code 用 `prompt is too long: N tokens > M maximum`，Gemini 用 `The input token count (N) exceeds …`。只改写报错，没有风险。 |
-| Word 转文本 | `COMET_DOCX_TEXT` | **开** | Gemini 入口的 `.docx` 内联数据转成纯文本，保留段落、表格和换行，上限 1 MiB。纯 Go 实现，有 zip 炸弹防护。不开的话文档只会变成一段占位说明。 |
+| Word 转文本 | `COMET_DOCX_TEXT` | **开** | `.docx` 附件转成一段文本，保留段落、表格和换行，上限 1 MiB。覆盖的位置：Gemini 的 `inlineData` 和下载来的 `fileData`、chat 里带 data URL 的 `{"type":"file"}`、Anthropic 里 base64 来源的 `{"type":"document"}`。不开的话 Copilot 收不了这个文件：`/v1/messages` 直接返回 400（`media_type must be application/pdf`），chat 里只剩一段占位说明。纯 Go 实现，有 zip 炸弹防护。读不出来的文件换成一句说明，请求照常发出。PDF 等其他类型原样不动。 |
 | 本地超限预检 | `COMET_CONTEXT_CHECK` | 关 | 按估算 token 数和模型目录里的 `max_prompt_tokens` 在本地拒绝。Copilot 自己 1 秒内就会拒绝真正超限的请求；估算本来不精确；目录里的上限也不是每个模型都严格执行（实测 Claude 接受了 18 万 token，而目录写的是 12.8 万）。收益小，还可能误拒正常请求。 |
 | 视频抽帧 | `COMET_VIDEO_FRAMES` | 关 | Gemini 入口的 `video/*` 均匀抽帧，每 16 帧拼成一张 4x4 宫格 JPEG，最多 `COMET_VIDEO_MAX_SHEETS` 张，并附说明告诉模型没有音轨。需要宿主机装 ffmpeg 和 ffprobe，比较耗 CPU。播放列表和 concat 脚本一律拒绝，ffmpeg 只允许读本地文件。 |
 | 下载 `fileData` 链接 | `COMET_FETCH_URLS` | 关 | 下载 http(s) 链接的 `fileData`，按内联数据处理：图片、视频（配合抽帧）、docx、文本和 JSON。这会让 comet 去访问客户端指定的地址，所以要手动开启。内网、回环、链路本地和 CGNAT 地址在建立连接时拦截，重定向和 DNS 重绑定也在拦截范围内。限额：单个文件 `COMET_FETCH_MAX_BYTES`，每个请求最多 10 个文件、合计 64 MiB。链接的查询串不会写进日志，也不会出现在发给模型的说明里。 |

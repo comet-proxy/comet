@@ -75,6 +75,10 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		ri.requestID = newUUID()
 	}
 	le.id = ri.requestID
+	if nb := s.convertAttachments(bb.b, ep); nb != nil {
+		bb.replace(nb) // sole holder of the body here; spans below are taken from the new bytes
+		le.upIn = int64(len(nb))
+	}
 	if err := scanRequest(bb.b, ri, r.Header.Get("X-Session-Id")); err != nil {
 		le.status = 400
 		s.writeError(w, ep, 400, "invalid_request_error", err.Error())

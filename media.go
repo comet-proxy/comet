@@ -166,14 +166,13 @@ func (s *server) fetchParts(ctx context.Context, uri, declared string, mu *sync.
 		if s.cfg.VideoFrames {
 			return s.videoParts(ctx, data, mt)
 		}
-	case mt == docxMime:
-		if s.cfg.DocxText {
-			return []cpart{{text: s.docxPart(name, data)}}
-		}
 	case strings.HasPrefix(mt, "text/") || mt == "application/json" || mt == "application/xml":
 		if utf8.Valid(data) && len(data) <= 1<<20 {
 			return []cpart{{text: appendQuoted(nil, []byte("[file "+name+"]\n"+string(data)))}}
 		}
+	}
+	if text, ok := s.attachmentText(mt, name, data); ok {
+		return []cpart{{text: text}}
 	}
 	return noteParts("[file " + name + " (" + mt + ") was downloaded but this type is not supported by Copilot]")
 }

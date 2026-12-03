@@ -1,8 +1,7 @@
 package main
 
-// Word (.docx) -> plain text (COMET_DOCX_TEXT, default on). Copilot takes
-// only text and images in chat content, so a docx attachment would otherwise
-// become a placeholder. The body text of word/document.xml is kept:
+// Word (.docx) -> plain text (COMET_DOCX_TEXT, default on), registered as a
+// textConverter in attach.go. The body text of word/document.xml is kept:
 // paragraphs, line breaks, tabs and table cells. Images, headers, footers,
 // comments and formatting are not.
 
@@ -104,31 +103,4 @@ func docxText(data []byte) (text string, truncated bool, err error) {
 		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
 	}
 	return strings.TrimSpace(text), truncated, nil
-}
-
-// docxPart renders the text part sent upstream for a docx attachment.
-func (s *server) docxPart(name string, data []byte) []byte {
-	text, cut, err := docxText(data)
-	if err != nil || text == "" {
-		s.stats.docxFailed.Add(1)
-		msg := "[Word document"
-		if name != "" {
-			msg += " " + name
-		}
-		msg += " could not be read"
-		if err != nil {
-			msg += ": " + err.Error()
-		}
-		return appendQuoted(nil, []byte(msg+"]"))
-	}
-	s.stats.docxConverted.Add(1)
-	head := "[Word document"
-	if name != "" {
-		head += " " + name
-	}
-	head += ", converted to plain text; images and formatting are not included]\n"
-	if cut {
-		text += "\n[truncated at 1 MiB]"
-	}
-	return appendQuoted(nil, []byte(head+text))
 }

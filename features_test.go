@@ -368,3 +368,80 @@ func TestRotFile(t *testing.T) {
 		t.Fatal("reopen")
 	}
 }
+
+func TestDocxChatAndMessages(t *testing.T) {
+	doc := base64.StdEncoding.EncodeToString(makeDocx(t, "quarterly numbers"))
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+
+	// chat: file part with a data URL (slashes escaped, as some encoders do)
+	escaped := strings.ReplaceAll("data:"+docxMime+";base64,"+doc, "/", `\/`)
+	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":[{"type":"text","text":"sum up"},`+
+		`{"type":"file","file":{"filename":"q3.docx","file_data":"`+escaped+`"}}]}]}`, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	up := h.f.requests("/chat/completions")[0].body
+	var m map[string]any
+	if err := json.Unmarshal(up, &m); err != nil {
+		t.Fatalf("invalid upstream body: %s", up)
+	}
+	parts := m["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	p1 := parts[1].(map[string]any)
+	if len(parts) != 2 || p1["type"] != "text" || !strings.Contains(p1["text"].(string), "[Word document q3.docx") || !strings.Contains(p1["text"].(string), "quarterly numbers") {
+		t.Fatalf("chat parts: %v", parts)
+	}
+
+	// messages: base64 document block; a PDF next to it is left alone
+	body := `{"model":"claude-sonnet-4.5","max_tokens":10,"messages":[{"role":"user","content":[` +
+		`{"type":"document","title":"plan","source":{"type":"base64","media_type":"` + docxMime + `","data":"` + doc + `"}},` +
+		`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},` +
+		`{"type":"text","text":"what is this?"}]}]}`
+	resp, out = h.do(t, "/v1/messages", body, map[string]string{"anthropic-version": "2023-06-01"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	up = h.f.requests("/v1/messages")[0].body
+	if !json.Valid(up) || !strings.Contains(string(up), `{"type":"text","text":"[Word document plan, converted`) ||
+		!strings.Contains(string(up), "quarterly numbers") || !strings.Contains(string(up), `"media_type":"application/pdf"`) || strings.Contains(string(up), doc) {
+		t.Fatalf("messages body: %s", up)
+	}
+	if h.s.stats.docxConverted.Load() != 2 {
+		t.Fatalf("stats: %d", h.s.stats.docxConverted.Load())
+	}
+
+	// a body without attachments is forwarded byte for byte
+	plain := `{"model":"claude-sonnet-4.5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`
+	h.do(t, "/v1/messages", plain, nil)
+	if got := h.f.requests("/v1/messages")[1].body; string(got) != plain {
+		t.Fatalf("plain body changed: %s", got)
+	}
+
+	// broken docx: a note, not a failed request
+	bad := base64.StdEncoding.EncodeToString([]byte("PK\x03\x04word/ not really a zip"))
+	h.do(t, "/v1/messages", `{"model":"claude-sonnet-4.5","max_tokens":10,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"`+docxMime+`","data":"`+bad+`"}}]}]}`, nil)
+	if got := string(h.f.requests("/v1/messages")[2].body); !strings.Contains(got, "could not be read") {
+		t.Fatalf("broken docx: %s", got)
+	}
+
+	// disabled: messages untouched, chat falls back to the strip placeholder
+	off := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.DocxText = false })
+	off.do(t, "/v1/messages", body, nil)
+	if got := string(off.f.requests("/v1/messages")[0].body); got != body {
+		t.Fatal("messages changed while disabled")
+	}
+	off.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:`+docxMime+`;base64,`+doc+`"}}]}]}`, nil)
+	if got := string(off.f.requests("/chat/completions")[0].body); strings.Contains(got, "quarterly") || !strings.Contains(got, "unsupported content omitted") {
+		t.Fatalf("chat while disabled: %s", got)
+	}
+}
+
+func TestParseDataURL(t *testing.T) {
+	if m, p, ok := parseDataURL("data:Application/PDF;base64,QUJD"); !ok || m != "application/pdf" || p != "QUJD" {
+		t.Fatal(m, p, ok)
+	}
+	for _, s := range []string{"data:text/plain,hello", "https://x/y", "data:;base64", ""} {
+		if _, _, ok := parseDataURL(s); ok {
+			t.Fatalf("%q accepted", s)
+		}
+	}
+}

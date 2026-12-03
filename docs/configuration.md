@@ -56,7 +56,7 @@ features that are on.
 | `COMET_PIN_ITEM_IDS` | `1` | Responses: keep output item ids consistent in streams |
 | `COMET_CONTEXT_ERRORS` | `1` | rewrite Copilot's over-limit error per protocol |
 | `COMET_CONTEXT_CHECK` | `0` | reject locally when the estimated prompt exceeds the catalog limit |
-| `COMET_DOCX_TEXT` | `1` | Gemini: Word documents to plain text |
+| `COMET_DOCX_TEXT` | `1` | Word attachments to plain text (Gemini, chat and messages) |
 | `COMET_VIDEO_FRAMES` | `0` | Gemini: video to contact sheets (needs ffmpeg) |
 | `COMET_FFMPEG`, `COMET_FFPROBE` | `ffmpeg`, `ffprobe` | paths of the binaries |
 | `COMET_VIDEO_MAX_SHEETS` | `4` | contact sheets per video (16 frames each) |
@@ -104,7 +104,7 @@ would otherwise fail. The other features are off.
 | Feature | Switch | Default | Why |
 |---|---|---|---|
 | Context-length errors | `COMET_CONTEXT_ERRORS` | **on** | Copilot answers an over-long prompt with `model_max_prompt_tokens_exceeded`, which no client recognises. comet rewrites it as each protocol's own error so clients compact their history: `context_length_exceeded` (OpenAI, Codex), `prompt is too long: N tokens > M maximum` (Anthropic, Claude Code), and `The input token count (N) exceeds the maximum number of tokens allowed (M).` (Gemini). It is only a rewrite of an error, so there is no risk. |
-| Word to text | `COMET_DOCX_TEXT` | **on** | On the Gemini endpoint, `.docx` inline data becomes plain text (paragraphs, tables, line breaks; at most 1 MiB). It is pure Go and has a zip-bomb guard. Without it, the document becomes a placeholder. |
+| Word to text | `COMET_DOCX_TEXT` | **on** | A `.docx` attachment becomes a text block (paragraphs, tables, line breaks; at most 1 MiB). This applies to Gemini `inlineData` and downloaded `fileData`, chat `{"type":"file"}` parts with a data URL, and Anthropic `{"type":"document"}` blocks with a base64 source. Without it, Copilot rejects the file: `/v1/messages` answers 400 `media_type must be application/pdf`, and chat drops it to a placeholder. It is pure Go and has a zip-bomb guard. A file that cannot be read becomes a short note, and the request still goes through. PDFs and other types are left as they are. |
 | Local context check | `COMET_CONTEXT_CHECK` | off | Rejects a request locally when the *estimated* prompt exceeds the catalog's `max_prompt_tokens`. Copilot already rejects real overruns in under a second, the estimate is approximate, and the catalog limit is not strict for every model (Claude accepted 180k tokens against a listed 128k). So this saves little and can reject valid requests. |
 | Video frames | `COMET_VIDEO_FRAMES` | off | On the Gemini endpoint, `video/*` parts become 4x4 contact sheets of evenly spaced frames, at most `COMET_VIDEO_MAX_SHEETS` JPEGs, with a note saying audio is missing. It needs `ffmpeg` and `ffprobe` on the host and costs CPU. Playlists and concat scripts are refused, and ffmpeg may only read the local file. |
 | Download `fileData` URLs | `COMET_FETCH_URLS` | off | `fileData` parts with an http(s) URL are downloaded and treated as inline data: images, video (with video frames), docx, and text/JSON. This makes comet fetch addresses chosen by clients, so it is opt-in. Private, loopback, link-local and CGNAT addresses are blocked at connect time (this also covers redirects and DNS rebinding). Limits: `COMET_FETCH_MAX_BYTES` per file, 10 files and 64 MiB per request. Query strings never appear in logs or notes. |

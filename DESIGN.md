@@ -1732,6 +1732,18 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
   - 实测：12 秒的 testsrc 视频，模型能描述出画面里的计时器。
 - **docx**：只取 `word/document.xml` 的正文；解压后最多读 64 MiB，转出的文本最多 1 MiB。实测：模型能准确读出文档里的代号和预算。
 
+### 14.6 附件转文本的通用层（attach.go）
+
+- **两层结构**：
+  - `textConverter` 只关心文件格式，提供 `accepts(mime)`（不解码的快速判断）、`match(mime, 字节)` 和 `text(字节)` 三个函数。
+  - 各协议只负责找到附件块：Gemini 在翻译时处理 `inlineData`，`media.go` 处理下载来的文件，`findAttachments` 处理 chat 的 `file` part 和 messages 的 `document` block。
+  - 渲染统一在 `attachmentText` 里完成：标题、截断说明，读失败时换成说明文字。
+  - 以后加新格式（比如 PDF 转文本）只需要再登记一个转换器，三个入口自动生效。
+- **chat 和 messages 的处理时机**：在 `scanRequest` 之前改写请求体（`bb.replace`），所以 model 等字段的 span 都基于新的请求体计算，不会和 `stripChatParts` 的整段改写冲突。
+- **门控**：请求体里不含 `wordprocessingml`、`.docx"`、`application/octet-stream`、`application/zip` 中任何一个时直接跳过。5 MB 的请求体扫一遍约 0.7 ms，零分配；端到端基准没有变化。
+- **data URL**：判断 MIME 前先把开头的 `\/` 还原成 `/`，因为有的 JSON 编码器会转义斜杠。
+- **实测**：gpt-4.1 走 chat 的 `file` part、claude-haiku-4.5 走 messages 的 `document`，都正确读出了内容。关掉转换时，Copilot 对 messages 入口的 docx 返回 400 `media_type must be application/pdf`。
+
 ### 14.5 日志轮转
 
 `COMET_LOG_FILE` 指定日志文件后，写入前检查大小，超过 `COMET_LOG_MAX_SIZE` 就轮转（`.1` 改名为 `.2`，依此类推），只保留 `COMET_LOG_MAX_FILES` 份。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。
