@@ -1,19 +1,46 @@
 # comet
 
-GitHub Copilot 反向代理：把一个或多个 Copilot 订阅以 OpenAI / Anthropic 兼容接口暴露出来，只做这一件事。
+GitHub Copilot 反向代理：用一个静态二进制，把一个或多个 Copilot 订阅以 OpenAI、Anthropic、Gemini 兼容接口暴露出来。
 
-- **只做 Copilot**：不接其它上游，也没有 provider 抽象层。
-- **零运行时依赖**：编译成一个约 7MB 的静态二进制（`CGO_ENABLED=0`），不需要 libc，也不加载任何动态库。目前只用到了 Go 标准库。
-- **高性能、低占用**：请求体按字节扫描，从不完整解码；响应直接流式透传；上游走 HTTP/2 长连接。空闲时 RSS 约 20MB。
-- **配置少**：有一个 token 和一个监听地址就能跑。
+[English](README.md) · [配置文档](docs/configuration.zh-CN.md) · [架构设计](DESIGN.md)
 
-架构设计见 [DESIGN.md](DESIGN.md)。
+## 特色
+
+- **主流客户端协议都支持**：OpenAI chat、Responses、Anthropic Messages 原样透传；Gemini API（`generateContent`、流式、`countTokens`）由 comet 翻译。gemini-cli 和 google-genai SDK 可以直接用 Copilot 里的 Gemini、Claude 和 GPT-4 系模型。
+- **Gemini 翻译做得完整**：
+  - `thoughtSignature` 和 Copilot 的 `reasoning_opaque` 双向对应，会话粘性保证签名落在同一账号上。
+  - 工具调用历史会自动修复：生成 id，把结果和调用配对，没有结果的调用补占位。
+  - 工具 schema 自动清洗成 Copilot 的 Gemini 模型能接受的形状；不合法的函数名会改名，并在响应里还原。
+  - Copilot 对 Gemini 模型不认 `response_format`，comet 照样能让它输出结构化 JSON。
+- **任何模型都能联网搜索**（需开启）：googleSearch 由 Copilot 自己的 Responses `web_search` 执行，中间几轮对客户端隐藏，结尾附带 `groundingMetadata` 来源。Codex 的 `/v1/alpha/search` 也用同一套搜索。
+- **处理 Copilot 读不了的附件**：Word `.docx` 在 Gemini、chat、messages 三个入口都会转成文本。需开启的：视频抽帧成宫格图；`fileData` 链接自动下载，带 SSRF 防护。
+- **客户端看得懂的超长报错**：Copilot 的超限错误被改写成各协议自己的格式（`context_length_exceeded`、`prompt is too long`、Gemini 的 token 数报错），Codex、Claude Code、gemini-cli 会自动压缩历史，而不是直接失败。
+- **多账号号池**：
+  - 同一会话固定走同一个账号，让 Copilot 的提示词缓存保持命中。
+  - 按状态码冷却：429 按 `Retry-After`，402 一直冷却到额度重置日。
+  - 只在客户端收到第一个字节之前换号。
+  - 支持 OAuth 和细粒度 PAT 两种 token，tokens 文件热加载。
+- **配置少**：一个 token 加一个监听地址就能跑，每个可选功能都有独立开关。
+
+## 性能
+
+| | |
+|---|---|
+| 二进制 | 单个静态文件，7.8 MB（压缩包 3.3 MB），不依赖 libc，没有运行时依赖 |
+| 内存 | 空闲 RSS 约 14 MB；200 路并发流压测，堆内存峰值 55 MiB（这个数字包括了同进程里的假上游和客户端） |
+| 请求扫描 | 约 9.9 GB/s，每个请求 1 次内存分配；请求体按字节扫描，从不完整解码，改写时直接拼接字节片段 |
+| 代理开销 | 基准测试中端到端每个请求约 0.1 ms（客户端 → comet → 上游，均走回环 HTTP） |
+| Gemini 翻译 | 请求翻译约 1.6 GB/s；响应转换时，每个流式文本事件 0 次内存分配 |
+| 流式 | 收到就立即刷出；上游走 HTTP/2 长连接，不开压缩；保活 ping 只在事件边界发送 |
+| 内存安全 | 请求体有全局内存预算，缓冲区池化，并发数有上限；下载、视频、附件都有大小限制 |
+
+可以自己复现：`go test -run '^$' -bench . ./...` 和 `scripts/soak.sh`。
 
 ## 快速开始
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# 可选参数：sh -s -- --version v0.1.0 --dir ~/.local/bin --systemd
+# 可选参数：sh -s -- --version v0.2.0 --dir ~/.local/bin --systemd
 # 也可以从源码装：go install github.com/comet-proxy/comet@latest
 
 comet login     # 设备码登录，token 写入 ~/.config/comet/tokens
@@ -35,29 +62,19 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 
 ## 要点
 
-- **接口**：`/v1/chat/completions`、`/v1/responses`、`/v1/responses/compact`、`/v1/messages` 原样透传（`/responses/compact` 目前 Copilot 上游返回 404，comet 照原样转发），不做协议互转。模型调错了端点时，comet 返回 400 并指明该用哪个端点。`count_tokens` 在本地估算，`/v1/models` 返回所有账号合并后的模型目录。
-- **Gemini API**：
-  - google-genai SDK、gemini-cli 这类 Gemini 客户端把地址指向 `http://host:8787` 就能用 Copilot 的模型。key 放在 `x-goog-api-key`、`?key=` 或其它常用头里都行。
-  - comet 把请求翻译成 Copilot 的 `/chat/completions`，响应再转回 Gemini 格式。流式支持 SSE（`alt=sse`）和 JSON 数组两种形式。
-  - **`thoughtSignature` 双向对应**：上游返回的 `reasoning_opaque` 转成 `thoughtSignature` 给客户端，下一轮再原样带回上游。会话粘性保证多轮对话落在签名所属的同一账号上。
-  - 工具 schema 会自动清洗成 Copilot 的 Gemini 模型能接受的形状，函数名会改成合法名字并在响应里还原。
-  - Copilot 对 Gemini 模型不认 `response_format`，所以要求 JSON 输出时，comet 会把 schema 同时写进 system 提示词。
-  - 不支持 `cachedContent`、除 googleSearch 以外的内置工具（codeExecution、urlContext 等）、`candidateCount` 大于 1。Word 文档、视频、`fileData` 链接和 googleSearch 由[可选功能](docs/configuration.zh-CN.md#可选功能)处理。
-  - 只走 `/responses` 的 GPT-5 系模型从这个入口调用会返回 400。
-- **凭据**：
-  - `gho_` / `ghu_` 会被换成 Copilot 短时 token，并在过期前自动刷新。
-  - `github_pat_`（细粒度 PAT）不能换 token，comet 直接把它当 Bearer，发往该账号自己的 `endpoints.api`。
-- **号池**：
-  - 会话粘性：同一会话固定走同一个账号，让 Copilot 的提示词缓存保持命中。
-  - 失败换号：只在客户端收到第一个字节之前换。
-  - 冷却规则：429 按 `Retry-After` 冷却整个账号；402（额度用完）只冷却该账号上的这个模型，直到额度重置日。
-  - tokens 文件热加载，`SIGHUP` 也会触发重新加载。
-- **X-Initiator**：如果最后一轮是工具结果而不是用户输入，comet 发 `agent`，与 Copilot 自家客户端的行为一致。
-- **可观测**：`/healthz`（免鉴权），以及需要 key 的 `/stats`（JSON）和 `/metrics`（Prometheus 文本格式）。访问日志每个请求一行 logfmt，任何地方都不会出现 token。
-- **安装脚本**：`install.sh` 自动识别系统（linux、darwin）和架构（amd64、arm64），从 GitHub Release 下载对应的二进制，并用 `SHA256SUMS` 校验。默认装到 `/usr/local/bin`，需要时会用 sudo。Linux 上加 `--systemd` 会顺带装好 systemd 单元和 `/etc/comet` 下的配置文件。curl 和 wget 都能用。
+- **接口**：
+  - chat、Responses（含 `/responses/compact`）、Messages、embeddings 原样透传。
+  - Gemini 路径在 `/v1beta/models/...` 下。
+  - 模型调错端点时返回 400，并指明正确的端点。
+  - `count_tokens` 和 `countTokens` 在本地估算。
+- **Gemini 的限制**：
+  - 只走 `/responses` 的模型（GPT-5 系）从 Gemini 入口调用返回 400。
+  - 不支持 `cachedContent`、googleSearch 以外的内置工具、`candidateCount` 大于 1。
+- **凭据**：`gho_` 和 `ghu_` 会换成 Copilot 短时 token 并自动刷新；`github_pat_` 直接当 Bearer 用。
+- **可观测**：`/healthz` 免鉴权；`/stats` 和 `/metrics` 需要 key。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。
 - **部署**：
-  - systemd：`deploy/` 下提供 socket 激活单元，重启期间新连接排队，不会被拒。
-  - Docker：`deploy/Dockerfile`，基于 scratch 镜像。
+  - `install.sh` 从 GitHub Release 下载对应平台的二进制并校验 SHA256；加 `--systemd` 还会装好 systemd 单元。
+  - `deploy/` 下提供 socket 激活单元（重启期间不拒绝连接）和 Dockerfile。
 
 ## 配置
 

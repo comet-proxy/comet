@@ -1,23 +1,62 @@
 # comet
 
 A GitHub Copilot reverse proxy. It exposes one or more Copilot subscriptions as
-OpenAI- and Anthropic-compatible APIs, and does nothing else.
+OpenAI-, Anthropic- and Gemini-compatible APIs from a single static binary.
 
-- **Copilot only.** No other providers and no provider abstraction.
-- **No runtime dependencies.** One static binary of about 7 MB (`CGO_ENABLED=0`), no libc and no shared libraries.
-  Today it uses only the Go standard library.
-- **Fast and small.** Bodies are scanned at the byte level and never fully decoded,
-  responses stream straight through, and upstream connections use HTTP/2.
-  Idle RSS is about 20 MB.
-- **Little to configure.** A token and a listen address are enough.
+[中文说明](README.zh-CN.md) · [Configuration](docs/configuration.md) · [Architecture (DESIGN.md)](DESIGN.md)
 
-[中文说明](README.zh-CN.md) · [Architecture (DESIGN.md)](DESIGN.md)
+## Highlights
+
+- **Every major client protocol.** OpenAI chat, Responses and Anthropic Messages
+  pass straight through. The Gemini API (`generateContent`, streaming,
+  `countTokens`) is translated, so gemini-cli and the google-genai SDKs work
+  against Copilot's Gemini, Claude and GPT-4-class models.
+- **Gemini done properly.** `thoughtSignature` round-trips through Copilot's
+  `reasoning_opaque`, and session affinity keeps it on the right account. Tool-call
+  history is repaired: ids are generated, results are paired with their calls, and
+  unanswered calls get placeholders. Tool schemas are cleaned into shapes Copilot's
+  Gemini models accept, and unsafe function names are renamed and restored.
+  Structured JSON output works even though Copilot ignores `response_format` for
+  Gemini.
+- **Web search for any model** *(opt-in)*. `googleSearch` runs through Copilot's
+  own Responses `web_search` in hidden rounds inside one stream, with
+  `groundingMetadata` sources. The same search also serves Codex's
+  `/v1/alpha/search`.
+- **Attachments Copilot can't read.** Word `.docx` files become text on the Gemini,
+  chat and messages endpoints. *(Opt-in:)* videos become frame contact sheets, and
+  `fileData` URLs are downloaded with an SSRF guard.
+- **Context errors clients understand.** Copilot's over-limit error is rewritten into
+  each protocol's own form (`context_length_exceeded`, `prompt is too long`,
+  Gemini's token-count error), so Codex, Claude Code and gemini-cli compact their
+  history instead of failing.
+- **Multi-account pool.** Requests from one session stay on one account
+  (rendezvous hashing), which keeps Copilot's prompt cache warm. Accounts cool
+  down per status: 429 `Retry-After`, 402 until the quota reset date. comet fails
+  over to another account only before the first byte reaches the client. OAuth
+  and fine-grained PAT tokens are both supported, and the tokens file is
+  hot-reloaded.
+- **Little to configure.** A token and a listen address are enough. Every optional
+  feature has its own switch; see [docs/configuration.md](docs/configuration.md).
+
+## Performance
+
+| | |
+|---|---|
+| Binary | one static file, 7.8 MB (3.3 MB compressed); no libc, no runtime dependencies |
+| Memory | about 14 MB RSS when idle. A soak test with 200 concurrent streams peaks at 55 MiB heap, and that figure includes the fake upstream and the client running in the same process |
+| Request scanning | about 9.9 GB/s with 1 allocation per request. Bodies are scanned at the byte level and never fully decoded; edits splice byte spans |
+| Proxy overhead | about 0.1 ms per request end to end in the benchmark (client → comet → upstream over loopback HTTP) |
+| Gemini translation | about 1.6 GB/s for request translation; 0 allocations per streamed text event when converting the response |
+| Streaming | responses are flushed as they arrive. Upstream uses HTTP/2 keep-alive without compression; keepalive pings are sent only at event boundaries |
+| Memory safety | a global budget for request bodies, pooled buffers, a concurrency cap, and size limits on every download, video and attachment |
+
+Run them yourself with `go test -run '^$' -bench . ./...` and `scripts/soak.sh`.
 
 ## Quick start
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# options: sh -s -- --version v0.1.0 --dir ~/.local/bin --systemd
+# options: sh -s -- --version v0.2.0 --dir ~/.local/bin --systemd
 # or from source: go install github.com/comet-proxy/comet@latest
 
 comet login          # GitHub device flow; saves to ~/.config/comet/tokens
@@ -67,33 +106,19 @@ wrong endpoint, comet returns a 400 that names the right one.
 
 ## Gemini API
 
-Gemini clients such as the google-genai SDKs and gemini-cli can use Copilot models
-through comet. Point them at `http://host:8787`. The key can go in `x-goog-api-key`,
-in `?key=`, or in any of the usual headers. comet translates each request to Copilot's
-`/chat/completions` and translates the response back. Streaming is supported in both
-SSE (`alt=sse`) and JSON-array form.
+Point Gemini clients at `http://host:8787`. The key goes in `x-goog-api-key`, in
+`?key=`, or in any of the usual headers. Requests are translated to Copilot's
+`/chat/completions`; streaming works in both SSE (`alt=sse`) and JSON-array form.
+DESIGN.md section 13 has the full mapping.
 
-- Any model that Copilot serves on chat can be used, including Gemini, Claude and
-  GPT-4-class models. Models served only on `/responses` (GPT-5 family) get a 400.
-- The translation covers text, images, `systemInstruction`, `generationConfig`,
-  function declarations and `toolConfig`. It also covers function call and response
-  history: ids are generated when the client sends none, results are paired with
-  their calls, and calls that never got a result get a placeholder. Tool schemas are
-  cleaned to the shapes Copilot's Gemini models accept, and function names are made
-  safe and restored in responses.
-- **`thoughtSignature` round-trips.** Copilot's `reasoning_opaque` comes back as
-  `thoughtSignature`, and comet sends it upstream again on the next turn. Session
-  affinity keeps the conversation on the account the signature belongs to.
-- **Structured output.** Copilot ignores `response_format` for Gemini models, so when
-  `responseMimeType` is `application/json` comet also puts the schema into the system
-  prompt.
-- **Not supported:** `cachedContent` (Copilot caches prompts implicitly), the built-in
-  tools other than `googleSearch` (`codeExecution`, `urlContext` and so on),
-  `candidateCount` > 1, and image or audio output. PDF and audio parts become a text
-  placeholder; with `COMET_STRIP_PARTS=0` they return a 400 instead. Word documents,
-  video, `fileData` URLs and `googleSearch` are handled by the [optional features](docs/configuration.md#optional-features).
-- Errors use Gemini's shape (`{"error":{"code","message","status"}}`). A 402 (quota
-  exhausted) is reported as 429 `RESOURCE_EXHAUSTED`.
+- Any model that Copilot serves on chat works. Models served only on `/responses`
+  (GPT-5 family) get a 400.
+- Not supported: `cachedContent` (Copilot caches prompts implicitly), built-in
+  tools other than `googleSearch`, `candidateCount` > 1, and image or audio output.
+  PDF and audio parts become a text placeholder; with `COMET_STRIP_PARTS=0` they
+  return a 400 instead.
+- Errors use Gemini's shape. A 402 (quota exhausted) is reported as 429
+  `RESOURCE_EXHAUSTED`.
 
 ## Tokens
 
