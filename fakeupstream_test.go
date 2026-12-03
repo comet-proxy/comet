@@ -20,6 +20,7 @@ type reply struct {
 	body   string   // used when chunks is empty
 	chunks []string // SSE chunks, written with gap between them
 	gap    time.Duration
+	delay  time.Duration // before the headers
 }
 
 type recorded struct {
@@ -129,6 +130,13 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		} else {
 			rep.header = map[string]string{"Content-Type": "text/event-stream"}
 			rep.chunks = []string{"data: {\"a\":1}\n\n", "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n", "data: [DONE]\n\n"}
+		}
+	}
+	if rep.delay > 0 {
+		select {
+		case <-time.After(rep.delay):
+		case <-r.Context().Done():
+			return
 		}
 	}
 	for k, v := range rep.header {

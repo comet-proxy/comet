@@ -159,6 +159,16 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		}
 	}
 	defer releaseHeld()
+	var cw *commitWriter
+	clientStream := ri.stream
+	if ri.gem != nil {
+		clientStream = ri.gem.action == gemStreamGenerate
+	}
+	if clientStream && s.cfg.EarlyCommit > 0 {
+		cw = s.newCommitWriter(w, ri, start)
+		w = cw
+		defer cw.finish()
+	}
 	cands := s.pool.pick(ri.sess, ri.upModel, s.cfg.MaxTries)
 	if len(cands) == 0 {
 		le.status = 503
@@ -181,7 +191,13 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		le.tries++
 		le.acct = a.id
 		a.lastUsed.Store(time.Now().UnixNano())
+		if cw != nil {
+			cw.wait(true)
+		}
 		resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
+		if cw != nil {
+			cw.wait(false)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				le.status = 499

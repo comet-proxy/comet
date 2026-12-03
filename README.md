@@ -22,6 +22,9 @@ OpenAI-, Anthropic- and Gemini-compatible APIs from a single static binary.
   own Responses `web_search` in hidden rounds inside one stream, with
   `groundingMetadata` sources. The same search also serves Codex's
   `/v1/alpha/search`.
+- **Slow reasoning behind a proxy.** Copilot can hold back response headers while a
+  model thinks (30 s measured). After 20 s comet sends the headers and keepalives
+  itself, so Cloudflare-style proxies do not cut the stream, and failover still works.
 - **Images that would fail.** Copilot's chat endpoint rejects bodies over 5 MiB, Claude
   rejects images over 10 MiB or 8000 px, and a corrupt image fails every later turn.
   comet downscales, trims the oldest images, or drops broken ones, but only when the

@@ -228,7 +228,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		}
 		extra = int64(len(bb.b))
 	}
-	opts := gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts, search: s.cfg.WebSearch}
+	opts := gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts, search: s.cfg.WebSearch, keepToolURLs: !s.cfg.ToolResultImages}
 	if len(s.converters()) > 0 {
 		opts.attach = s
 	}

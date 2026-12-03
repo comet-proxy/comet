@@ -5,8 +5,10 @@ package main
 // string interiors and never decoded; only small structured parts are.
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,13 +33,14 @@ type gemReq struct {
 }
 
 type gemOpts struct {
-	clientModel string
-	upModel     string
-	stream      bool
-	stripParts  bool
-	media       map[int][]cpart // prepared parts by part offset (media.go)
-	attach      *server         // attachment-to-text converters (attach.go); nil: none
-	search      bool            // emulate googleSearch (search.go)
+	clientModel  string
+	upModel      string
+	stream       bool
+	stripParts   bool
+	media        map[int][]cpart // prepared parts by part offset (media.go)
+	attach       *server         // attachment-to-text converters (attach.go); nil: none
+	search       bool            // emulate googleSearch (search.go)
+	keepToolURLs bool            // leave data URL images in tool results as text (COMET_TOOL_RESULT_IMAGES=0)
 }
 
 type gemResult struct {
@@ -593,6 +596,12 @@ func (t *gtr) user(parts span, ci int) bool {
 			}
 			content := frContent(b, fr)
 			var imgs []cpart
+			// screenshots a tool returned as data URL strings: images, not text
+			// (as text a 3 MB screenshot counts as ~2 million tokens)
+			if nc, found := extractDataURLImages(content); len(found) > 0 && !t.o.keepToolURLs {
+				content, imgs = nc, found
+				t.vision = true
+			}
 			forEachElem(b, field(b, fr, "parts"), func(q span) bool {
 				if p, ok := t.inline(q, ci, pi); ok && p.img {
 					imgs = append(imgs, p)
@@ -662,6 +671,9 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 	if id := field2(b, p, "inlineData", "inline_data"); id.ok() {
 		mime := strings.ToLower(strValue(b, field2(b, id, "mimeType", "mime_type")))
 		data := field(b, id, "data")
+		if mime == "" || mime == "application/octet-stream" {
+			mime = sniffImageB64(interior(b, data), mime) // an image with no declared type is still an image
+		}
 		switch {
 		case strings.HasPrefix(mime, "image/"):
 			raw := interior(b, data)
@@ -1045,4 +1057,82 @@ func (t *gtr) genConfig(sp span) (out []byte, includeThoughts bool, gerr *gemErr
 // randCallID makes an id for a response tool call that came without one.
 func randCallID() string {
 	return "call_" + strings.ReplaceAll(newUUID(), "-", "")[:24]
+}
+
+// sniffImageB64 returns the image type of a base64 payload from its first
+// bytes, or def when it is not an image.
+func sniffImageB64(b64 []byte, def string) string {
+	head := bytes.ReplaceAll(b64[:min(len(b64), 96)], []byte(`\/`), []byte("/"))
+	raw, err := base64.StdEncoding.DecodeString(string(head[:len(head)/4*4]))
+	if err != nil || len(raw) == 0 {
+		return def
+	}
+	if mt := http.DetectContentType(raw); strings.HasPrefix(mt, "image/") {
+		return mt
+	}
+	return def
+}
+
+// extractDataURLImages moves "data:image/...;base64,..." URLs out of escaped
+// JSON text (a tool result) into image parts, leaving "[image N attached]".
+// The text may be escaped once or twice, so "\/" and "\\/" are read as "/".
+func extractDataURLImages(text []byte) ([]byte, []cpart) {
+	if !bytes.Contains(text, []byte("data:image")) {
+		return text, nil
+	}
+	var out []byte
+	var imgs []cpart
+	i := 0
+	for {
+		j := bytes.Index(text[i:], []byte("data:image"))
+		if j < 0 {
+			break
+		}
+		j += i
+		k := j + len("data:")
+		var mime, payload []byte
+		// media type up to ";base64,", with escaped slashes
+		for k < len(text) && text[k] != ';' && len(mime) < 64 {
+			if text[k] != '\\' {
+				mime = append(mime, text[k])
+			}
+			k++
+		}
+		if !bytes.HasPrefix(text[k:], []byte(";base64,")) || !bytes.HasPrefix(mime, []byte("image/")) {
+			out = append(out, text[i:j+5]...)
+			i = j + 5
+			continue
+		}
+		k += len(";base64,")
+		for k < len(text) {
+			c := text[k]
+			switch {
+			case c == '\\':
+				k++ // escape before '/'
+				continue
+			case isLetter(c) || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=':
+				payload = append(payload, c)
+				k++
+				continue
+			}
+			break
+		}
+		// a stray trailing backslash belongs to the next escape, not the payload
+		for k > j && text[k-1] == '\\' {
+			k--
+		}
+		if len(payload) < 16 {
+			out = append(out, text[i:k]...)
+			i = k
+			continue
+		}
+		imgs = append(imgs, cpart{img: true, mime: strings.ToLower(string(mime)), data: payload})
+		out = append(out, text[i:j]...)
+		out = append(out, "[image "+strconv.Itoa(len(imgs))+" attached]"...)
+		i = k
+	}
+	if len(imgs) == 0 {
+		return text, nil
+	}
+	return append(out, text[i:]...), imgs
 }

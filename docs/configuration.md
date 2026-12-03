@@ -31,10 +31,11 @@ features that are on.
 | `COMET_MAX_BODY` | `16MiB` | per request (413 above it) |
 | `COMET_BODY_BUDGET` | `128MiB` | total request bodies held in memory (503 when full) |
 | `COMET_MAX_CONCURRENCY` | `512` | requests in flight (503 above it) |
-| `COMET_HEADER_TIMEOUT` | `120s` | streaming: wait for upstream headers |
+| `COMET_HEADER_TIMEOUT` | `5m` | streaming: wait for upstream headers (reasoning models can hold them back; 30 s measured) |
 | `COMET_REQUEST_TIMEOUT` | `15m` | non-streaming |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming) |
 | `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries; `0` disables |
+| `COMET_STREAM_EARLY_COMMIT` | `20s` | streaming: send headers and keepalives if upstream headers take longer; `0` disables |
 | `COMET_DRAIN_TIMEOUT` | `60s` | graceful shutdown |
 | `COMET_COOLDOWN_402` | `6h` | 402 cooldown when the reset date is unknown |
 
@@ -57,6 +58,7 @@ features that are on.
 | `COMET_CONTEXT_ERRORS` | `1` | rewrite Copilot's over-limit error per protocol |
 | `COMET_CONTEXT_CHECK` | `0` | reject locally when the estimated prompt exceeds the catalog limit |
 | `COMET_DOCX_TEXT` | `1` | Word attachments to plain text (Gemini, chat and messages) |
+| `COMET_TOOL_RESULT_IMAGES` | `1` | Gemini: data URL images inside tool results become image parts |
 | `COMET_IMAGE_SHRINK` | `1` | downscale images that Copilot would reject or that do not fit |
 | `COMET_IMAGE_TRIM` | `1` | replace the oldest images when the body still does not fit |
 | `COMET_IMAGE_CLEAN` | `1` | on an upstream 400, drop undecodable images and JPEG ICC profiles, then resend once |
@@ -110,6 +112,8 @@ would otherwise fail. The other features are off.
 |---|---|---|---|
 | Context-length errors | `COMET_CONTEXT_ERRORS` | **on** | Copilot answers an over-long prompt with `model_max_prompt_tokens_exceeded`, which no client recognises. comet rewrites it as each protocol's own error so clients compact their history: `context_length_exceeded` (OpenAI, Codex), `prompt is too long: N tokens > M maximum` (Anthropic, Claude Code), and `The input token count (N) exceeds the maximum number of tokens allowed (M).` (Gemini). It is only a rewrite of an error, so there is no risk. |
 | Word to text | `COMET_DOCX_TEXT` | **on** | A `.docx` attachment becomes a text block (paragraphs, tables, line breaks; at most 1 MiB). This applies to Gemini `inlineData` and downloaded `fileData`, chat `{"type":"file"}` parts with a data URL, and Anthropic `{"type":"document"}` blocks with a base64 source. Without it, Copilot rejects the file: `/v1/messages` answers 400 `media_type must be application/pdf`, and chat drops it to a placeholder. It is pure Go and has a zip-bomb guard. A file that cannot be read becomes a short note, and the request still goes through. PDFs and other types are left as they are. |
+| Early commit | `COMET_STREAM_EARLY_COMMIT` | **on** (20s) | While a reasoning model thinks, Copilot may hold back the response headers (measured: 30 s for gpt-5.4-nano at high effort). Proxies in front of comet, such as Cloudflare at about 100 s, drop a connection that long without a byte. After 20 s without upstream headers, comet sends 200 and the stream headers itself, then keepalives. Nothing of the answer has been sent, so failover still works. If every attempt fails, the error arrives as the protocol's in-stream error instead of an HTTP status: `data: {"error":…}` (chat), `event: error` (messages), `response.failed` (Responses), or a Gemini error object. Type and code are kept, so context-length errors are still recognised. Requests that get headers within 20 s are not affected. |
+| Tool-result images | `COMET_TOOL_RESULT_IMAGES` | **on** | Tools like Codex's `view_image` put screenshots in a Gemini `functionResponse` as `"data:image/png;base64,..."` strings. As text, a 3 MB screenshot counts as about 2 million tokens, and the model sees base64 instead of a picture. comet moves each data URL into a real image part and leaves `[image N attached]` in its place. This also covers data URLs inside a serialised JSON string. |
 | Image shrink | `COMET_IMAGE_SHRINK` | **on** | Copilot's `/chat/completions` answers 413 to a body over 5 MiB, which a few screenshots reach; Gemini requests are translated to chat and share the limit. Claude models also reject an image over 10 MiB or with a side over 8000 px, on `/v1/messages` and on chat. comet downscales inline PNG, JPEG and GIF images to `COMET_IMAGE_MAX_SIDE` as JPEG (transparency becomes white) in those cases only; a request that fits is not touched. For the body limit, images under 200 KB are left alone and a result is kept only if it is smaller. Results are deterministic and cached by content hash, so the same history gives the same bytes on every turn and the prompt cache keeps its prefix. |
 | Image trim | `COMET_IMAGE_TRIM` | **on** | If the chat body is still over the limit, the oldest images in the conversation are replaced by a text note, in batches of 5, so the set changes rarely as a session grows. System prompts are never touched. Without it, the request fails with 413 on every turn from then on. |
 | Image clean | `COMET_IMAGE_CLEAN` | **on** | Every endpoint answers 400 to an image it cannot decode (truncated PNG, broken data), and such an image stays in the history, so every later turn fails too. On a 400 for a body with images, comet decodes them, replaces the ones that do not decode with a note, strips JPEG ICC profiles, and resends once. It costs nothing until such a 400 happens; if nothing needed cleaning, the 400 is returned as is. |

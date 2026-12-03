@@ -13,6 +13,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把一个或多个 Copi
   - 工具 schema 自动清洗成 Copilot 的 Gemini 模型能接受的形状；不合法的函数名会改名，并在响应里还原。
   - Copilot 对 Gemini 模型不认 `response_format`，comet 照样能让它输出结构化 JSON。
 - **任何模型都能联网搜索**（需开启）：googleSearch 由 Copilot 自己的 Responses `web_search` 执行，中间几轮对客户端隐藏，结尾附带 `groundingMetadata` 来源。Codex 的 `/v1/alpha/search` 也用同一套搜索。
+- **代理后面的慢推理**：模型思考时 Copilot 可能迟迟不回响应头（实测 30 秒）。超过 20 秒 comet 就先发响应头和保活，Cloudflare 这类代理不会断开，换号重试照常进行。
 - **处理会失败的图片**：Copilot 的 chat 入口请求体超过 5 MiB 就拒绝，Claude 拒收超过 10 MiB 或 8000 px 的图，一张坏图会让之后每一轮都失败。comet 会缩图、裁掉最早的图、去掉坏图，但只在请求原本会失败时才动，而且每轮结果一致。
 - **处理 Copilot 读不了的附件**：Word `.docx` 在 Gemini、chat、messages 三个入口都会转成文本。需开启的：视频抽帧成宫格图；`fileData` 链接自动下载，带 SSRF 防护。
 - **客户端看得懂的超长报错**：Copilot 的超限错误被改写成各协议自己的格式（`context_length_exceeded`、`prompt is too long`、Gemini 的 token 数报错），Codex、Claude Code、gemini-cli 会自动压缩历史，而不是直接失败。

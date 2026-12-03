@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"math/rand"
@@ -311,6 +312,18 @@ func TestSchemaRules(t *testing.T) {
 			`{"type":"object","properties":{"t":{"type":"array","items":{"type":"string"}},"e":{"type":"string","enum":["a"]},"n":{"type":"array","items":{}},"s":{"type":"string","description":"just text"},"enum":{"type":"string"}},"required":["t"]}`},
 		{`{"$schema":"x","type":"object","properties":{"u":{"anyOf":[{"enum":["a","b"]},{"anyOf":[{"type":"integer"}]}],"type":"string"}}}`,
 			`{"type":"object","properties":{"u":{"anyOf":[{"enum":["a","b"],"type":"string"},{"type":"integer"}]}}}`},
+		// enum deep under a union (discriminated union), nulls ignored, mixed dropped
+		{`{"type":"object","properties":{"op":{"anyOf":[{"type":"object","properties":{"kind":{"enum":["align",null]}}},{"type":"object","properties":{"kind":{"enum":["a",1]}}}]}}}`,
+			`{"type":"object","properties":{"op":{"anyOf":[{"type":"object","properties":{"kind":{"enum":["align",null],"type":"string"}}},{"type":"object","properties":{"kind":{}}}]}}}`},
+		// enum on an array moves to a created items; an enum outside unions is typed
+		{`{"type":"object","properties":{"tags":{"type":"array","enum":["x","y"]},"level":{"enum":[1,2]}}}`,
+			`{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":["x","y"]}},"level":{"enum":[1,2],"type":"integer"}}}`},
+		// a type list with empty items needs typed items
+		{`{"type":"object","properties":{"l":{"type":["ARRAY","NULL"],"items":{}}}}`,
+			`{"type":"object","properties":{"l":{"type":["array","null"],"items":{"type":"string"}}}}`},
+		// anyOf beside properties gains type object; a typeless tuple gains type array
+		{`{"type":"object","properties":{"e":{"properties":{"op":{"type":"string"}},"anyOf":[{"required":["op"]}]},"p":{"prefixItems":[{"type":"number"}]}}}`,
+			`{"type":"object","properties":{"e":{"properties":{"op":{"type":"string"}},"type":"object"},"p":{"items":{"type":"number"},"type":"array"}}}`},
 	}
 	for _, c := range cases {
 		if got := cleanStr(t, c.in, true); got != c.want {
@@ -690,4 +703,42 @@ func TestGeminiStreamArrayAndKeepalive(t *testing.T) {
 		t.Fatalf("SSE keepalive should be an empty text chunk: %q", out)
 	}
 	sseEvents(t, out)
+}
+
+func TestGeminiToolResultDataURLImages(t *testing.T) {
+	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n0123456789abcdefghij"))
+	esc := strings.ReplaceAll(png, "/", `\/`)
+	// one data URL as a plain field, one inside a serialised JSON string (escaped twice)
+	body := `{"contents":[
+	 {"role":"user","parts":[{"text":"look"}]},
+	 {"role":"model","parts":[{"functionCall":{"id":"c1","name":"view_image","args":{}}}]},
+	 {"role":"user","parts":[{"functionResponse":{"id":"c1","name":"view_image","response":{"image":"data:image/png;base64,` + esc + `","note":"[{\"image_url\":\"data:image\\/png;base64,` + strings.ReplaceAll(png, "/", `\\/`) + `\"}]"}}}]}]}`
+	if !json.Valid([]byte(body)) {
+		t.Fatal("test body invalid")
+	}
+	out, _, gerr := translateGemini([]byte(body), nil, gemOpts{upModel: "gpt-x"})
+	if gerr != nil {
+		t.Fatal(gerr.msg)
+	}
+	s := string(out)
+	if !json.Valid(out) || strings.Contains(s, "data:image/png;base64,"+png+`\"`) || !strings.Contains(s, "[image 1 attached]") || !strings.Contains(s, "[image 2 attached]") {
+		t.Fatalf("%s", out)
+	}
+	if strings.Count(s, `"image_url":{"url":"data:image/png;base64,`+png+`"}`) != 2 {
+		t.Fatalf("images not attached: %s", out)
+	}
+}
+
+func TestGeminiInlineImageWithoutMime(t *testing.T) {
+	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n0000000000000000IHDR"))
+	for _, mt := range []string{`"mimeType":"",`, `"mimeType":"application/octet-stream",`, ``} {
+		body := `{"contents":[{"role":"user","parts":[{"inlineData":{` + mt + `"data":"` + png + `"}},{"text":"what"}]}]}`
+		out, _, gerr := translateGemini([]byte(body), nil, gemOpts{upModel: "gpt-x", stripParts: true})
+		if gerr != nil {
+			t.Fatal(gerr.msg)
+		}
+		if !strings.Contains(string(out), `"url":"data:image/png;base64,`+png+`"`) {
+			t.Fatalf("%s: %s", mt, out)
+		}
+	}
 }

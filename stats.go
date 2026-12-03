@@ -55,6 +55,7 @@ type stats struct {
 	contextRejected atomic.Uint64 // COMET_CONTEXT_CHECK rejections
 	docxConverted   atomic.Uint64
 	docxFailed      atomic.Uint64
+	earlyCommits    atomic.Uint64 // streams whose headers comet sent before upstream\'s
 	imagesShrunk    atomic.Uint64
 	imagesTrimmed   atomic.Uint64
 	imagesCleaned   atomic.Uint64 // corrupt images dropped or ICC profiles stripped
@@ -162,6 +163,7 @@ func (s *server) featureStats() map[string]uint64 {
 		"context_rejected":         st.contextRejected.Load(),
 		"docx_converted":           st.docxConverted.Load(),
 		"docx_failed":              st.docxFailed.Load(),
+		"early_commits":            st.earlyCommits.Load(),
 		"images_shrunk":            st.imagesShrunk.Load(),
 		"images_trimmed":           st.imagesTrimmed.Load(),
 		"images_cleaned":           st.imagesCleaned.Load(),

@@ -211,26 +211,28 @@ var (
 	schemaLists  = []string{"anyOf", "oneOf", "allOf", "prefixItems"}
 )
 
-// walk visits every schema node; parentUnion is true for direct anyOf/oneOf branches.
-func walkSchema(n *onode, root, parentUnion bool, fn func(n *onode, root, inUnion bool)) {
+// walk visits every schema node; under is true anywhere below an anyOf or
+// oneOf (not only its direct branches: a discriminated union keeps its enums
+// in the branches' properties).
+func walkSchema(n *onode, root, under bool, fn func(n *onode, root, inUnion bool)) {
 	if n == nil || n.kind != 'o' {
 		return
 	}
-	fn(n, root, parentUnion)
+	fn(n, root, under)
 	for _, k := range schemaMaps {
 		if m := n.get(k); m != nil && m.kind == 'o' {
 			for _, v := range m.vals {
-				walkSchema(v, false, false, fn)
+				walkSchema(v, false, under, fn)
 			}
 		}
 	}
 	for _, k := range schemaSingle {
-		walkSchema(n.get(k), false, false, fn)
+		walkSchema(n.get(k), false, under, fn)
 	}
 	for _, k := range schemaLists {
 		if l := n.get(k); l != nil && l.kind == 'a' {
 			for _, v := range l.vals {
-				walkSchema(v, false, k == "anyOf" || k == "oneOf", fn)
+				walkSchema(v, false, under || k == "anyOf" || k == "oneOf", fn)
 			}
 		}
 	}
@@ -401,21 +403,41 @@ func layerB(n *onode, root, inUnion bool) bool {
 		}
 	}
 	// tuple_items
+	tuple := false
 	if pi := n.get("prefixItems"); pi != nil {
 		n.del("prefixItems")
 		if n.get("items") == nil || n.get("items").kind == 'a' {
 			n.set("items", commonSchema(pi))
 		}
-		changed = true
+		tuple = true
 	}
 	if it := n.get("items"); it != nil && it.kind == 'a' {
 		n.set("items", commonSchema(it))
+		tuple = true
+	}
+	if tuple {
+		if n.get("type") == nil {
+			n.set("type", strNode("array"))
+		}
 		changed = true
 	}
-	// enum_on_array
+	// enum_on_array: string values move to items (created if missing) when
+	// items can take them; otherwise the constraint is dropped
 	if e := n.get("enum"); e != nil && n.hasType("array") {
-		if it := n.get("items"); isObjNode(it) && it.get("enum") == nil {
-			it.set("enum", e)
+		if e.kind == 'a' && allStrNodes(e) {
+			it := n.get("items")
+			if it == nil {
+				it = objNode()
+				it.set("type", strNode("string"))
+				n.set("items", it)
+			}
+			if isObjNode(it) && it.get("enum") == nil && it.get("anyOf") == nil && it.get("oneOf") == nil &&
+				(it.get("type") == nil || (it.get("type").isStr() && it.get("type").str() == "string")) {
+				it.set("enum", e)
+				if it.get("type") == nil {
+					it.set("type", strNode("string"))
+				}
+			}
 		}
 		n.del("enum")
 		changed = true
@@ -459,33 +481,48 @@ func layerB(n *onode, root, inUnion bool) bool {
 			}
 		}
 		n.del("anyOf")
+		if n.get("type") == nil {
+			n.set("type", strNode("object"))
+		}
 		changed = true
 	}
 	if n.get("anyOf") != nil && n.get("type") != nil {
 		n.del("type")
 		changed = true
 	}
-	// array_no_items
-	if n.hasType("array") && n.get("items") == nil {
-		if t := n.get("type"); t != nil && t.kind == 'a' {
+	// array_no_items; with a type list even an empty items is rejected
+	if n.hasType("array") {
+		typeList := n.get("type") != nil && n.get("type").kind == 'a'
+		it := n.get("items")
+		switch {
+		case typeList && (it == nil || (isObjNode(it) && len(it.keys) == 0)):
 			s := objNode()
 			s.set("type", strNode("string"))
 			n.set("items", s)
-		} else {
-			n.set("items", objNode())
-		}
-		changed = true
-	}
-	// enum_no_type (union branches)
-	if inUnion && n.get("type") == nil {
-		if e := n.get("enum"); e != nil && e.kind == 'a' {
-			t := enumType(e)
-			if t == "" {
-				n.del("enum")
-			} else {
-				n.set("type", strNode(t))
-			}
 			changed = true
+		case it == nil:
+			n.set("items", objNode())
+			changed = true
+		}
+	}
+	// enum_no_type. Below a union, an enum without type is rejected whatever
+	// its values: type it from the non-null values, or drop it when they are
+	// mixed or a sibling anyOf forbids a type. Elsewhere it is accepted, and
+	// typed when the values agree.
+	if n.get("type") == nil {
+		if e := n.get("enum"); e != nil && e.kind == 'a' {
+			union := n.get("anyOf") != nil || n.get("oneOf") != nil
+			if inUnion {
+				if t := enumType(nonNullNodes(e)); t == "" || union {
+					n.del("enum")
+				} else {
+					n.set("type", strNode(t))
+				}
+				changed = true
+			} else if t := enumType(e); t != "" && !union {
+				n.set("type", strNode(t))
+				changed = true
+			}
 		}
 	}
 	// required_unknown
@@ -509,6 +546,8 @@ func layerB(n *onode, root, inUnion bool) bool {
 	return changed
 }
 
+// enumType is the JSON Schema type shared by all enum values, "" if mixed
+// or empty. Integers alone give "integer".
 func enumType(e *onode) string {
 	t := ""
 	for _, v := range e.vals {
@@ -519,16 +558,42 @@ func enumType(e *onode) string {
 		case v.kind == 's' && (string(v.raw) == "true" || string(v.raw) == "false"):
 			k = "boolean"
 		case v.kind == 's' && string(v.raw) != "null":
-			k = "number"
+			k = "integer"
+			if bytes.ContainsAny(v.raw, ".eE") {
+				k = "number"
+			}
 		default:
 			return ""
 		}
-		if t != "" && t != k {
+		switch {
+		case t == "" || t == k:
+		case (t == "integer" && k == "number") || (t == "number" && k == "integer"):
+			k = "number"
+		default:
 			return ""
 		}
 		t = k
 	}
 	return t
+}
+
+func nonNullNodes(e *onode) *onode {
+	out := &onode{kind: 'a'}
+	for _, v := range e.vals {
+		if !(v.kind == 's' && string(v.raw) == "null") {
+			out.vals = append(out.vals, v)
+		}
+	}
+	return out
+}
+
+func allStrNodes(e *onode) bool {
+	for _, v := range e.vals {
+		if !v.isStr() {
+			return false
+		}
+	}
+	return len(e.vals) > 0
 }
 
 // commonSchema merges positional item schemas into one.

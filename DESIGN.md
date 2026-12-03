@@ -1693,6 +1693,8 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 |---|---|---|
 | `COMET_CONTEXT_ERRORS` 超长报错改写 | 开 | 只改写报错，三条都满足 |
 | `COMET_DOCX_TEXT` Word 转文本 | 开 | 纯 Go 实现，原本只会得到占位说明 |
+| `COMET_STREAM_EARLY_COMMIT` 提前提交 | 开（20 秒） | 只影响 20 秒内没回响应头的流，见 14.8 |
+| `COMET_TOOL_RESULT_IMAGES` 工具结果里的图片 | 开 | 纯翻译修正，见 14.8 |
 | `COMET_IMAGE_SHRINK` / `COMET_IMAGE_TRIM` / `COMET_IMAGE_CLEAN` 图片处理 | 开 | 纯 Go 标准库实现，只在请求原本会被拒时才动，见 14.7 |
 | `COMET_CONTEXT_CHECK` 本地预检 | 关 | 估算不精确，目录上限也不严格，见 14.2 |
 | `COMET_VIDEO_FRAMES` 视频抽帧 | 关 | 依赖宿主机的 ffmpeg，耗 CPU |
@@ -1764,6 +1766,23 @@ Copilot 实测的限制（2026-12）：
 - **裁图**：算出需要裁几张，再向上取整到 5 的倍数，从最早的开始换成对应协议的文字块（responses 用 `input_text`）。
 - **清洗**：只在 dispatch 收到 400、请求体里有图片时做一次。解不开的换成文字说明，JPEG 去掉 APP2 `ICC_PROFILE` 段。什么都没改就原样返回 400，不重试。
 - **实测**：8.7 MB 的大图在 chat（gpt-4.1、claude-haiku-4.5）、messages、Gemini 入口原来分别是 413 或 400，开启后都是 200；9000 px 宽的图在 messages 和 Claude 的 chat 上原来是 400，现在是 200；截断的 PNG 在四个入口都是清洗后重发成功。
+
+### 14.8 提前提交、工具结果里的图片、schema 规则对齐
+
+- **提前提交（earlycommit.go）**：
+  - 实测 Copilot 在推理阶段会压着响应头：gpt-5.4-nano 开高推理 30.3 秒才回头，gpt-6-luna 10.6 秒，claude-haiku-4.5 开 thinking 0.4 秒，Gemini 2–3 秒。
+  - dispatch 给 ResponseWriter 套一层 `commitWriter`。只在某次 attempt 等响应头期间，定时器才会写（`wait(true/false)` 在锁内切换），所以和处理函数的写入不会交错。
+  - 提交后，之后的 200 响应头被吞掉，响应体原样透传；错误响应缓存起来，在 `finish` 里转成流内错误。`finish` 在锁内置 `closed`，之后定时器不再写，和 14 节修过的保活问题是同一种保护。
+  - Gemini 数组流在 `[` 之前发换行做保活，这在 JSON 里是合法的空白。
+  - 等响应头的超时（`COMET_HEADER_TIMEOUT`）同时从 120 秒调到 5 分钟。
+- **工具结果里的 data URL（gemini_req.go `extractDataURLImages`）**：在已经 JSON 转义过的工具结果文本里找 `data:image/…;base64,`，转义一层或两层都能识别（`\/`、`\\/`）。图片挪进紧随其后的 user 消息，和 `functionResponse.parts` 里的图片走同一条路径。
+- **缺 MIME 的 inlineData**：`mimeType` 为空或是 `application/octet-stream` 时，解码开头 72 字节嗅探类型，是图片就照常发。以前会被当成不支持的内容丢掉。
+- **schema 规则**：逐条对照了内部代理那套实测过的规则表（结构类规则最初取自 yetone/magpie，MIT 许可）。补齐了 5 处：
+  - enum 补 type 覆盖 anyOf/oneOf 之下的任意深度，判断类型时忽略 null；
+  - 数组上的 enum 挪进 items，没有 items 就新建一个；
+  - type 写成列表、items 为空时补带类型的 items；
+  - 合并 anyOf 后补 `type: object`；
+  - 元组补 `type: array`。
 
 ### 14.5 日志轮转
 
