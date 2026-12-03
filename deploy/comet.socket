@@ -1,0 +1,10 @@
+[Unit]
+Description=comet socket (GitHub Copilot reverse proxy)
+
+[Socket]
+ListenStream=127.0.0.1:8787
+Backlog=4096
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

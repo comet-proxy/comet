@@ -1,0 +1,5 @@
+/comet
+/dist/
+*.test
+*.out
+tokens

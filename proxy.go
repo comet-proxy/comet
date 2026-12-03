@@ -1,0 +1,370 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+type failure struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+type logEntry struct {
+	id, ep, model, upModel, acct, init string
+	status, tries                      int
+	stream                             bool
+	ttfb, dur                          time.Duration
+	in, out                            int64
+	inTok, outTok                      int64
+	err                                string
+}
+
+// handleGenerate serves the chat / responses / messages / embeddings endpoints.
+func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpoint) {
+	start := time.Now()
+	ctx := r.Context()
+	le := logEntry{ep: ep.String()}
+	defer func() {
+		le.dur = time.Since(start)
+		s.stats.observe(ep, le.status, le.tries)
+		s.logAccess(&le)
+	}()
+
+	bb, err := readBody(ctx, r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	if err != nil {
+		switch {
+		case errors.Is(err, errTooLarge):
+			le.status = 413
+			s.writeError(w, ep, 413, "invalid_request_error", "request body too large")
+		case errors.Is(err, errBudget):
+			le.status = 503
+			w.Header().Set("Retry-After", "5")
+			s.writeError(w, ep, 503, "overloaded_error", "server busy, retry later")
+		default:
+			le.status = 400
+			s.writeError(w, ep, 400, "invalid_request_error", "cannot read request body")
+		}
+		return
+	}
+	held := true
+	releaseHeld := func() {
+		if held {
+			held = false
+			bb.release()
+		}
+	}
+	defer releaseHeld()
+	le.in = int64(len(bb.b))
+
+	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id")}
+	if ri.requestID == "" {
+		ri.requestID = newUUID()
+	}
+	le.id = ri.requestID
+	if err := scanRequest(bb.b, ri, r.Header.Get("X-Session-Id")); err != nil {
+		le.status = 400
+		s.writeError(w, ep, 400, "invalid_request_error", err.Error())
+		return
+	}
+	le.model, le.stream = ri.model, ri.stream
+	if ri.model == "" {
+		le.status = 400
+		s.writeError(w, ep, 400, "invalid_request_error", "missing model")
+		return
+	}
+	ri.upModel = s.models.resolve(ri.model, s.cat.has())
+	le.upModel, le.init = ri.upModel, ri.initiator
+
+	if bit := ep.bit(); bit != 0 {
+		if mask, known := s.cat.lookup(ri.upModel); known && mask != 0 && mask&bit == 0 {
+			le.status = 400
+			s.writeError(w, ep, 400, "invalid_request_error",
+				"model \""+ri.upModel+"\" is only served via "+describeMask(mask)+" on Copilot")
+			return
+		}
+	}
+
+	// body edits
+	edits := ri.edits
+	if ri.upModel != ri.model && ri.modelSpan.ok() {
+		edits = append(edits, edit{span: ri.modelSpan, rep: quoteJSON(ri.upModel)})
+	}
+	if ep == epChat && s.cfg.StripParts && mayHaveUnsupportedParts(bb.b) {
+		var m [1]member
+		if scanTop(bb.b, m[:], "messages") && m[0].found() {
+			if rep := stripChatParts(bb.b, m[0].value); rep != nil {
+				edits = append(edits, edit{span: m[0].value, rep: rep})
+			}
+		}
+	}
+	if ep == epResponses && ri.cacheKeyMissing {
+		if e, ok := cacheKeyEdit(bb.b, ri.sess); ok {
+			edits = append(edits, e)
+		}
+	}
+	if len(edits) > 0 {
+		dst := getBuf(len(bb.b) + 256)
+		out := applyEdits(bb.b, edits, dst)
+		if cap(out) == cap(dst) {
+			bb.own(out)
+		} else {
+			putBuf(dst)
+		}
+		bb.b = out
+	}
+
+	cands := s.pool.pick(ri.sess, ri.upModel, s.cfg.MaxTries)
+	if len(cands) == 0 {
+		le.status = 503
+		s.stats.noAccount.Add(1)
+		s.writeNoAccount(w, ep, ri.upModel)
+		return
+	}
+
+	var last *failure
+	var lastErr error
+	strippedStale := false
+	for i := 0; i < len(cands); i++ {
+		a := cands[i]
+		reauthed := false
+	retrySame:
+		le.tries++
+		le.acct = a.id
+		a.lastUsed.Store(time.Now().UnixNano())
+		resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
+		if err != nil {
+			if ctx.Err() != nil {
+				le.status = 499
+				le.err = "client canceled"
+				return
+			}
+			lastErr = err
+			s.stats.attempts.add("error")
+			continue
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.stats.attempts.add("ok")
+			releaseHeld() // no more retries: free the body as soon as the transport is done with it
+			a.ok.Add(1)
+			s.serveSuccess(w, resp, cancel, ri, &le, start, a)
+			return
+		}
+		// failure: read a bounded error body, then classify
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		cancel()
+		f := &failure{status: resp.StatusCode, header: resp.Header, body: body}
+		now := s.pool.now()
+		model := ri.upModel
+		switch st := resp.StatusCode; {
+		case st == 401:
+			if ep == epResponses && bytes.Contains(body, staleReasoningMarker) {
+				// a stale encrypted reasoning item, not a credential problem
+				if s.cfg.StripStale && !strippedStale {
+					strippedStale = true
+					if nb := stripEncryptedReasoning(bb.b); nb != nil {
+						bb.b = nb
+						s.stats.attempts.add("stale_reasoning")
+						goto retrySame
+					}
+				}
+				le.status = 400
+				s.writeError(w, ep, 400, "invalid_request_error",
+					"Copilot rejected an encrypted reasoning item from another connection; start a new conversation or drop reasoning items")
+				return
+			}
+			s.stats.attempts.add("401")
+			a.failed.Add(1)
+			if a.kind == credOAuth && !reauthed {
+				reauthed = true
+				a.dropCred()
+				goto retrySame
+			}
+			a.cool(now, 30*time.Minute, "upstream 401", "")
+			a.dropCred()
+		case st == 402:
+			s.stats.attempts.add("402")
+			a.failed.Add(1)
+			a.cool(now, s.cfg.Cool402, "quota exhausted (402)", model)
+			go s.fixQuotaCooldown(a, model)
+		case st == 403:
+			s.stats.attempts.add("403")
+			a.failed.Add(1)
+			a.cool(now, 30*time.Minute, "upstream 403", model)
+		case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
+			s.stats.attempts.add("model_not_supported")
+			a.cool(now, 30*time.Minute, "model not supported", model)
+		case st == 429:
+			s.stats.attempts.add("429")
+			a.failed.Add(1)
+			a.cool(now, retryAfter(resp.Header, now), "rate limited (429)", "")
+		case st >= 500:
+			s.stats.attempts.add("5xx")
+			a.failed.Add(1)
+			a.cool(now, 15*time.Second, "upstream "+strconv.Itoa(st), "")
+		default:
+			// the request itself is wrong: another account will not help
+			s.stats.attempts.add("4xx")
+			le.status = st
+			le.err = clip(bytes.TrimSpace(body), 300)
+			s.writeFailure(w, f)
+			return
+		}
+		last = f
+	}
+
+	if last != nil {
+		le.status = last.status
+		le.err = clip(bytes.TrimSpace(last.body), 300)
+		s.writeFailure(w, last)
+		return
+	}
+	le.status = 502
+	msg := "no upstream account could serve the request"
+	if lastErr != nil {
+		le.err = lastErr.Error()
+		msg += ": " + lastErr.Error()
+	}
+	s.writeError(w, ep, 502, "api_error", msg)
+}
+
+// attempt sends the request with one account and waits for response headers.
+// On success the caller owns resp.Body and must call cancel when done.
+func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, force bool) (*http.Response, context.CancelFunc, error) {
+	a.inflight.Add(1)
+	defer a.inflight.Add(-1)
+	cr, err := a.credential(ctx, s.gh, force)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.handleCredErr(a, err)
+			s.stats.tokenRefresh.add("error")
+		}
+		return nil, nil, err
+	}
+	actx, cancel := context.WithCancel(ctx)
+	timeout := s.cfg.HeaderTimeout
+	if !ri.stream {
+		timeout = s.cfg.ReqTimeout
+	}
+	var timedOut atomic.Bool
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() { timedOut.Store(true); cancel() })
+	}
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.ep.path(), bb.reader())
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	req.ContentLength = int64(len(bb.b))
+	req.GetBody = func() (io.ReadCloser, error) { return bb.reader(), nil }
+	req.Header = s.buildHeaders(in, cr, ri)
+	resp, err := s.upstream.Do(req)
+	if timer != nil && !timer.Stop() && err == nil && timedOut.Load() {
+		// headers arrived exactly as the timer fired; treat as timeout
+		resp.Body.Close()
+		err = errors.New("upstream header timeout")
+	}
+	if err != nil {
+		cancel()
+		if ctx.Err() == nil {
+			if timedOut.Load() {
+				err = errors.New("upstream header timeout")
+			}
+			a.failed.Add(1)
+			a.cool(s.pool.now(), 15*time.Second, "upstream error: "+err.Error(), "")
+		}
+		return nil, nil, err
+	}
+	return resp, cancel, nil
+}
+
+func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, ri *reqInfo, le *logEntry, start time.Time, a *account) {
+	defer cancel()
+	defer resp.Body.Close()
+	a.inflight.Add(1)
+	defer a.inflight.Add(-1)
+	sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	copyResponseHeaders(w.Header(), resp.Header, sse)
+	w.WriteHeader(resp.StatusCode)
+	le.status = resp.StatusCode
+	le.ttfb = time.Since(start)
+	st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
+	if sse {
+		_ = st.rc.Flush()
+	}
+	var pin *idPinner
+	if sse && ri.ep == epResponses && s.cfg.PinItemIDs {
+		pin = newIDPinner()
+	}
+	err := s.relay(st, resp.Body, sse, cancel, pin)
+	le.out = st.written
+	s.stats.streamBytes.Add(uint64(st.written))
+	le.inTok, le.outTok = usageFromTail(st.tail.bytes())
+	if err != nil {
+		le.err = err.Error()
+		if errors.Is(err, context.Canceled) {
+			le.err = "client canceled mid-stream"
+		}
+	}
+}
+
+// fixQuotaCooldown asks GitHub when the quota resets and adjusts the 402 cooldown.
+func (s *server) fixQuotaCooldown(a *account, model string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	reset, err := a.refreshQuota(ctx, s.gh)
+	if err != nil || reset.IsZero() {
+		return
+	}
+	now := s.pool.now()
+	d := reset.Sub(now)
+	if d <= 0 {
+		return
+	}
+	if d > 24*time.Hour {
+		d = 24 * time.Hour
+	}
+	a.mu.Lock()
+	if a.modelCool == nil {
+		a.modelCool = map[string]int64{}
+	}
+	a.modelCool[model] = now.Add(d).UnixNano()
+	a.mu.Unlock()
+}
+
+// retryAfter parses Retry-After (seconds or HTTP date), clamped to [5s, 1h], default 60s.
+func retryAfter(h http.Header, now time.Time) time.Duration {
+	d := 60 * time.Second
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			d = time.Duration(n) * time.Second
+		} else if t, err := http.ParseTime(v); err == nil {
+			d = t.Sub(now)
+		}
+	}
+	return min(max(d, 5*time.Second), time.Hour)
+}
+
+func describeMask(m uint8) string {
+	var parts []string
+	if m&bitChat != 0 {
+		parts = append(parts, "/v1/chat/completions")
+	}
+	if m&bitResponses != 0 {
+		parts = append(parts, "/v1/responses")
+	}
+	if m&bitMessages != 0 {
+		parts = append(parts, "/v1/messages")
+	}
+	return strings.Join(parts, ", ")
+}

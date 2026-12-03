@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: zero dependencies
+        run: |
+          if grep -q '^require' go.mod || [ -e go.sum ]; then echo "comet must stay stdlib-only"; exit 1; fi
+      - name: no secrets
+        run: |
+          if git grep -nE '(gho_|ghu_|github_pat_)[A-Za-z0-9_]{20,}' -- . ':!*_test.go'; then echo "token-like string found"; exit 1; fi
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: go test -run='^$' -bench=. -benchtime=1x ./...
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goos: [linux, darwin]
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags "-s -w" -o comet .

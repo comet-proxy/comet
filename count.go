@@ -1,0 +1,100 @@
+package main
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+	"unicode/utf8"
+)
+
+// Copilot has no count_tokens endpoint. We estimate locally so Claude Code's
+// context management keeps working: every JSON string value (not keys) is
+// counted at ~4 ASCII bytes per token or 1 token per non-ASCII rune, plus 4
+// per message; large base64-looking strings count as one image.
+func estimateTokens(b []byte) int {
+	tokens := 0
+	messages := 0
+	i := 0
+	depth := 0
+	for i < len(b) {
+		c := b[i]
+		switch c {
+		case '"':
+			end, ok := skipString(b, i)
+			if !ok {
+				return tokens
+			}
+			j := skipWS(b, end)
+			if j < len(b) && b[j] == ':' {
+				// a key
+				if depth == 3 && end-i == 6 && string(b[i+1:end-1]) == "role" {
+					messages++
+				}
+				i = end
+				continue
+			}
+			tokens += stringTokens(b[i+1 : end-1])
+			i = end
+			continue
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+		i++
+	}
+	return tokens + 4*messages + 3
+}
+
+const imageTokens = 1600
+
+func stringTokens(s []byte) int {
+	if len(s) > 8192 && looksBase64(s[:512]) {
+		return imageTokens
+	}
+	ascii, other := 0, 0
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			ascii++
+			i++
+			continue
+		}
+		_, n := utf8.DecodeRune(s[i:])
+		other++
+		i += n
+	}
+	return (ascii+3)/4 + other
+}
+
+func looksBase64(s []byte) bool {
+	for _, c := range s {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	le := logEntry{ep: epCount.String(), id: newUUID()}
+	defer func() {
+		le.dur = time.Since(start)
+		s.stats.observe(epCount, le.status, 0)
+		s.logAccess(&le)
+	}()
+	bb, err := readBody(r.Context(), r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	if err != nil {
+		le.status = 400
+		s.writeError(w, epCount, 400, "invalid_request_error", "cannot read request body")
+		return
+	}
+	defer bb.release()
+	le.in = int64(len(bb.b))
+	n := estimateTokens(bb.b)
+	le.status, le.inTok = 200, int64(n)
+	body := []byte(`{"input_tokens":` + strconv.Itoa(n) + `}`)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}

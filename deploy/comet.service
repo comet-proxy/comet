@@ -1,0 +1,34 @@
+[Unit]
+Description=comet - GitHub Copilot reverse proxy
+Documentation=https://github.com/comet-proxy/comet
+Requires=comet.socket
+After=network-online.target comet.socket
+
+[Service]
+ExecStart=/usr/local/bin/comet serve
+EnvironmentFile=-/etc/comet/comet.env
+Environment=GOMEMLIMIT=384MiB
+Environment=COMET_TOKENS_FILE=%d/tokens
+LoadCredential=tokens:/etc/comet/tokens
+DynamicUser=yes
+Restart=always
+RestartSec=1
+TimeoutStopSec=75
+MemoryMax=512M
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+)
+
+type reqInfo struct {
+	ep        endpoint
+	model     string // as sent by the client
+	upModel   string // as sent upstream
+	stream    bool
+	initiator string // "user" or "agent"
+	vision    bool
+	sess      uint64
+	requestID string
+
+	cacheKeyMissing bool // responses: no prompt_cache_key from the client
+	modelSpan       span // value span of "model"
+	edits           []edit
+}
+
+// indices into the top-level member scan
+const (
+	kModel = iota
+	kStream
+	kMessages
+	kInput
+	kSystem
+	kInstructions
+	kPromptCacheKey
+	kMetadata
+	kStop
+	kTools
+	kToolChoice
+	kCount
+)
+
+var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "instructions", "prompt_cache_key", "metadata", "stop", "tools", "tool_choice"}
+
+var errBadJSON = errors.New("request body is not a JSON object")
+
+// scanRequest makes one pass over the top-level object and fills ri. It never
+// decodes large values: message arrays are only walked by element boundaries.
+func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
+	var m [kCount]member
+	if !scanTop(b, m[:], topKeys[:]...) {
+		return errBadJSON
+	}
+	ri.modelSpan = m[kModel].value
+	ri.model = strValue(b, m[kModel].value)
+	ri.stream = isTrue(b, m[kStream].value)
+	if ri.ep == epEmbeddings || ri.ep == epCount {
+		return nil
+	}
+
+	// session key
+	switch {
+	case sessHeader != "":
+		ri.sess = hashStr(sessHeader)
+	case m[kPromptCacheKey].found():
+		ri.sess = hashBytes(b[m[kPromptCacheKey].value.start:m[kPromptCacheKey].value.end])
+	case m[kMetadata].found() && field(b, m[kMetadata].value, "user_id").ok():
+		sp := field(b, m[kMetadata].value, "user_id")
+		ri.sess = hashBytes(b[sp.start:sp.end])
+	default:
+		h := fnvAddStr(fnvOffset, ri.model)
+		for _, k := range [2]int{kSystem, kInstructions} {
+			if sp := m[k].value; sp.ok() {
+				h = fnvAdd(h, b[sp.start:min(sp.end, sp.start+2048)])
+			}
+		}
+		conv := m[kMessages].value
+		if !conv.ok() {
+			conv = m[kInput].value
+		}
+		if conv.ok() {
+			if b[conv.start] == '[' {
+				first, _, _ := arrayEnds(b, conv)
+				if first.ok() {
+					h = fnvAdd(h, b[first.start:min(first.end, first.start+4096)])
+				}
+			} else {
+				h = fnvAdd(h, b[conv.start:min(conv.end, conv.start+4096)])
+			}
+		}
+		ri.sess = h
+	}
+	if ri.sess == 0 {
+		ri.sess = 1
+	}
+
+	ri.initiator = initiator(b, ri.ep, &m)
+	ri.vision = hasImage(b, ri.ep)
+
+	switch ri.ep {
+	case epChat:
+		// Gemini models on Copilot reject a string "stop": wrap it in a list.
+		if sp := m[kStop].value; sp.ok() && b[sp.start] == '"' {
+			rep := make([]byte, 0, sp.end-sp.start+2)
+			rep = append(rep, '[')
+			rep = append(rep, b[sp.start:sp.end]...)
+			rep = append(rep, ']')
+			ri.edits = append(ri.edits, edit{span: sp, rep: rep})
+		}
+		// tool_choice without tools is a 400 on some Copilot models.
+		if m[kToolChoice].found() && (!m[kTools].found() || isNullOrEmptyArray(b, m[kTools].value)) {
+			ri.edits = append(ri.edits, deleteMember(b, m[kToolChoice]))
+		}
+	case epResponses:
+		ri.cacheKeyMissing = !m[kPromptCacheKey].found()
+	}
+	return nil
+}
+
+func isNullOrEmptyArray(b []byte, sp span) bool {
+	v := bytes.TrimSpace(b[sp.start:sp.end])
+	if string(v) == "null" {
+		return true
+	}
+	if len(v) >= 2 && v[0] == '[' && len(bytes.TrimSpace(v[1:len(v)-1])) == 0 {
+		return true
+	}
+	return false
+}
+
+// FNV-1a, inlined so hashing never allocates.
+const (
+	fnvOffset uint64 = 14695981039346656037
+	fnvPrime  uint64 = 1099511628211
+)
+
+func fnvAdd(h uint64, b []byte) uint64 {
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= fnvPrime
+	}
+	return h
+}
+
+func fnvAddStr(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime
+	}
+	return h
+}
+
+func hashStr(s string) uint64   { return fnvAddStr(fnvOffset, s) }
+func hashBytes(b []byte) uint64 { return fnvAdd(fnvOffset, b) }
+
+// initiator: "agent" when the turn continues tool work rather than being typed
+// by the user (Copilot does not bill agent turns as premium requests).
+func initiator(b []byte, ep endpoint, m *[kCount]member) string {
+	switch ep {
+	case epChat:
+		_, last, n := arrayEnds(b, m[kMessages].value)
+		if n == 0 {
+			return "user"
+		}
+		if strEquals(b, field(b, last, "role"), "user") {
+			return "user"
+		}
+		return "agent"
+	case epResponses:
+		sp := m[kInput].value
+		if !sp.ok() || b[sp.start] == '"' {
+			return "user"
+		}
+		_, last, n := arrayEnds(b, sp)
+		if n == 0 {
+			return "user"
+		}
+		if strEquals(b, field(b, last, "role"), "user") {
+			if t := field(b, last, "type"); !t.ok() || strEquals(b, t, "message") {
+				return "user"
+			}
+		}
+		return "agent"
+	case epMessages:
+		_, last, n := arrayEnds(b, m[kMessages].value)
+		if n == 0 {
+			return "user"
+		}
+		if !strEquals(b, field(b, last, "role"), "user") {
+			return "agent"
+		}
+		if c := field(b, last, "content"); c.ok() && c.end > c.start && b[c.start] == '[' &&
+			(bytes.Contains(b[c.start:c.end], []byte(`"tool_result"`))) {
+			return "agent"
+		}
+		return "user"
+	}
+	return "user"
+}
+
+func hasImage(b []byte, ep endpoint) bool {
+	switch ep {
+	case epChat:
+		return bytes.Contains(b, []byte(`"image_url"`))
+	case epResponses:
+		return bytes.Contains(b, []byte(`"input_image"`))
+	case epMessages:
+		return bytes.Contains(b, []byte(`"type":"image"`)) || bytes.Contains(b, []byte(`"type": "image"`))
+	}
+	return false
+}
+
+// cacheKeyEdit injects prompt_cache_key right after the opening brace.
+func cacheKeyEdit(b []byte, sess uint64) (edit, bool) {
+	i := skipWS(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return edit{}, false
+	}
+	var k [8]byte
+	for j := 0; j < 8; j++ {
+		k[j] = byte(sess >> (56 - 8*j))
+	}
+	rep := []byte(`"prompt_cache_key":"comet-` + hex.EncodeToString(k[:]) + `"`)
+	j := skipWS(b, i+1)
+	if j < len(b) && b[j] != '}' {
+		rep = append(rep, ',')
+	}
+	return edit{span: span{i + 1, i + 1}, rep: rep}, true
+}
+
+// --- rare paths below decode with encoding/json; they only run when a cheap pre-filter hits ---
+
+var unsupportedPartMarkers = [][]byte{[]byte(`"input_audio"`), []byte(`"audio_url"`), []byte(`"video_url"`), []byte(`"type":"file"`), []byte(`"type": "file"`)}
+
+func mayHaveUnsupportedParts(b []byte) bool {
+	for _, m := range unsupportedPartMarkers {
+		if bytes.Contains(b, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripChatParts rewrites the messages array keeping only text and image_url
+// content parts (all Copilot chat accepts). Returns the replacement for the
+// messages value, or nil when nothing changed.
+func stripChatParts(b []byte, msgs span) []byte {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(b[msgs.start:msgs.end], &arr); err != nil {
+		return nil
+	}
+	changed := false
+	for i, raw := range arr {
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(raw, &msg) != nil {
+			continue
+		}
+		c, ok := msg["content"]
+		if !ok || len(c) == 0 || c[0] != '[' {
+			continue
+		}
+		var parts []json.RawMessage
+		if json.Unmarshal(c, &parts) != nil {
+			continue
+		}
+		kept := parts[:0:0]
+		for _, p := range parts {
+			var t struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(p, &t)
+			if t.Type == "text" || t.Type == "image_url" {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == len(parts) {
+			continue
+		}
+		if len(kept) == 0 {
+			kept = append(kept, json.RawMessage(`{"type":"text","text":"[unsupported content omitted]"}`))
+		}
+		nc, _ := json.Marshal(kept)
+		msg["content"] = nc
+		arr[i], _ = json.Marshal(msg)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	out, _ := json.Marshal(arr)
+	return out
+}
+
+var staleReasoningMarker = []byte("does not belong to this connection")
+
+// stripEncryptedReasoning drops encrypted_content from reasoning items in a
+// Responses input array. Returns the whole new body, or nil if nothing changed.
+func stripEncryptedReasoning(b []byte) []byte {
+	var m [1]member
+	if !scanTop(b, m[:], "input") || !m[0].found() || b[m[0].value.start] != '[' {
+		return nil
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(b[m[0].value.start:m[0].value.end], &arr) != nil {
+		return nil
+	}
+	changed := false
+	for i, raw := range arr {
+		if !bytes.Contains(raw, []byte(`"encrypted_content"`)) {
+			continue
+		}
+		var item map[string]json.RawMessage
+		if json.Unmarshal(raw, &item) != nil {
+			continue
+		}
+		var t string
+		_ = json.Unmarshal(item["type"], &t)
+		if t != "reasoning" {
+			continue
+		}
+		delete(item, "encrypted_content")
+		arr[i], _ = json.Marshal(item)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	nv, _ := json.Marshal(arr)
+	return applyEdits(b, []edit{{span: m[0].value, rep: nv}}, nil)
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }

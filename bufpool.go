@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Tiered buffer pools. Buffers larger than the largest tier are allocated
+// directly and dropped after use so the pool never pins big chunks.
+var tiers = [...]int{16 << 10, 64 << 10, 256 << 10, 1 << 20}
+var tierPools [len(tiers)]sync.Pool
+
+func getBuf(n int) []byte {
+	for i, sz := range tiers {
+		if n <= sz {
+			if p, _ := tierPools[i].Get().(*[]byte); p != nil {
+				return (*p)[:0]
+			}
+			return make([]byte, 0, sz)
+		}
+	}
+	return make([]byte, 0, n)
+}
+
+func putBuf(b []byte) {
+	c := cap(b)
+	for i, sz := range tiers {
+		if c == sz {
+			b = b[:0]
+			tierPools[i].Put(&b)
+			return
+		}
+	}
+}
+
+// copyBufs are the 32 KiB buffers used by the response relay.
+var copyBufs = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
+// budget caps the bytes of request bodies held in memory at once.
+type budget struct {
+	mu   sync.Mutex
+	used int64
+	max  int64
+	wake chan struct{} // closed and replaced on every release
+}
+
+func newBudget(max int64) *budget { return &budget{max: max, wake: make(chan struct{})} }
+
+var errBudget = errors.New("request body budget exhausted")
+
+func (b *budget) acquire(ctx context.Context, n int64, wait time.Duration) error {
+	if n > b.max {
+		return errBudget
+	}
+	var timer *time.Timer
+	for {
+		b.mu.Lock()
+		if b.used+n <= b.max {
+			b.used += n
+			b.mu.Unlock()
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil
+		}
+		ch := b.wake
+		b.mu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			return errBudget
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+func (b *budget) release(n int64) {
+	if n == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	close(b.wake)
+	b.wake = make(chan struct{})
+	b.mu.Unlock()
+}
+
+func (b *budget) inUse() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+// bodyBuf is a reference-counted request body. The handler holds one
+// reference until it no longer needs to retry; every upstream attempt's body
+// reader holds one until the transport closes it.
+type bodyBuf struct {
+	b     []byte // current bytes sent upstream (may be an edited copy)
+	bufs  [][]byte
+	refs  atomic.Int32
+	cost  int64
+	bud   *budget
+	freed atomic.Bool
+}
+
+func (bb *bodyBuf) retain() { bb.refs.Add(1) }
+
+func (bb *bodyBuf) release() {
+	if bb.refs.Add(-1) == 0 && bb.freed.CompareAndSwap(false, true) {
+		for _, b := range bb.bufs {
+			putBuf(b)
+		}
+		bb.bufs = nil
+		if bb.bud != nil {
+			bb.bud.release(bb.cost)
+		}
+	}
+}
+
+// own registers an extra pooled buffer to free together with the body.
+func (bb *bodyBuf) own(b []byte) { bb.bufs = append(bb.bufs, b) }
+
+type bodyReader struct {
+	bb   *bodyBuf
+	data []byte
+	off  int
+	once sync.Once
+}
+
+func (r *bodyReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	return n, nil
+}
+
+func (r *bodyReader) Close() error {
+	r.once.Do(r.bb.release)
+	return nil
+}
+
+// reader returns a fresh reader over the current bytes; Close releases it.
+func (bb *bodyBuf) reader() io.ReadCloser {
+	bb.retain()
+	return &bodyReader{bb: bb, data: bb.b}
+}
+
+var errTooLarge = errors.New("request body too large")
+
+// readBody reads at most max bytes into a pooled buffer, reserving budget.
+func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *budget, wait time.Duration) (*bodyBuf, error) {
+	if contentLength > max {
+		return nil, errTooLarge
+	}
+	reserve := contentLength
+	if reserve < 0 {
+		reserve = max
+	}
+	if bud != nil {
+		if err := bud.acquire(ctx, reserve, wait); err != nil {
+			return nil, err
+		}
+	}
+	bb := &bodyBuf{cost: reserve, bud: bud}
+	bb.refs.Store(1)
+	var buf []byte
+	if contentLength >= 0 {
+		buf = getBuf(int(contentLength))[:contentLength]
+		if _, err := io.ReadFull(r, buf); err != nil {
+			bb.own(buf)
+			bb.release()
+			return nil, err
+		}
+	} else {
+		buf = getBuf(16 << 10)
+		for {
+			if len(buf) == cap(buf) {
+				nb := getBuf(cap(buf) * 2)
+				nb = append(nb, buf...)
+				putBuf(buf)
+				buf = nb
+			}
+			n, err := r.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if int64(len(buf)) > max {
+				bb.own(buf)
+				bb.release()
+				return nil, errTooLarge
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				bb.own(buf)
+				bb.release()
+				return nil, err
+			}
+		}
+		// give back the unused part of the reservation
+		if bud != nil {
+			bud.release(reserve - int64(len(buf)))
+			bb.cost = int64(len(buf))
+		}
+	}
+	bb.own(buf)
+	bb.b = buf
+	return bb, nil
+}

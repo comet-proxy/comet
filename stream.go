@@ -1,0 +1,288 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var forwardRespHeaders = []string{
+	"Content-Type", "X-Request-Id", "X-Github-Request-Id", "Retry-After",
+	"X-Ratelimit-Limit", "X-Ratelimit-Remaining", "X-Ratelimit-Reset",
+	"X-Ratelimit-Limit-Requests", "X-Ratelimit-Remaining-Requests",
+	"X-Ratelimit-Limit-Tokens", "X-Ratelimit-Remaining-Tokens",
+	"Request-Id", "Anthropic-Ratelimit-Requests-Remaining",
+}
+
+type streamState struct {
+	mu       sync.Mutex
+	w        http.ResponseWriter
+	rc       *http.ResponseController
+	boundary bool // last written byte ends an SSE event
+	lastData atomic.Int64
+	lastPing int64
+	idle     atomic.Bool
+	tail     tailWindow
+	written  int64
+}
+
+// tailWindow keeps the last 2 KiB of the stream for usage extraction.
+type tailWindow struct {
+	buf [2048]byte
+	n   int
+}
+
+func (t *tailWindow) add(p []byte) {
+	if len(p) >= len(t.buf) {
+		copy(t.buf[:], p[len(p)-len(t.buf):])
+		t.n = len(t.buf)
+		return
+	}
+	if t.n+len(p) > len(t.buf) {
+		drop := t.n + len(p) - len(t.buf)
+		copy(t.buf[:], t.buf[drop:t.n])
+		t.n -= drop
+	}
+	copy(t.buf[t.n:], p)
+	t.n += len(p)
+}
+
+func (t *tailWindow) bytes() []byte { return t.buf[:t.n] }
+
+const writeTimeout = 60 * time.Second
+
+func (st *streamState) write(p []byte, flush bool) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_ = st.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	n, err := st.w.Write(p)
+	st.written += int64(n)
+	if n > 0 {
+		st.boundary = bytes.HasSuffix(p[:n], []byte("\n\n"))
+		st.tail.add(p[:n])
+	}
+	if err == nil && flush {
+		err = st.rc.Flush()
+	}
+	return err
+}
+
+// copyResponseHeaders copies whitelisted upstream response headers.
+func copyResponseHeaders(dst, src http.Header, sse bool) {
+	for _, k := range forwardRespHeaders {
+		if v := src.Values(k); len(v) > 0 {
+			dst[k] = v
+		}
+	}
+	if sse {
+		dst["Cache-Control"] = []string{"no-cache"}
+		dst["X-Accel-Buffering"] = []string{"no"}
+	} else if cl := src.Get("Content-Length"); cl != "" {
+		dst["Content-Length"] = []string{cl}
+	}
+}
+
+// relay streams the upstream body to the client. For SSE it flushes every
+// read, sends ": ping" comments at event boundaries while upstream is quiet,
+// and cancels the upstream request after the idle timeout.
+func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin *idPinner) error {
+	bp := copyBufs.Get().(*[]byte)
+	defer copyBufs.Put(bp)
+	buf := *bp
+	st.lastData.Store(time.Now().UnixNano())
+	if sse {
+		period := s.cfg.Keepalive
+		if period <= 0 || (s.cfg.IdleTimeout > 0 && s.cfg.IdleTimeout < period) {
+			period = s.cfg.IdleTimeout
+		}
+		if period > 0 {
+			var tp atomic.Pointer[time.Timer]
+			tp.Store(time.AfterFunc(period, func() {
+				now := time.Now().UnixNano()
+				quiet := time.Duration(now - st.lastData.Load())
+				if s.cfg.IdleTimeout > 0 && quiet >= s.cfg.IdleTimeout {
+					st.idle.Store(true)
+					cancel()
+					return
+				}
+				if s.cfg.Keepalive > 0 && quiet >= s.cfg.Keepalive {
+					st.mu.Lock()
+					sincePing := time.Duration(now - st.lastPing)
+					canPing := st.boundary && sincePing >= s.cfg.Keepalive
+					if canPing {
+						st.lastPing = now
+					}
+					st.mu.Unlock()
+					if canPing {
+						_ = st.write([]byte(": ping\n\n"), true)
+					}
+				}
+				if t := tp.Load(); t != nil {
+					t.Reset(period)
+				}
+			}))
+			defer tp.Load().Stop()
+		}
+	}
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			st.lastData.Store(time.Now().UnixNano())
+			chunk := buf[:n]
+			if pin != nil {
+				chunk = pin.feed(chunk)
+			}
+			if len(chunk) > 0 {
+				if err := st.write(chunk, sse); err != nil {
+					return err
+				}
+			}
+		}
+		if rerr != nil {
+			if pin != nil {
+				if rest := pin.flush(); len(rest) > 0 {
+					_ = st.write(rest, sse)
+				}
+			}
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			if st.idle.Load() {
+				return errIdle
+			}
+			return rerr
+		}
+	}
+}
+
+var errIdle = errors.New("upstream stream idle timeout")
+
+// usageFromTail extracts token counts from the end of a response.
+func usageFromTail(b []byte) (in, out int64) {
+	if v, ok := lastIntAfter(b, "prompt_tokens"); ok {
+		in = v
+	} else if v, ok := lastIntAfter(b, "input_tokens"); ok {
+		in = v
+	}
+	if v, ok := lastIntAfter(b, "completion_tokens"); ok {
+		out = v
+	} else if v, ok := lastIntAfter(b, "output_tokens"); ok {
+		out = v
+	}
+	return
+}
+
+// idPinner fixes Copilot's Responses streams, where one output item's id
+// differs between events (Codex then renders the text twice). It remembers
+// the id announced by response.output_item.added per output_index and
+// rewrites later item_id / item.id values to it. Only complete lines that
+// mention "output_index" are inspected; everything else passes untouched.
+type idPinner struct {
+	ids     map[int64]string
+	partial []byte
+	out     []byte
+}
+
+func newIDPinner() *idPinner { return &idPinner{ids: map[int64]string{}} }
+
+var outputIndexKey = []byte(`"output_index"`)
+
+func (p *idPinner) feed(chunk []byte) []byte {
+	p.out = p.out[:0]
+	data := chunk
+	if len(p.partial) > 0 {
+		p.partial = append(p.partial, chunk...)
+		data = p.partial
+	}
+	last := bytes.LastIndexByte(data, '\n')
+	if last < 0 {
+		if len(p.partial) == 0 {
+			p.partial = append(p.partial, chunk...)
+		}
+		return nil
+	}
+	complete, rest := data[:last+1], data[last+1:]
+	if !bytes.Contains(complete, outputIndexKey) {
+		p.out = append(p.out, complete...)
+	} else {
+		for len(complete) > 0 {
+			i := bytes.IndexByte(complete, '\n')
+			line := complete[:i+1]
+			complete = complete[i+1:]
+			p.out = append(p.out, p.fixLine(line)...)
+		}
+	}
+	p.partial = append(p.partial[:0], rest...)
+	return p.out
+}
+
+func (p *idPinner) flush() []byte {
+	out := p.partial
+	p.partial = nil
+	return out
+}
+
+func (p *idPinner) fixLine(line []byte) []byte {
+	if !bytes.HasPrefix(line, []byte("data:")) || !bytes.Contains(line, outputIndexKey) {
+		return line
+	}
+	js := bytes.TrimSpace(line[5:])
+	start := bytes.Index(line, js)
+	if start < 0 {
+		return line
+	}
+	var m [4]member
+	if !scanTop(js, m[:], "type", "output_index", "item_id", "item") {
+		return line
+	}
+	idxSp := m[1].value
+	if !idxSp.ok() {
+		return line
+	}
+	idx, ok := parseInt(js[idxSp.start:idxSp.end])
+	if !ok {
+		return line
+	}
+	typ := strValue(js, m[0].value)
+	var target span
+	switch {
+	case typ == "response.output_item.added":
+		if id := field(js, m[3].value, "id"); id.ok() {
+			p.ids[idx] = strValue(js, id)
+		}
+		return line
+	case m[2].found():
+		target = m[2].value
+	case m[3].found():
+		target = field(js, m[3].value, "id")
+	}
+	want, known := p.ids[idx]
+	if !known || !target.ok() || strEquals(js, target, want) {
+		return line
+	}
+	fixed := applyEdits(js, []edit{{span: target, rep: quoteJSON(want)}}, nil)
+	out := make([]byte, 0, len(line)+len(want))
+	out = append(out, line[:start]...)
+	out = append(out, fixed...)
+	out = append(out, line[start+len(js):]...)
+	return out
+}
+
+func parseInt(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var n int64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(c-'0')
+	}
+	return n, true
+}
