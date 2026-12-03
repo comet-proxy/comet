@@ -1,0 +1,137 @@
+#!/bin/sh
+# comet installer: downloads the release binary for this OS/arch from GitHub,
+# verifies its SHA-256 checksum and installs it.
+#
+#   curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
+#   curl -fsSL .../install.sh | sh -s -- --version v0.1.0 --dir ~/.local/bin
+#
+# Options (or environment variables):
+#   --version <tag>   COMET_VERSION       release tag, default: latest
+#   --dir <path>      COMET_INSTALL_DIR   install directory, default: /usr/local/bin
+#   --systemd                             also install systemd units (Linux, needs root)
+set -eu
+
+REPO="comet-proxy/comet"
+BASE="${COMET_DOWNLOAD_BASE:-https://github.com/$REPO/releases}"
+VERSION="${COMET_VERSION:-latest}"
+DIR="${COMET_INSTALL_DIR:-/usr/local/bin}"
+SYSTEMD=0
+
+say() { printf 'comet-install: %s\n' "$*" >&2; }
+die() { say "error: $*"; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--version) VERSION="${2:?--version needs a tag}"; shift 2 ;;
+	--version=*) VERSION="${1#*=}"; shift ;;
+	--dir) DIR="${2:?--dir needs a path}"; shift 2 ;;
+	--dir=*) DIR="${1#*=}"; shift ;;
+	--systemd) SYSTEMD=1; shift ;;
+	-h|--help) sed -n '2,13p' "$0" 2>/dev/null || true; exit 0 ;;
+	*) die "unknown option: $1" ;;
+	esac
+done
+
+# --- platform ---
+case "$(uname -s)" in
+Linux) OS=linux ;;
+Darwin) OS=darwin ;;
+*) die "unsupported OS: $(uname -s) (build from source: go install github.com/$REPO@latest)" ;;
+esac
+case "$(uname -m)" in
+x86_64|amd64) ARCH=amd64 ;;
+aarch64|arm64) ARCH=arm64 ;;
+*) die "unsupported architecture: $(uname -m) (build from source: go install github.com/$REPO@latest)" ;;
+esac
+
+# --- tools ---
+if command -v curl >/dev/null 2>&1; then
+	fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
+	final_url() { curl -fsSLI -o /dev/null -w '%{url_effective}' "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+	fetch() { wget -q -O "$2" "$1"; }
+	final_url() { wget -q --max-redirect=5 -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+else
+	die "need curl or wget"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+	sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+	sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+	die "need sha256sum or shasum to verify the download"
+fi
+command -v tar >/dev/null 2>&1 || die "need tar"
+
+# --- version ---
+if [ "$VERSION" = latest ]; then
+	url=$(final_url "$BASE/latest") || die "cannot reach $BASE/latest"
+	VERSION="${url##*/}"
+	case "$VERSION" in
+	v[0-9]*) ;;
+	*) die "no release found at $BASE (got '$VERSION')" ;;
+	esac
+fi
+case "$VERSION" in v*) ;; *) VERSION="v$VERSION" ;; esac
+
+NAME="comet_${VERSION}_${OS}_${ARCH}"
+TMP=$(mktemp -d 2>/dev/null || mktemp -d -t comet)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+say "downloading comet $VERSION for $OS/$ARCH"
+fetch "$BASE/download/$VERSION/$NAME.tar.gz" "$TMP/$NAME.tar.gz" || die "download failed: $BASE/download/$VERSION/$NAME.tar.gz"
+fetch "$BASE/download/$VERSION/SHA256SUMS" "$TMP/SHA256SUMS" || die "download failed: SHA256SUMS"
+
+want=$(awk -v f="$NAME.tar.gz" '$2 == f || $2 == "*"f {print $1}' "$TMP/SHA256SUMS")
+[ -n "$want" ] || die "$NAME.tar.gz is not listed in SHA256SUMS"
+got=$(sha256 "$TMP/$NAME.tar.gz")
+[ "$want" = "$got" ] || die "checksum mismatch for $NAME.tar.gz (want $want, got $got)"
+
+tar -xzf "$TMP/$NAME.tar.gz" -C "$TMP"
+BIN="$TMP/$NAME/comet"
+[ -f "$BIN" ] || die "archive does not contain $NAME/comet"
+chmod 755 "$BIN"
+
+# --- install ---
+SUDO=""
+if [ ! -d "$DIR" ]; then
+	mkdir -p "$DIR" 2>/dev/null || SUDO=sudo
+fi
+if [ -z "$SUDO" ] && [ ! -w "$DIR" ]; then SUDO=sudo; fi
+if [ -n "$SUDO" ]; then
+	[ "$(id -u)" -eq 0 ] && SUDO=""
+fi
+if [ -n "$SUDO" ]; then
+	command -v sudo >/dev/null 2>&1 || die "$DIR is not writable; rerun as root or pass --dir ~/.local/bin"
+	say "installing to $DIR (using sudo)"
+	sudo mkdir -p "$DIR"
+fi
+# write next to the target, then rename: replacing a running binary is safe
+$SUDO cp "$BIN" "$DIR/.comet.new"
+$SUDO mv -f "$DIR/.comet.new" "$DIR/comet"
+say "installed $("$DIR/comet" version 2>/dev/null || echo "$DIR/comet")"
+
+if [ "$SYSTEMD" = 1 ]; then
+	[ "$OS" = linux ] || die "--systemd is Linux only"
+	command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
+	RAW="${COMET_RAW_BASE:-https://raw.githubusercontent.com/$REPO/$VERSION}"
+	for f in comet.service comet.socket comet.env.example; do
+		fetch "$RAW/deploy/$f" "$TMP/$f" || die "download failed: deploy/$f"
+	done
+	SUDO_S=""; [ "$(id -u)" -eq 0 ] || SUDO_S=sudo
+	sed "s#/usr/local/bin/comet#$DIR/comet#" "$TMP/comet.service" > "$TMP/comet.service.out"
+	$SUDO_S install -m 644 "$TMP/comet.service.out" /etc/systemd/system/comet.service
+	$SUDO_S install -m 644 "$TMP/comet.socket" /etc/systemd/system/comet.socket
+	$SUDO_S install -d -m 755 /etc/comet
+	[ -e /etc/comet/comet.env ] || $SUDO_S install -m 600 "$TMP/comet.env.example" /etc/comet/comet.env
+	[ -e /etc/comet/tokens ] || $SUDO_S install -m 600 /dev/null /etc/comet/tokens
+	$SUDO_S systemctl daemon-reload
+	say "systemd units installed. Next:"
+	say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
+	say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
+	say "  3. sudo systemctl enable --now comet.socket"
+	exit 0
+fi
+
+case ":$PATH:" in *":$DIR:"*) ;; *) say "note: $DIR is not on your PATH" ;; esac
+say "next: comet login && comet"

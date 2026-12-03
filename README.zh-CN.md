@@ -12,7 +12,9 @@ GitHub Copilot 反向代理：把一个或多个 Copilot 订阅以 OpenAI / Anth
 ## 快速开始
 
 ```sh
-go install github.com/comet-proxy/comet@latest
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
+# 可选参数：sh -s -- --version v0.1.0 --dir ~/.local/bin --systemd
+# 也可以从源码装：go install github.com/comet-proxy/comet@latest
 
 comet login     # 设备码登录，token 写入 ~/.config/comet/tokens
 comet           # 监听 127.0.0.1:8787；回环地址不需要 key
@@ -44,6 +46,7 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
   - tokens 文件热加载，`SIGHUP` 也会触发重新加载。
 - **X-Initiator**：如果最后一轮是工具结果而不是用户输入，comet 发 `agent`，与 Copilot 自家客户端的行为一致。
 - **可观测**：`/healthz`（免鉴权），以及需要 key 的 `/stats`（JSON）和 `/metrics`（Prometheus 文本格式）。访问日志每个请求一行 logfmt，任何地方都不会出现 token。
+- **安装脚本**：`install.sh` 自动识别系统（linux、darwin）和架构（amd64、arm64），从 GitHub Release 下载对应的二进制，并用 `SHA256SUMS` 校验。默认装到 `/usr/local/bin`，需要时会用 sudo。Linux 上加 `--systemd` 会顺带装好 systemd 单元和 `/etc/comet` 下的配置文件。curl 和 wget 都能用。
 - **部署**：
   - systemd：`deploy/` 下提供 socket 激活单元，重启期间新连接排队，不会被拒。
   - Docker：`deploy/Dockerfile`，基于 scratch 镜像。

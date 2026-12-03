@@ -16,7 +16,9 @@ OpenAI- and Anthropic-compatible APIs, and does nothing else.
 ## Quick start
 
 ```sh
-go install github.com/comet-proxy/comet@latest   # or download a release binary
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
+# options: sh -s -- --version v0.1.0 --dir ~/.local/bin --systemd
+# or from source: go install github.com/comet-proxy/comet@latest
 
 comet login          # GitHub device flow; saves to ~/.config/comet/tokens
 comet                # listens on 127.0.0.1:8787; no API key needed on loopback
@@ -127,6 +129,13 @@ Everything is set with environment variables. The only flags are `-listen`,
 | `HTTPS_PROXY`, `GOMEMLIMIT` | | standard |
 
 ## Deploy
+
+`install.sh` downloads the release binary for your OS and arch (linux or darwin,
+amd64 or arm64) and checks it against the release's `SHA256SUMS`. It installs to
+`/usr/local/bin`, using sudo if needed; change that with `--dir` or
+`COMET_INSTALL_DIR`. On Linux, `--systemd` also installs the units below,
+`/etc/comet/comet.env` and an empty `/etc/comet/tokens` (0600). It works with
+curl or wget.
 
 - **systemd:** `deploy/comet.socket` and `deploy/comet.service` use socket
   activation, DynamicUser, a 512 MB memory cap and a tokens file loaded with
