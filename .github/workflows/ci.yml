@@ -12,9 +12,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: zero dependencies
-        run: |
-          if grep -q '^require' go.mod || [ -e go.sum ]; then echo "comet must stay stdlib-only"; exit 1; fi
       - name: no secrets
         run: |
           if git grep -nE '(gho_|ghu_|github_pat_)[A-Za-z0-9_]{20,}' -- . ':!*_test.go'; then echo "token-like string found"; exit 1; fi
@@ -36,3 +33,8 @@ jobs:
         with:
           go-version: stable
       - run: CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags "-s -w" -o comet .
+      - name: binary is statically linked
+        if: matrix.goos == 'linux'
+        run: |
+          file comet
+          file comet | grep -q 'statically linked' || { echo "comet must build as a static binary"; exit 1; }

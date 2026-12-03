@@ -4,7 +4,8 @@ A GitHub Copilot reverse proxy. It exposes one or more Copilot subscriptions as
 OpenAI- and Anthropic-compatible APIs, and does nothing else.
 
 - **Copilot only.** No other providers and no provider abstraction.
-- **Zero dependencies.** Go standard library only; one static binary of about 7 MB.
+- **No runtime dependencies.** One static binary of about 7 MB (`CGO_ENABLED=0`), no libc and no shared libraries.
+  Today it uses only the Go standard library.
 - **Fast and small.** Bodies are scanned at the byte level and never fully decoded,
   responses stream straight through, and upstream connections use HTTP/2.
   Idle RSS is about 20 MB.

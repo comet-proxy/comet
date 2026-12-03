@@ -1,6 +1,6 @@
 # comet 架构设计文档
 
-> comet：一个只做 GitHub Copilot 反向代理的 Go 程序。零第三方依赖、单静态二进制、流式透传、低内存。
+> comet：一个只做 GitHub Copilot 反向代理的 Go 程序。零运行时依赖的单静态二进制、流式透传、低内存。
 > 本文是实现依据：给出文件布局、关键类型与函数签名、数据流、配置面，不含实现代码。
 > 标注「待实测」的条目是参考项目里没有直接证据的地方，实现对应阶段前要用真实账号验证一次。
 
@@ -34,7 +34,7 @@
 
 ### 目标
 1. 把一组 GitHub 账号的 Copilot 订阅以 OpenAI / Anthropic 兼容接口暴露出来。
-2. 只依赖 Go 标准库，`go.mod` 没有 `require`；`CGO_ENABLED=0` 出单个静态二进制。
+2. 产物零运行时依赖：`CGO_ENABLED=0` 出单个静态二进制，不链接 libc，也不加载动态库。可以引入纯 Go 的第三方模块，但要确实值得；目前只用标准库。
 3. 1 vCPU / 512MB 的 VPS 上稳定承载 200 条并发流，常驻内存小于 60MB（不含在途请求体）。
 4. 一个 token 就能跑；其余全部有默认值。
 5. 多账号号池：会话粘性、按状态码冷却、失败换号、token 文件热加载。
@@ -734,7 +734,7 @@ comet/
 - 触发：push 与 pull request。
 - 步骤：`gofmt -l` 无输出；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x`（只确认基准能跑）。
 - 构建矩阵：`linux` 与 `darwin`，各 `amd64` 与 `arm64`，`CGO_ENABLED=0 go build`。
-- 依赖守卫：一步脚本断言 `go.mod` 里没有 `require`，且仓库里没有 `go.sum`。
+- 静态链接守卫：linux 构建后用 `file` 断言产物是 statically linked。
 - 只用 `actions/checkout` 与 `actions/setup-go`。
 
 ### 9.5 发布（`.github/workflows/release.yml`）
