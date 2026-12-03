@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -49,6 +50,18 @@ type stats struct {
 	attempts     counterVec // result
 	tokenRefresh counterVec
 	retries      atomic.Uint64
+
+	contextErrors   atomic.Uint64 // upstream over-limit errors rewritten
+	contextRejected atomic.Uint64 // COMET_CONTEXT_CHECK rejections
+	docxConverted   atomic.Uint64
+	docxFailed      atomic.Uint64
+	videoConverted  atomic.Uint64
+	videoFailed     atomic.Uint64
+	urlsFetched     atomic.Uint64
+	urlsFailed      atomic.Uint64
+	searchCalls     atomic.Uint64
+	searchErrors    atomic.Uint64
+	alphaSearches   atomic.Uint64
 }
 
 func newStats() *stats { return &stats{} }
@@ -130,6 +143,7 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"attempts":        s.stats.attempts.snapshot(),
 		"token_refresh":   s.stats.tokenRefresh.snapshot(),
 		"accounts":        s.accountStats(),
+		"features":        s.featureStats(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
@@ -137,11 +151,38 @@ func (s *server) serveStats(w http.ResponseWriter) {
 	_ = enc.Encode(doc)
 }
 
+func (s *server) featureStats() map[string]uint64 {
+	st := s.stats
+	return map[string]uint64{
+		"context_errors_rewritten": st.contextErrors.Load(),
+		"context_rejected":         st.contextRejected.Load(),
+		"docx_converted":           st.docxConverted.Load(),
+		"docx_failed":              st.docxFailed.Load(),
+		"video_converted":          st.videoConverted.Load(),
+		"video_failed":             st.videoFailed.Load(),
+		"urls_fetched":             st.urlsFetched.Load(),
+		"urls_failed":              st.urlsFailed.Load(),
+		"search_calls":             st.searchCalls.Load(),
+		"search_errors":            st.searchErrors.Load(),
+		"alpha_searches":           st.alphaSearches.Load(),
+	}
+}
+
 // serveMetrics writes a handful of Prometheus text-format metrics by hand.
 func (s *server) serveMetrics(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	b := make([]byte, 0, 4096)
 	line := func(format string, a ...any) { b = fmt.Appendf(b, format+"\n", a...) }
+	fs := s.featureStats()
+	fk := make([]string, 0, len(fs))
+	for k := range fs {
+		fk = append(fk, k)
+	}
+	sort.Strings(fk)
+	line("# TYPE comet_feature_total counter")
+	for _, k := range fk {
+		line(`comet_feature_total{event=%q} %d`, k, fs[k])
+	}
 	line("# TYPE comet_requests_total counter")
 	req := s.stats.requests.snapshot()
 	keys := make([]string, 0, len(req))
@@ -189,7 +230,7 @@ func (s *server) serveMetrics(w http.ResponseWriter) {
 
 var (
 	logMode   atomic.Value // "access" | "error" | "off"
-	logOut    = os.Stderr
+	logOut    io.Writer    = os.Stderr
 	logMu     sync.Mutex
 	logBufs   = sync.Pool{New: func() any { b := make([]byte, 0, 512); return &b }}
 	logHookMu sync.Mutex
@@ -287,6 +328,10 @@ func (s *server) logAccess(le *logEntry) {
 	if le.upIn > 0 {
 		b = append(b, " up_in="...)
 		b = strconv.AppendInt(b, le.upIn, 10)
+	}
+	if le.searches > 0 {
+		b = append(b, " searches="...)
+		b = strconv.AppendInt(b, int64(le.searches), 10)
 	}
 	b = append(b, " out="...)
 	b = strconv.AppendInt(b, le.out, 10)

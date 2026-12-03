@@ -26,6 +26,8 @@ type gemReq struct {
 	sse             bool
 	includeThoughts bool
 	names           map[string]string // upstream function name -> client name, only for renamed ones
+	searchName      string            // emulated web search function ("" = off)
+	msgsEnd         int               // offset of the messages array's closing ']' in the translated body
 }
 
 type gemOpts struct {
@@ -33,6 +35,9 @@ type gemOpts struct {
 	upModel     string
 	stream      bool
 	stripParts  bool
+	media       map[int][]cpart                       // prepared parts by part offset (media.go)
+	docx        func(name string, data []byte) []byte // nil: docx not converted
+	search      bool                                  // emulate googleSearch (search.go)
 }
 
 type gemResult struct {
@@ -153,17 +158,18 @@ func validCallID(s string) bool {
 }
 
 type gtr struct {
-	b         []byte
-	o         gemOpts
-	msgs      []cmsg
-	pending   []pendCall
-	names     *nameMap
-	nameCount map[string]int
-	seq       int
-	vision    bool
-	lastModel bool // previous content was a model turn (merge consecutive ones)
-	jsonHint  []byte
-	err       *gemError
+	b          []byte
+	o          gemOpts
+	msgs       []cmsg
+	pending    []pendCall
+	names      *nameMap
+	nameCount  map[string]int
+	seq        int
+	vision     bool
+	lastModel  bool // previous content was a model turn (merge consecutive ones)
+	jsonHint   []byte
+	searchName string
+	err        *gemError
 }
 
 var (
@@ -262,6 +268,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 		first = false
 		out = t.msgs[i].appendJSON(out)
 	}
+	res.g.msgsEnd = len(out) - len(dst)
 	out = append(out, ']')
 	if len(toolsJSON) > 0 {
 		out = append(out, `,"tools":`...)
@@ -272,7 +279,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 		}
 	}
 	out = append(out, gen...)
-	if o.stream {
+	if o.stream || t.searchName != "" { // search rounds always stream upstream
 		out = append(out, `,"stream":true,"stream_options":{"include_usage":true}`...)
 	} else {
 		out = append(out, `,"stream":false`...)
@@ -281,6 +288,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 
 	res.vision = t.vision
 	res.g.includeThoughts = inclThoughts
+	res.g.searchName = t.searchName
 	if len(t.names.rev) > 0 {
 		res.g.names = t.names.rev
 	}
@@ -558,6 +566,15 @@ func (t *gtr) user(parts span, ci int) bool {
 	pi := 0
 	forEachElem(b, parts, func(p span) bool {
 		defer func() { pi++ }()
+		if rep, ok := t.o.media[p.start]; ok {
+			for _, c := range rep {
+				if c.img {
+					t.vision = true
+				}
+			}
+			up = append(up, rep...)
+			return true
+		}
 		if fr := field2(b, p, "functionResponse", "function_response"); fr.ok() {
 			hasFR = true
 			name := strValue(b, field(b, fr, "name"))
@@ -648,6 +665,11 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 			dec, err := base64.StdEncoding.DecodeString(strValue(b, data))
 			if err == nil && len(dec) <= 1<<20 {
 				return cpart{text: appendQuoted(nil, dec)}, true
+			}
+		case t.o.docx != nil && (mime == docxMime || mime == "" || mime == "application/octet-stream" || mime == "application/zip"):
+			if dec, err := base64.StdEncoding.DecodeString(strValue(b, data)); err == nil && isDocx(mime, dec) {
+				name := strValue(b, field2(b, id, "displayName", "display_name"))
+				return cpart{text: t.o.docx(name, dec)}, true
 			}
 		}
 		return t.unsupported(mime, ci, pi)
@@ -742,6 +764,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 	b := t.b
 	gemini := strings.HasPrefix(t.o.upModel, "gemini")
 	builtin := ""
+	searchTool := false
 	type decl struct {
 		up     string
 		desc   span
@@ -781,12 +804,28 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 					decls = append(decls, decl{up: t.names.get(name), desc: dm["description"], schema: schema})
 					return true
 				})
-			} else if bn, ok := builtinTools[k]; ok && builtin == "" {
-				builtin = bn
+			} else if bn, ok := builtinTools[k]; ok {
+				if k == "googlesearch" || k == "googlesearchretrieval" {
+					searchTool = true
+				}
+				if builtin == "" {
+					builtin = bn
+				}
 			}
 		}
 		return true
 	})
+	if searchTool && t.o.search {
+		name := "web_search"
+		for _, d := range decls {
+			if d.up == name {
+				name = "comet_web_search"
+			}
+		}
+		t.searchName = name
+		decls = append(decls, decl{up: name, schema: []byte(searchSchema)})
+		builtin = ""
+	}
 	if len(decls) == 0 {
 		if builtin != "" {
 			return nil, nil, badArg("tool %q is not available via Copilot", builtin)
@@ -810,6 +849,9 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 		}
 	}
 	keep := func(up string) bool { return true }
+	if t.searchName != "" && len(decls) == 1 {
+		mode = "" // only the emulated search: let the model decide
+	}
 	switch mode {
 	case "NONE":
 		choice = []byte(`"none"`)
@@ -825,6 +867,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 			for _, a := range allowed {
 				set[a] = true
 			}
+			set[t.searchName] = true
 			keep = func(up string) bool { return set[up] }
 		}
 	default:
@@ -845,6 +888,9 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 		if isString(b, d.desc) {
 			out = append(out, `,"description":`...)
 			out = append(out, b[d.desc.start:d.desc.end]...)
+		} else if d.up == t.searchName {
+			out = append(out, `,"description":`...)
+			out = append(out, quoteJSON(searchFuncDescription)...)
 		}
 		out = append(out, `,"parameters":`...)
 		out = append(out, d.schema...)

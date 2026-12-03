@@ -85,6 +85,19 @@ func runServe(args []string) error {
 		return err
 	}
 	logMode.Store(cfg.Log)
+	lf, err := setupLogFile(cfg)
+	if err != nil {
+		return fmt.Errorf("COMET_LOG_FILE: %w", err)
+	}
+	if lf != nil {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			for range hup {
+				lf.reopen()
+			}
+		}()
+	}
 
 	ln, activated, err := listen(cfg.Listen)
 	if err != nil {
@@ -148,7 +161,7 @@ func runServe(args []string) error {
 			auth = "none (COMET_NO_AUTH)"
 		}
 	}
-	logEvent("comet listening", "addr", addr, "version", version, "accounts", itoa(len(p.list())), "auth", auth)
+	logEvent("comet listening", "addr", addr, "version", version, "accounts", itoa(len(p.list())), "auth", auth, "features", cfg.features())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

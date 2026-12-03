@@ -49,6 +49,27 @@ type Config struct {
 	StripStale    bool
 	PinItemIDs    bool
 
+	LogFile     string
+	LogMaxSize  int64
+	LogMaxFiles int
+
+	ContextErrors bool
+	ContextCheck  bool
+	DocxText      bool
+	VideoFrames   bool
+	FFmpeg        string
+	FFprobe       string
+	VideoSheets   int
+	FetchURLs     bool
+	FetchMaxBytes int64
+
+	WebSearch     bool
+	SearchModel   string
+	SearchRounds  int
+	SearchTimeout time.Duration
+	SearchContext string
+	SearchEffort  string
+
 	UserAgent     string
 	IntegrationID string
 	APIVersion    string
@@ -176,6 +197,24 @@ func loadConfig(args []string) (*Config, error) {
 		StripParts:    envBool("COMET_STRIP_PARTS", true),
 		StripStale:    envBool("COMET_STRIP_STALE_REASONING", true),
 		PinItemIDs:    envBool("COMET_PIN_ITEM_IDS", true),
+		LogFile:       env("COMET_LOG_FILE", ""),
+		LogMaxSize:    envSize("COMET_LOG_MAX_SIZE", 64<<20),
+		LogMaxFiles:   envInt("COMET_LOG_MAX_FILES", 5),
+		ContextErrors: envBool("COMET_CONTEXT_ERRORS", true),
+		ContextCheck:  envBool("COMET_CONTEXT_CHECK", false),
+		DocxText:      envBool("COMET_DOCX_TEXT", true),
+		VideoFrames:   envBool("COMET_VIDEO_FRAMES", false),
+		FFmpeg:        env("COMET_FFMPEG", "ffmpeg"),
+		FFprobe:       env("COMET_FFPROBE", "ffprobe"),
+		VideoSheets:   envInt("COMET_VIDEO_MAX_SHEETS", 4),
+		FetchURLs:     envBool("COMET_FETCH_URLS", false),
+		FetchMaxBytes: envSize("COMET_FETCH_MAX_BYTES", 20<<20),
+		WebSearch:     envBool("COMET_WEB_SEARCH", false),
+		SearchModel:   env("COMET_SEARCH_MODEL", "gpt-6-luna"),
+		SearchRounds:  envInt("COMET_SEARCH_MAX_ROUNDS", 2),
+		SearchTimeout: envDur("COMET_SEARCH_TIMEOUT", 60*time.Second),
+		SearchContext: env("COMET_SEARCH_CONTEXT_SIZE", "low"),
+		SearchEffort:  env("COMET_SEARCH_REASONING_EFFORT", "low"),
 		UserAgent:     env("COMET_USER_AGENT", defUserAgent),
 		IntegrationID: env("COMET_INTEGRATION_ID", defIntegrationID),
 		APIVersion:    env("COMET_API_VERSION", defAPIVersion),
@@ -204,8 +243,41 @@ func loadConfig(args []string) (*Config, error) {
 	if c.MaxConc < 1 {
 		c.MaxConc = 1
 	}
+	if c.LogMaxSize > 0 && c.LogMaxSize < 1<<20 {
+		c.LogMaxSize = 1 << 20
+	}
+	if c.LogMaxFiles < 1 {
+		c.LogMaxFiles = 1
+	}
+	if c.VideoSheets < 1 {
+		c.VideoSheets = 1
+	}
+	if c.SearchRounds < 1 {
+		c.SearchRounds = 1
+	}
+	if c.SearchTimeout <= 0 {
+		c.SearchTimeout = 60 * time.Second
+	}
 	if c.BodyBudget < c.MaxBody {
 		c.BodyBudget = c.MaxBody
 	}
 	return c, nil
+}
+
+// features lists the optional features that are on, for the startup log.
+func (c *Config) features() string {
+	var f []string
+	for _, x := range []struct {
+		on   bool
+		name string
+	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
+		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}} {
+		if x.on {
+			f = append(f, x.name)
+		}
+	}
+	if len(f) == 0 {
+		return "none"
+	}
+	return strings.Join(f, ",")
 }

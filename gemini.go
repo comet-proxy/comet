@@ -186,6 +186,12 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		return
 	}
 
+	if eb := s.precheckContext(epGemini, ri.upModel, bb.b); eb != nil {
+		le.status, le.err = 400, "context check: prompt over limit"
+		writeJSON(w, 400, eb)
+		return
+	}
+
 	// reserve room for the translated copy while both exist
 	extra := int64(len(bb.b))
 	if err := s.bud.acquire(ctx, extra, 5*time.Second); err != nil {
@@ -193,8 +199,13 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		fail(503, "server busy, retry later")
 		return
 	}
+	opts := gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts, search: s.cfg.WebSearch}
+	if s.cfg.DocxText {
+		opts.docx = s.docxPart
+	}
+	opts.media = s.prepareMedia(ctx, bb.b)
 	dst := getBuf(len(bb.b) + len(bb.b)/8 + 4096)
-	out, res, gerr := translateGemini(bb.b, dst, gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts})
+	out, res, gerr := translateGemini(bb.b, dst, opts)
 	if gerr != nil {
 		s.bud.release(extra)
 		putBuf(dst)
@@ -214,6 +225,9 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 
 	res.g.action, res.g.sse = act, sse
 	ri.gem = &res.g
+	if res.g.searchName != "" {
+		ri.stream = true // search rounds always stream upstream
+	}
 	ri.initiator, ri.vision, ri.sess = res.initiator, res.vision, res.sess
 	if h := r.Header.Get("X-Session-Id"); h != "" {
 		ri.sess = hashStr(h)

@@ -215,6 +215,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.routeGemini(w, r, path) {
 			return
 		}
+		if s.cfg.WebSearch && isAlphaSearchPath(path) {
+			if !s.authorized(r) {
+				s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
+				return
+			}
+			s.serveAlphaSearch(w, r)
+			return
+		}
 		s.writeError(w, epChat, 404, "not_found_error", "unknown path "+r.URL.Path)
 		return
 	}

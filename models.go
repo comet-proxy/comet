@@ -15,9 +15,10 @@ import (
 )
 
 type modelRow struct {
-	id   string
-	mask uint8 // 0 = catalog did not say
-	raw  json.RawMessage
+	id        string
+	mask      uint8 // 0 = catalog did not say
+	maxPrompt int64
+	raw       json.RawMessage
 }
 
 // catalog holds the merged model list across accounts.
@@ -26,6 +27,7 @@ type catalog struct {
 	rows     map[string]map[string]modelRow // account id -> model id -> row
 	rendered atomic.Pointer[[]byte]         // /v1/models body
 	merged   atomic.Pointer[map[string]uint8]
+	limits   atomic.Pointer[map[string]int64]
 	ready    chan struct{}
 	once     sync.Once
 }
@@ -61,11 +63,16 @@ func parseModels(body []byte) ([]modelRow, error) {
 		var r struct {
 			ID                 string   `json:"id"`
 			SupportedEndpoints []string `json:"supported_endpoints"`
+			Capabilities       struct {
+				Limits struct {
+					MaxPrompt int64 `json:"max_prompt_tokens"`
+				} `json:"limits"`
+			} `json:"capabilities"`
 		}
 		if json.Unmarshal(raw, &r) != nil || r.ID == "" {
 			continue
 		}
-		out = append(out, modelRow{id: r.ID, mask: endpointMask(r.SupportedEndpoints), raw: raw})
+		out = append(out, modelRow{id: r.ID, mask: endpointMask(r.SupportedEndpoints), maxPrompt: r.Capabilities.Limits.MaxPrompt, raw: raw})
 	}
 	return out, nil
 }
@@ -107,6 +114,7 @@ func (c *catalog) renderLocked() {
 		for id, r := range rows {
 			if old, ok := merged[id]; ok {
 				r.mask |= old.mask
+				r.maxPrompt = max(r.maxPrompt, old.maxPrompt)
 				if len(old.raw) > 0 {
 					r.raw = old.raw
 				}
@@ -116,9 +124,13 @@ func (c *catalog) renderLocked() {
 	}
 	ids := make([]string, 0, len(merged))
 	masks := make(map[string]uint8, len(merged))
+	limits := make(map[string]int64, len(merged))
 	for id, r := range merged {
 		ids = append(ids, id)
 		masks[id] = r.mask
+		if r.maxPrompt > 0 {
+			limits[id] = r.maxPrompt
+		}
 	}
 	sort.Strings(ids)
 	var buf bytes.Buffer
@@ -133,6 +145,15 @@ func (c *catalog) renderLocked() {
 	out := buf.Bytes()
 	c.rendered.Store(&out)
 	c.merged.Store(&masks)
+	c.limits.Store(&limits)
+}
+
+// promptLimit is the catalog's max_prompt_tokens (largest across accounts), 0 if unknown.
+func (c *catalog) promptLimit(model string) int64 {
+	if m := c.limits.Load(); m != nil {
+		return (*m)[model]
+	}
+	return 0
 }
 
 // lookup returns the merged endpoint mask; known=false if the model is not in any catalog

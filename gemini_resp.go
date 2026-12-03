@@ -173,13 +173,23 @@ func appendTrailer(out []byte, finish string, u *gemUsage, model, id []byte) []b
 
 // appendTrailerQ takes model and id already quoted.
 func appendTrailerQ(out []byte, finish string, u *gemUsage, qModel, qID []byte) []byte {
+	return appendTrailerX(out, finish, u, qModel, qID, nil)
+}
+
+// appendTrailerX also adds extra candidate members (groundingMetadata).
+func appendTrailerX(out []byte, finish string, u *gemUsage, qModel, qID, extra []byte) []byte {
 	out = append(out, "]}"...)
 	if finish != "" {
 		out = append(out, `,"finishReason":"`...)
 		out = append(out, finish...)
 		out = append(out, '"')
 	}
-	out = append(out, `,"index":0}]`...)
+	out = append(out, `,"index":0`...)
+	if len(extra) > 0 {
+		out = append(out, ',')
+		out = append(out, extra...)
+	}
+	out = append(out, "}]"...)
 	if u != nil && u.ok {
 		out = append(out, ',')
 		out = appendUsageMeta(out, *u)
@@ -310,6 +320,7 @@ const (
 	gsOpen
 	gsFinished
 	gsDone
+	gsRound // ended in web_search calls: another round follows (search.go)
 )
 
 type gemCallAcc struct {
@@ -338,6 +349,21 @@ type gemStream struct {
 	fbID     string
 	qModel   []byte // quoted, cached
 	qID      []byte
+
+	// collect: one GenerateContentResponse at the end instead of chunks
+	// (non-streaming clients when rounds stream upstream)
+	collect    bool
+	cText      []byte // escaped interiors
+	cThought   []byte
+	cCalls     partWriter
+	failStatus int
+
+	// web search rounds
+	round     *searchRound
+	roundText []byte
+	searchOK  bool     // a search round may still start
+	prior     gemUsage // usage of finished rounds (+ search tokens)
+	grounding []byte   // final candidate's groundingMetadata member
 }
 
 const maxStreamLine = 4 << 20
@@ -348,6 +374,9 @@ func newGemStream(g *gemReq, array bool, fbModel, fbID string) *gemStream {
 
 // begin/end frame one Gemini JSON object as an SSE event or array element.
 func (t *gemStream) begin() {
+	if t.collect {
+		return
+	}
 	if t.array {
 		if t.events == 0 {
 			t.out = append(t.out, '[')
@@ -360,8 +389,50 @@ func (t *gemStream) begin() {
 }
 
 func (t *gemStream) end() {
-	t.out = append(t.out, '\n', '\n')
+	if !t.collect {
+		t.out = append(t.out, '\n', '\n')
+	}
 	t.events++
+}
+
+// total is the usage over all rounds.
+func (t *gemStream) total() gemUsage {
+	u := t.usage
+	if p := t.prior; p.ok {
+		u.prompt += p.prompt
+		u.completion += p.completion
+		u.total += p.total
+		u.cached += p.cached
+		u.reasoning += p.reasoning
+		u.ok = true
+	}
+	return u
+}
+
+// takeRound returns the pending search round, nil if the stream really ended.
+func (t *gemStream) takeRound() *searchRound {
+	if t.state != gsRound {
+		return nil
+	}
+	return t.round
+}
+
+// nextRound resets per-round state; extra (search tokens) counts as prompt.
+func (t *gemStream) nextRound(extra int64) {
+	u := t.total()
+	u.prompt += extra
+	u.total += extra
+	u.ok = true
+	t.prior, t.usage = u, gemUsage{}
+	t.prior.ok = true
+	t.state = gsOpen
+	t.finish = ""
+	t.round = nil
+	t.roundText = t.roundText[:0]
+	t.sig, t.sigUsed = nil, false
+	t.calls = t.calls[:0]
+	t.argBytes = 0
+	t.line = t.line[:0]
 }
 
 func (t *gemStream) ids() ([]byte, []byte) {
@@ -385,6 +456,18 @@ func (t *gemStream) quotedIDs() ([]byte, []byte) {
 
 // partChunk writes one chunk holding a single text part.
 func (t *gemStream) textChunk(lit []byte, thought bool) {
+	if t.g.searchName != "" && !thought && len(t.roundText) < 1<<20 {
+		t.roundText = append(t.roundText, lit[1:len(lit)-1]...)
+	}
+	if t.collect {
+		if thought {
+			t.cThought = append(t.cThought, lit[1:len(lit)-1]...)
+		} else {
+			t.cText = append(t.cText, lit[1:len(lit)-1]...)
+		}
+		t.emitted = true
+		return
+	}
 	t.begin()
 	pw := partWriter{out: appendCandidateOpen(t.out)}
 	pw.text(lit, thought, nil)
@@ -401,7 +484,7 @@ func (t *gemStream) feed(chunk []byte) []byte {
 		t.line = append(t.line, chunk...)
 		data = t.line
 	}
-	for t.state != gsDone {
+	for t.state != gsDone && t.state != gsRound {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
 			break
@@ -410,7 +493,7 @@ func (t *gemStream) feed(chunk []byte) []byte {
 		data = data[i+1:]
 		t.handleLine(line)
 	}
-	if t.state == gsDone {
+	if t.state == gsDone || t.state == gsRound {
 		t.line = t.line[:0]
 		return t.out
 	}
@@ -529,6 +612,51 @@ func (t *gemStream) flushCalls() {
 	if len(t.calls) == 0 {
 		return
 	}
+	if sn := t.g.searchName; sn != "" {
+		var search []gemCallAcc
+		k := 0
+		for _, c := range t.calls {
+			if c.name == sn {
+				search = append(search, c)
+			} else {
+				t.calls[k] = c
+				k++
+			}
+		}
+		t.calls = t.calls[:k]
+		if len(search) > 0 && k == 0 && t.searchOK {
+			t.round = &searchRound{text: append([]byte(nil), t.roundText...), calls: search}
+			if len(t.sig) > 0 {
+				t.round.sig = append([]byte(nil), t.sig...)
+			}
+			t.argBytes = 0
+			return
+		}
+		if len(t.calls) == 0 { // search calls past the limit are dropped
+			t.argBytes = 0
+			return
+		}
+	}
+	if t.collect {
+		for _, c := range t.calls {
+			if c.name == "" {
+				continue
+			}
+			var sig []byte
+			if !t.sigUsed && len(t.sig) > 0 {
+				sig, t.sigUsed = t.sig, true
+			}
+			id := c.id
+			if id == "" {
+				id = randCallID()
+			}
+			t.cCalls.call(id, t.g.clientName(c.name), validArgs(c.args), sig)
+		}
+		t.emitted = true
+		t.calls = t.calls[:0]
+		t.argBytes = 0
+		return
+	}
 	t.begin()
 	pw := partWriter{out: appendCandidateOpen(t.out)}
 	{
@@ -562,7 +690,7 @@ func (t *gemStream) flushCalls() {
 // finishStream writes the closing chunk (finishReason + usage, once).
 func (t *gemStream) finishStream(done bool) {
 	switch t.state {
-	case gsDone:
+	case gsDone, gsRound:
 		return
 	case gsStart, gsOpen:
 		if !done && !t.usage.ok {
@@ -570,10 +698,14 @@ func (t *gemStream) finishStream(done bool) {
 			return
 		}
 		t.flushCalls()
+		if t.round != nil {
+			t.state = gsRound
+			return
+		}
 		if !t.emitted {
 			model, id := t.ids()
 			t.begin()
-			t.out = appendPromptFeedback(t.out, t.usage, model, id)
+			t.out = appendPromptFeedback(t.out, t.total(), model, id)
 			t.end()
 			t.close()
 			return
@@ -581,6 +713,40 @@ func (t *gemStream) finishStream(done bool) {
 		if t.finish == "" {
 			t.finish = "STOP"
 		}
+	case gsFinished:
+		if t.round != nil {
+			t.state = gsRound
+			return
+		}
+	}
+	u := t.total()
+	qm, qi := t.quotedIDs()
+	if t.collect {
+		pw := partWriter{out: appendCandidateOpen(t.out)}
+		if len(t.cThought) > 0 {
+			pw.text(quoteInterior(t.cThought), true, nil)
+		}
+		var sig []byte
+		if !t.sigUsed && len(t.sig) > 0 {
+			sig, t.sigUsed = t.sig, true
+		}
+		if len(t.cText) > 0 {
+			pw.text(quoteInterior(t.cText), false, sig)
+			sig = nil
+		}
+		if t.cCalls.n > 0 {
+			if pw.n > 0 {
+				pw.out = append(pw.out, ',')
+			}
+			pw.out = append(pw.out, t.cCalls.out...)
+			pw.n += t.cCalls.n
+		}
+		if pw.n == 0 {
+			pw.text([]byte(`""`), false, sig)
+		}
+		t.out = appendTrailerX(pw.out, t.finish, &u, qm, qi, t.grounding)
+		t.close()
+		return
 	}
 	t.begin()
 	pw := partWriter{out: appendCandidateOpen(t.out)}
@@ -589,10 +755,16 @@ func (t *gemStream) finishStream(done bool) {
 		sig, t.sigUsed = t.sig, true
 	}
 	pw.text([]byte(`""`), false, sig)
-	qm, qi := t.quotedIDs()
-	t.out = appendTrailerQ(pw.out, t.finish, &t.usage, qm, qi)
+	t.out = appendTrailerX(pw.out, t.finish, &u, qm, qi, t.grounding)
 	t.end()
 	t.close()
+}
+
+func quoteInterior(b []byte) []byte {
+	out := make([]byte, 0, len(b)+2)
+	out = append(out, '"')
+	out = append(out, b...)
+	return append(out, '"')
 }
 
 func (t *gemStream) close() {
@@ -609,6 +781,7 @@ func (t *gemStream) fail(status int, msg string) {
 	if t.state == gsDone {
 		return
 	}
+	t.failStatus = status
 	t.begin()
 	t.out = appendGeminiError(t.out, status, msg)
 	t.end()
@@ -617,7 +790,7 @@ func (t *gemStream) fail(status int, msg string) {
 
 func (t *gemStream) flush(err error) []byte {
 	t.out = t.out[:0]
-	if t.state == gsDone {
+	if t.state == gsDone || t.state == gsRound {
 		return t.out
 	}
 	if len(t.line) > 0 {

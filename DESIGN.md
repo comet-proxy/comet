@@ -1680,3 +1680,58 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
     - 按 13.1 修订 DESIGN.md 的既有章节。
 
 完成标准：gemini-cli 指向 comet，用 Copilot 的 Gemini 模型完成带并行工具调用的多轮会话；两个账号时 429 自动换号且会话在恢复后回到原账号；透传路径的基准数字与改动前一致。
+
+## 14. 可选功能（2026-12-03 加入）
+
+从内部 Gemini 代理移植过来、适用于 Copilot 的几项处理。每项都有独立开关。完整的变量表以 README 的 Configuration 一节为准，本节只记设计取舍和实测结果。
+
+### 14.1 默认开启的判断标准
+
+默认开启要同时满足三条：行为确定；不依赖 comet 二进制之外的东西（外部程序、外网访问、额外额度）；能修好原本会失败的请求。
+
+| 功能 | 默认 | 依据 |
+|---|---|---|
+| `COMET_CONTEXT_ERRORS` 超长报错改写 | 开 | 只改写报错，三条都满足 |
+| `COMET_DOCX_TEXT` Word 转文本 | 开 | 纯 Go 实现，原本只会得到占位说明 |
+| `COMET_CONTEXT_CHECK` 本地预检 | 关 | 估算不精确，目录上限也不严格，见 14.2 |
+| `COMET_VIDEO_FRAMES` 视频抽帧 | 关 | 依赖宿主机的 ffmpeg，耗 CPU |
+| `COMET_FETCH_URLS` 下载链接 | 关 | 会去访问客户端指定的地址 |
+| `COMET_WEB_SEARCH` 联网搜索 | 关 | 每次搜索都额外消耗额度和时间 |
+| `COMET_LOG_FILE` 日志文件 | 不写文件 | stderr 交给 journald 或容器运行时管；指定文件后按大小轮转（64 MiB × 5 份） |
+
+### 14.2 超长上下文（实测）
+
+- Copilot 自己统计 token：`gpt-4.1` 收到 18 万 token 的请求，0.9 秒返回 `400 {"error":{"message":"prompt token count of 180009 exceeds the limit of 64000","code":"model_max_prompt_tokens_exceeded"}}`。Responses 接口的报错格式相同（`gpt-5.4-nano`，上限 272000）。
+- `claude-haiku-4.5` 的目录上限写的是 `max_prompt_tokens` 128000，`/v1/messages` 实际接受了 180008 token 并正常作答，说明目录上限不是硬限制。所以本地预检默认关闭。
+- 图片数量也不受目录限制：`gpt-4.1` 目录写 `max_prompt_images` 为 1，发 3 张照样返回 200；`gemini-3.8-flash` 写的是 10，发 12 张也返回 200。因此不在本地拦图片数量。
+- 改写目标：OpenAI 用 `context_length_exceeded`（Codex 靠这个错误码触发压缩），Anthropic 用 `prompt is too long: N tokens > M maximum`，Gemini 用 `The input token count (N) exceeds the maximum number of tokens allowed (M).`。
+
+### 14.3 联网搜索
+
+- **Gemini 入口**：请求里有 googleSearch 时，注入函数 `web_search(query)`；如果客户端已经有同名函数，注入的改名为 `comet_web_search`。上游一律走流式。
+- **拦截时机**：在 gemStream 的 `flushCalls` 处判断。一轮只调用了搜索函数时，把这些调用连同本轮正文和 `reasoning_opaque` 存进 `searchRound`，不发给客户端，状态记为 `gsRound`。如果同时有客户端自己的函数调用，就丢弃搜索调用，只把客户端的调用交给客户端。超过轮数上限的搜索调用也丢弃。
+- **下一轮请求**：在译文 `messages` 数组的末尾（`msgsEnd`）插入一条 assistant 消息（正文、`tool_calls`、`reasoning_opaque`）和对应的 tool 结果，优先用同一个账号重发，因为签名只在这个账号上有效；`X-Initiator` 设为 `agent`。请求体交由搜索循环持有，每一轮换一个新的 bodyBuf。
+- **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
+- **搜索本身**：用 Copilot 号池调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
+- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。
+- **实测**（gemini-3.8-flash，搜索模型 gpt-6-luna）：问最近一场 F1 大奖赛，模型搜了两次，答出 2026-11-29 卡塔尔站的结果。每次搜索约 6 秒、0.9 万到 1.5 万 token。用 gpt-5.4-nano 做搜索模型时答出的是 2024 年的旧结果，所以默认改成 gpt-6-luna。流式和非流式都验证过，客户端看不到隐藏的函数调用。
+
+### 14.4 媒体
+
+- **处理顺序**：媒体在翻译之前预处理（`prepareMedia`），结果按 part 在请求体里的偏移交给翻译层替换。docx 在翻译时同步转换。
+- **下载**（`COMET_FETCH_URLS`）：
+  - 在建立连接时检查目标 IP（`net.Dialer.Control`），拒绝内网、回环、链路本地、CGNAT 和保留地址；重定向和 DNS 重绑定同样经过这道检查。不走 `HTTPS_PROXY`，因为走代理就看不到实际连接的地址。
+  - 类型判断以文件内容为准：声明是图片、内容却对不上的，不当图片处理。
+  - 链接的查询串不会写进日志，也不会出现在发给模型的说明里。
+  - 实测：GitHub favicon（图片）和 golang/go 的 README（文本）都识别正确；`169.254.169.254` 被拦下，模型收到的是"无法下载"的说明。
+- **视频**（`COMET_VIDEO_FRAMES`）：
+  - 先用 ffprobe 取时长，再算帧率：`fps = min(1, 宫格张数 × 16 / 时长)`。
+  - 用 ffmpeg 一次完成抽帧、缩放（宽 384）和 4x4 拼图，不在 Go 里合成图片。
+  - ffmpeg 加了 `-protocol_whitelist file`；输入像播放列表、concat 脚本或纯文本的一律拒绝。
+  - 最多同时跑 2 个 ffmpeg，单段视频超时 60 秒。
+  - 实测：12 秒的 testsrc 视频，模型能描述出画面里的计时器。
+- **docx**：只取 `word/document.xml` 的正文；解压后最多读 64 MiB，转出的文本最多 1 MiB。实测：模型能准确读出文档里的代号和预算。
+
+### 14.5 日志轮转
+
+`COMET_LOG_FILE` 指定日志文件后，写入前检查大小，超过 `COMET_LOG_MAX_SIZE` 就轮转（`.1` 改名为 `.2`，依此类推），只保留 `COMET_LOG_MAX_FILES` 份。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。

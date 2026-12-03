@@ -24,6 +24,7 @@ type logEntry struct {
 	stream                             bool
 	ttfb, dur                          time.Duration
 	in, out, upIn                      int64
+	searches                           int
 	inTok, outTok                      int64
 	err                                string
 }
@@ -93,6 +94,13 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			le.status = 400
 			s.writeError(w, ep, 400, "invalid_request_error",
 				"model \""+ri.upModel+"\" is only served via "+describeMask(mask)+" on Copilot")
+			return
+		}
+	}
+	if ep != epEmbeddings && !ri.compact {
+		if eb := s.precheckContext(ep, ri.upModel, bb.b); eb != nil {
+			le.status, le.err = 400, "context check: prompt over limit"
+			writeJSON(w, 400, eb)
 			return
 		}
 	}
@@ -173,8 +181,13 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			s.stats.attempts.add("ok")
-			releaseHeld() // no more retries: free the body as soon as the transport is done with it
 			a.ok.Add(1)
+			if ri.gem != nil && ri.gem.searchName != "" {
+				held = false // the search loop owns the body now
+				s.serveGeminiSearch(w, r, resp, cancel, ri, le, start, a, bb)
+				return
+			}
+			releaseHeld() // no more retries: free the body as soon as the transport is done with it
 			if ri.gem != nil {
 				s.serveGemini(w, resp, cancel, ri, le, start, a)
 			} else {
@@ -263,6 +276,10 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 
 // writeUpstreamFailure forwards an upstream error in the entry protocol's shape.
 func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *failure) {
+	if b := s.contextFailure(ri.ep, f); b != nil {
+		writeJSON(w, 400, b)
+		return
+	}
 	if ri.gem != nil {
 		s.writeGeminiFailure(w, f)
 		return

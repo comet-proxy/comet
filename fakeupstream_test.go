@@ -47,7 +47,7 @@ const testModels = `{"data":[
  {"id":"chat-m","supported_endpoints":["/chat/completions"]},
  {"id":"claude-sonnet-4.5","supported_endpoints":["/chat/completions","/v1/messages"]},
  {"id":"emb","object":"model"},
- {"id":"gemini-x","supported_endpoints":["/chat/completions"]}]}`
+ {"id":"gemini-x","supported_endpoints":["/chat/completions"],"capabilities":{"limits":{"max_prompt_tokens":1000}}}]}`
 
 func newFake(t *testing.T) *fake {
 	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, models: testModels}
