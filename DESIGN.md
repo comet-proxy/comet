@@ -1683,7 +1683,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 
 ## 14. 可选功能（2026-12-03 加入）
 
-从内部 Gemini 代理移植过来、适用于 Copilot 的几项处理。每项都有独立开关。完整的变量表以 README 的 Configuration 一节为准，本节只记设计取舍和实测结果。
+从内部 Gemini 代理移植过来、适用于 Copilot 的几项处理。每项都有独立开关。完整的变量表以 docs/configuration.md 为准，本节只记设计取舍和实测结果。
 
 ### 14.1 默认开启的判断标准
 
