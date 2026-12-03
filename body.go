@@ -21,6 +21,7 @@ type reqInfo struct {
 	gem *gemReq // Gemini translation state; nil on passthrough paths
 
 	cacheKeyMissing bool // responses: no prompt_cache_key from the client
+	compact         bool // POST /responses/compact, forwarded as is
 	modelSpan       span // value span of "model"
 	edits           []edit
 }

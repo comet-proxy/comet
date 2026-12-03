@@ -47,6 +47,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-my-key
 |---|---|---|
 | `POST /v1/chat/completions` | `/chat/completions` | passthrough |
 | `POST /v1/responses` | `/responses` | passthrough; item-id pinning, stale-reasoning retry |
+| `POST /v1/responses/compact` | `/responses/compact` | passthrough, body unchanged (Copilot returned 404 as of 2026-12) |
 | `POST /v1/messages` | `/v1/messages` | passthrough; Claude model names normalised |
 | `POST /v1/messages/count_tokens` | — | local estimate (Copilot has no such endpoint) |
 | `POST /v1/embeddings` | `/embeddings` | passthrough |

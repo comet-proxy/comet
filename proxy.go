@@ -66,6 +66,10 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	le.in = int64(len(bb.b))
 
 	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id")}
+	if ep == epResponses && strings.HasSuffix(r.URL.Path, "/compact") {
+		ri.compact = true
+		le.ep = "responses_compact"
+	}
 	if ri.requestID == "" {
 		ri.requestID = newUUID()
 	}
@@ -106,7 +110,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			}
 		}
 	}
-	if ep == epResponses && ri.cacheKeyMissing {
+	if ep == epResponses && ri.cacheKeyMissing && !ri.compact {
 		if e, ok := cacheKeyEdit(bb.b, ri.sess); ok {
 			edits = append(edits, e)
 		}
@@ -289,7 +293,7 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	if timeout > 0 {
 		timer = time.AfterFunc(timeout, func() { timedOut.Store(true); cancel() })
 	}
-	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.ep.path(), bb.reader())
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.upPath(), bb.reader())
 	if err != nil {
 		cancel()
 		return nil, nil, err

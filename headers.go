@@ -36,6 +36,13 @@ func (e endpoint) path() string {
 	return ""
 }
 
+func (ri *reqInfo) upPath() string {
+	if ri.compact {
+		return "/responses/compact"
+	}
+	return ri.ep.path()
+}
+
 // endpoint bits in the catalog's supported_endpoints mask
 const (
 	bitChat uint8 = 1 << iota

@@ -35,7 +35,7 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 
 ## 要点
 
-- **接口**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 原样透传，不做协议互转。模型调错了端点时，comet 返回 400 并指明该用哪个端点。`count_tokens` 在本地估算，`/v1/models` 返回所有账号合并后的模型目录。
+- **接口**：`/v1/chat/completions`、`/v1/responses`、`/v1/responses/compact`、`/v1/messages` 原样透传（`/responses/compact` 目前 Copilot 上游返回 404，comet 照原样转发），不做协议互转。模型调错了端点时，comet 返回 400 并指明该用哪个端点。`count_tokens` 在本地估算，`/v1/models` 返回所有账号合并后的模型目录。
 - **Gemini API**：
   - google-genai SDK、gemini-cli 这类 Gemini 客户端把地址指向 `http://host:8787` 就能用 Copilot 的模型。key 放在 `x-goog-api-key`、`?key=` 或其它常用头里都行。
   - comet 把请求翻译成 Copilot 的 `/chat/completions`，响应再转回 Gemini 格式。流式支持 SSE（`alt=sse`）和 JSON 数组两种形式。

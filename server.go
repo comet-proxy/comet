@@ -177,7 +177,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/chat/completions":
 		ep = epChat
-	case "/responses":
+	case "/responses", "/responses/compact":
 		ep = epResponses
 	case "/v1/messages", "/messages":
 		ep = epMessages

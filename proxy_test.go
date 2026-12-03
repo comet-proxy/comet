@@ -310,6 +310,26 @@ func TestResponsesCacheKeyInjected(t *testing.T) {
 	}
 }
 
+func TestResponsesCompactForwarded(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	body := `{"model":"gpt-x","input":[{"role":"user","content":"hi"}]}`
+	h.f.push("cop-gho_aaa", reply{status: 404, body: "404 page not found"})
+	resp, out := h.do(t, "/v1/responses/compact", body, nil)
+	if resp.StatusCode != 404 || !strings.Contains(out, "404 page not found") {
+		t.Fatalf("upstream 404 must pass through: %d %s", resp.StatusCode, out)
+	}
+	reqs := h.f.requests("/responses/compact")
+	if len(reqs) != 1 || string(reqs[0].body) != body {
+		t.Fatalf("compact must be forwarded unchanged (no prompt_cache_key): %v", reqs)
+	}
+	if !strings.Contains(h.logs.String(), "ep=responses_compact") {
+		t.Fatal("log ep")
+	}
+	if len(h.f.requests("/responses")) != 0 {
+		t.Fatal("must not hit /responses")
+	}
+}
+
 func TestKeepalivePing(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.Keepalive = 40 * time.Millisecond })
 	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
