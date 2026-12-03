@@ -51,13 +51,46 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-my-key
 | `POST /v1/messages/count_tokens` | — | local estimate (Copilot has no such endpoint) |
 | `POST /v1/embeddings` | `/embeddings` | passthrough |
 | `GET /v1/models` | `/models` | merged catalog of all accounts, cached |
+| `POST /v1beta/models/{m}:generateContent` | `/chat/completions` | Gemini API, translated (see below) |
+| `POST /v1beta/models/{m}:streamGenerateContent` | `/chat/completions` | `?alt=sse` or the JSON-array stream |
+| `POST /v1beta/models/{m}:countTokens` | — | local estimate |
+| `GET /v1beta/models[/{m}]` | — | Gemini-shaped list of chat-capable models |
 | `GET /healthz` | — | no auth; 200 when any account is usable |
 | `GET /stats`, `GET /metrics` | — | JSON / Prometheus text; need an API key |
 
-Every path also works without the `/v1` prefix. comet does not translate between
-protocols. Copilot serves each model on specific endpoints: GPT models on
+Every path also works without the `/v1` prefix; Gemini paths also work under `/v1/`.
+Apart from the Gemini API, comet does not translate between protocols. Copilot serves each model on specific endpoints: GPT models on
 `/responses`, Claude models on `/v1/messages`. If a model is called through the
 wrong endpoint, comet returns a 400 that names the right one.
+
+## Gemini API
+
+Gemini clients such as the google-genai SDKs and gemini-cli can use Copilot models
+through comet. Point them at `http://host:8787`. The key can go in `x-goog-api-key`,
+in `?key=`, or in any of the usual headers. comet translates each request to Copilot's
+`/chat/completions` and translates the response back. Streaming is supported in both
+SSE (`alt=sse`) and JSON-array form.
+
+- Any model that Copilot serves on chat can be used, including Gemini, Claude and
+  GPT-4-class models. Models served only on `/responses` (GPT-5 family) get a 400.
+- The translation covers text, images, `systemInstruction`, `generationConfig`,
+  function declarations and `toolConfig`. It also covers function call and response
+  history: ids are generated when the client sends none, results are paired with
+  their calls, and calls that never got a result get a placeholder. Tool schemas are
+  cleaned to the shapes Copilot's Gemini models accept, and function names are made
+  safe and restored in responses.
+- **`thoughtSignature` round-trips.** Copilot's `reasoning_opaque` comes back as
+  `thoughtSignature`, and comet sends it upstream again on the next turn. Session
+  affinity keeps the conversation on the account the signature belongs to.
+- **Structured output.** Copilot ignores `response_format` for Gemini models, so when
+  `responseMimeType` is `application/json` comet also puts the schema into the system
+  prompt.
+- **Not supported:** `cachedContent` (Copilot caches prompts implicitly), the built-in
+  tools (`googleSearch`, `codeExecution` and so on), `candidateCount` > 1, and
+  image or audio output. PDF, audio, video and `fileData` parts become a text
+  placeholder. With `COMET_STRIP_PARTS=0` they return a 400 instead.
+- Errors use Gemini's shape (`{"error":{"code","message","status"}}`). A 402 (quota
+  exhausted) is reported as 429 `RESOURCE_EXHAUSTED`.
 
 ## Tokens
 

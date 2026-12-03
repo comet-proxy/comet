@@ -270,7 +270,7 @@ func TestModelsEndpoint(t *testing.T) {
 	}
 	b, _ := io.ReadAll(resp.Body)
 	m := mustJSON(t, b)
-	if data, _ := m["data"].([]any); len(data) != 4 {
+	if data, _ := m["data"].([]any); len(data) != 5 {
 		t.Fatalf("models: %s", b)
 	}
 }

@@ -29,6 +29,15 @@ type streamState struct {
 	idle     atomic.Bool
 	tail     tailWindow
 	written  int64
+	ping     []byte // keepalive bytes; nil = ": ping\n\n"
+}
+
+// streamFilter transforms a response stream chunk by chunk (Responses id
+// pinning, Gemini transcoding). feed's result is valid until the next call;
+// flush is called once when upstream ends, err nil on a clean EOF.
+type streamFilter interface {
+	feed(chunk []byte) []byte
+	flush(err error) []byte
 }
 
 // tailWindow keeps the last 2 KiB of the stream for usage extraction.
@@ -90,7 +99,7 @@ func copyResponseHeaders(dst, src http.Header, sse bool) {
 // relay streams the upstream body to the client. For SSE it flushes every
 // read, sends ": ping" comments at event boundaries while upstream is quiet,
 // and cancels the upstream request after the idle timeout.
-func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin *idPinner) error {
+func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin streamFilter) error {
 	bp := copyBufs.Get().(*[]byte)
 	defer copyBufs.Put(bp)
 	buf := *bp
@@ -119,7 +128,11 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 					}
 					st.mu.Unlock()
 					if canPing {
-						_ = st.write([]byte(": ping\n\n"), true)
+						p := st.ping
+						if p == nil {
+							p = pingComment
+						}
+						_ = st.write(p, true)
 					}
 				}
 				if t := tp.Load(); t != nil {
@@ -144,23 +157,27 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			}
 		}
 		if rerr != nil {
+			var err error
+			switch {
+			case errors.Is(rerr, io.EOF):
+			case st.idle.Load():
+				err = errIdle
+			default:
+				err = rerr
+			}
 			if pin != nil {
-				if rest := pin.flush(); len(rest) > 0 {
+				if rest := pin.flush(err); len(rest) > 0 {
 					_ = st.write(rest, sse)
 				}
 			}
-			if errors.Is(rerr, io.EOF) {
-				return nil
-			}
-			if st.idle.Load() {
-				return errIdle
-			}
-			return rerr
+			return err
 		}
 	}
 }
 
 var errIdle = errors.New("upstream stream idle timeout")
+
+var pingComment = []byte(": ping\n\n")
 
 // usageFromTail extracts token counts from the end of a response.
 func usageFromTail(b []byte) (in, out int64) {
@@ -221,7 +238,7 @@ func (p *idPinner) feed(chunk []byte) []byte {
 	return p.out
 }
 
-func (p *idPinner) flush() []byte {
+func (p *idPinner) flush(error) []byte {
 	out := p.partial
 	p.partial = nil
 	return out

@@ -23,7 +23,7 @@ type logEntry struct {
 	status, tries                      int
 	stream                             bool
 	ttfb, dur                          time.Duration
-	in, out                            int64
+	in, out, upIn                      int64
 	inTok, outTok                      int64
 	err                                string
 }
@@ -122,11 +122,27 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		bb.b = out
 	}
 
+	held = false // dispatch takes over the body reference
+	s.dispatch(w, r, ri, bb, &le, start)
+}
+
+// dispatch runs the account loop: pick, attempt, cool down, fail over. It
+// takes over the caller's reference on bb; le is logged by the caller.
+func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, bb *bodyBuf, le *logEntry, start time.Time) {
+	ctx := r.Context()
+	held := true
+	releaseHeld := func() {
+		if held {
+			held = false
+			bb.release()
+		}
+	}
+	defer releaseHeld()
 	cands := s.pool.pick(ri.sess, ri.upModel, s.cfg.MaxTries)
 	if len(cands) == 0 {
 		le.status = 503
 		s.stats.noAccount.Add(1)
-		s.writeNoAccount(w, ep, ri.upModel)
+		s.writeNoAccount(w, ri.ep, ri.upModel)
 		return
 	}
 
@@ -155,7 +171,11 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			s.stats.attempts.add("ok")
 			releaseHeld() // no more retries: free the body as soon as the transport is done with it
 			a.ok.Add(1)
-			s.serveSuccess(w, resp, cancel, ri, &le, start, a)
+			if ri.gem != nil {
+				s.serveGemini(w, resp, cancel, ri, le, start, a)
+			} else {
+				s.serveSuccess(w, resp, cancel, ri, le, start, a)
+			}
 			return
 		}
 		// failure: read a bounded error body, then classify
@@ -167,7 +187,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		model := ri.upModel
 		switch st := resp.StatusCode; {
 		case st == 401:
-			if ep == epResponses && bytes.Contains(body, staleReasoningMarker) {
+			if ri.ep == epResponses && bytes.Contains(body, staleReasoningMarker) {
 				// a stale encrypted reasoning item, not a credential problem
 				if s.cfg.StripStale && !strippedStale {
 					strippedStale = true
@@ -178,7 +198,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 					}
 				}
 				le.status = 400
-				s.writeError(w, ep, 400, "invalid_request_error",
+				s.writeError(w, ri.ep, 400, "invalid_request_error",
 					"Copilot rejected an encrypted reasoning item from another connection; start a new conversation or drop reasoning items")
 				return
 			}
@@ -216,7 +236,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			s.stats.attempts.add("4xx")
 			le.status = st
 			le.err = clip(bytes.TrimSpace(body), 300)
-			s.writeFailure(w, f)
+			s.writeUpstreamFailure(w, ri, f)
 			return
 		}
 		last = f
@@ -225,7 +245,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	if last != nil {
 		le.status = last.status
 		le.err = clip(bytes.TrimSpace(last.body), 300)
-		s.writeFailure(w, last)
+		s.writeUpstreamFailure(w, ri, last)
 		return
 	}
 	le.status = 502
@@ -234,7 +254,16 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		le.err = lastErr.Error()
 		msg += ": " + lastErr.Error()
 	}
-	s.writeError(w, ep, 502, "api_error", msg)
+	s.writeError(w, ri.ep, 502, "api_error", msg)
+}
+
+// writeUpstreamFailure forwards an upstream error in the entry protocol's shape.
+func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *failure) {
+	if ri.gem != nil {
+		s.writeGeminiFailure(w, f)
+		return
+	}
+	s.writeFailure(w, f)
 }
 
 // attempt sends the request with one account and waits for response headers.
@@ -302,7 +331,7 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 	if sse {
 		_ = st.rc.Flush()
 	}
-	var pin *idPinner
+	var pin streamFilter
 	if sse && ri.ep == epResponses && s.cfg.PinItemIDs {
 		pin = newIDPinner()
 	}

@@ -284,6 +284,10 @@ func (s *server) logAccess(le *logEntry) {
 	b = strconv.AppendInt(b, le.dur.Milliseconds(), 10)
 	b = append(b, " in="...)
 	b = strconv.AppendInt(b, le.in, 10)
+	if le.upIn > 0 {
+		b = append(b, " up_in="...)
+		b = strconv.AppendInt(b, le.upIn, 10)
+	}
 	b = append(b, " out="...)
 	b = strconv.AppendInt(b, le.out, 10)
 	if le.inTok > 0 {

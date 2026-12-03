@@ -215,7 +215,7 @@ func TestIDPinner(t *testing.T) {
 	for i := 0; i < len(stream); i += 7 {
 		out = append(out, p.feed([]byte(stream[i:min(i+7, len(stream))]))...)
 	}
-	out = append(out, p.flush()...)
+	out = append(out, p.flush(nil)...)
 	got := string(out)
 	if strings.Contains(got, "msg_B") || strings.Contains(got, "msg_C") || strings.Count(got, "msg_A") != 3 {
 		t.Fatalf("ids not pinned:\n%s", got)

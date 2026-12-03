@@ -18,6 +18,8 @@ type reqInfo struct {
 	sess      uint64
 	requestID string
 
+	gem *gemReq // Gemini translation state; nil on passthrough paths
+
 	cacheKeyMissing bool // responses: no prompt_cache_key from the client
 	modelSpan       span // value span of "model"
 	edits           []edit

@@ -120,3 +120,40 @@ func newHarnessB(b *testing.B) *harness {
 	b.Cleanup(srv.Close)
 	return &harness{f: f, s: s, srv: srv}
 }
+
+func geminiBenchBody(size int) []byte {
+	img := strings.Repeat("QUJD", size/4)
+	return []byte(`{"systemInstruction":{"parts":[{"text":"you are helpful"}]},"contents":[` +
+		`{"role":"user","parts":[{"text":"describe"},{"inlineData":{"mimeType":"image/png","data":"` + img + `"}}]},` +
+		`{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"thanks"}]}],"generationConfig":{"temperature":0.3}}`)
+}
+
+func BenchmarkGeminiTranslate(b *testing.B) {
+	for _, sz := range []struct {
+		name string
+		n    int
+	}{{"1KB", 1 << 10}, {"100KB", 100 << 10}, {"5MB", 5 << 20}} {
+		body := geminiBenchBody(sz.n)
+		dst := make([]byte, 0, len(body)+len(body)/8+4096)
+		b.Run(sz.name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := translateGemini(body, dst[:0], gemOpts{upModel: "gemini-x", clientModel: "g"}); err != nil {
+					b.Fatal(err.msg)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGeminiStreamText(b *testing.B) {
+	ev := []byte("data: {\"id\":\"c\",\"model\":\"gemini-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", 120) + "\"}}]}\n\n")
+	f := newGemStream(&gemReq{}, false, "m", "r")
+	f.feed(ev)
+	b.SetBytes(int64(len(ev)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f.feed(ev)
+	}
+}

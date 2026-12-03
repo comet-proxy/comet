@@ -1,0 +1,638 @@
+package main
+
+// Copilot chat completions response -> Gemini GenerateContentResponse
+// (DESIGN.md 13.8). Text deltas are copied as raw string literals.
+
+import (
+	"bytes"
+	"encoding/json"
+	"strconv"
+)
+
+type gemUsage struct {
+	prompt, completion, total, cached, reasoning int64
+	ok                                           bool
+}
+
+func parseUsage(b []byte, sp span) gemUsage {
+	var u gemUsage
+	if !isObject(b, sp) {
+		return u
+	}
+	num := func(s span) int64 {
+		n, _ := parseInt(bytes.TrimSpace(b[s.start:s.end]))
+		return n
+	}
+	var m [5]member
+	if !scanTop(b[sp.start:sp.end], m[:], "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details") {
+		return u
+	}
+	abs := func(x span) span {
+		if !x.ok() {
+			return x
+		}
+		return span{sp.start + x.start, sp.start + x.end}
+	}
+	u.ok = true
+	if s := abs(m[0].value); s.ok() {
+		u.prompt = num(s)
+	}
+	if s := abs(m[1].value); s.ok() {
+		u.completion = num(s)
+	}
+	if s := abs(m[2].value); s.ok() {
+		u.total = num(s)
+	}
+	if s := field(b, abs(m[3].value), "cached_tokens"); s.ok() {
+		u.cached = num(s)
+	}
+	if s := field(b, abs(m[4].value), "reasoning_tokens"); s.ok() {
+		u.reasoning = num(s)
+	}
+	if u.total == 0 {
+		u.total = u.prompt + u.completion
+	}
+	return u
+}
+
+func appendUsageMeta(out []byte, u gemUsage) []byte {
+	out = append(out, `"usageMetadata":{"promptTokenCount":`...)
+	out = strconv.AppendInt(out, u.prompt, 10)
+	cand := u.completion - u.reasoning
+	if cand < 0 {
+		cand = u.completion
+	}
+	out = append(out, `,"candidatesTokenCount":`...)
+	out = strconv.AppendInt(out, cand, 10)
+	out = append(out, `,"totalTokenCount":`...)
+	out = strconv.AppendInt(out, u.total, 10)
+	if u.cached > 0 {
+		out = append(out, `,"cachedContentTokenCount":`...)
+		out = strconv.AppendInt(out, u.cached, 10)
+	}
+	if u.reasoning > 0 {
+		out = append(out, `,"thoughtsTokenCount":`...)
+		out = strconv.AppendInt(out, u.reasoning, 10)
+	}
+	return append(out, '}')
+}
+
+func mapFinish(s string) string {
+	switch s {
+	case "":
+		return ""
+	case "stop", "tool_calls", "function_call":
+		return "STOP"
+	case "length":
+		return "MAX_TOKENS"
+	case "content_filter":
+		return "SAFETY"
+	}
+	return "OTHER"
+}
+
+// mergeFinish keeps MAX_TOKENS / SAFETY over STOP.
+func mergeFinish(cur, next string) string {
+	switch {
+	case next == "":
+		return cur
+	case cur == "", cur == "STOP", cur == "OTHER" && next != "STOP":
+		return next
+	}
+	return cur
+}
+
+// --- part writers ---
+
+type partWriter struct {
+	out []byte
+	n   int
+}
+
+func (p *partWriter) sep() {
+	if p.n > 0 {
+		p.out = append(p.out, ',')
+	}
+	p.n++
+}
+
+func (p *partWriter) text(lit []byte, thought bool, sig []byte) {
+	p.sep()
+	p.out = append(p.out, `{"text":`...)
+	p.out = append(p.out, lit...)
+	if thought {
+		p.out = append(p.out, `,"thought":true`...)
+	}
+	if len(sig) > 0 {
+		p.out = append(p.out, `,"thoughtSignature":`...)
+		p.out = append(p.out, sig...)
+	}
+	p.out = append(p.out, '}')
+}
+
+func (p *partWriter) call(id, name string, args []byte, sig []byte) {
+	p.sep()
+	p.out = append(p.out, `{"functionCall":{"name":`...)
+	p.out = append(p.out, quoteJSON(name)...)
+	p.out = append(p.out, `,"args":`...)
+	p.out = append(p.out, args...)
+	p.out = append(p.out, `,"id":`...)
+	p.out = append(p.out, quoteJSON(id)...)
+	p.out = append(p.out, '}')
+	if len(sig) > 0 {
+		p.out = append(p.out, `,"thoughtSignature":`...)
+		p.out = append(p.out, sig...)
+	}
+	p.out = append(p.out, '}')
+}
+
+// validArgs returns args if it is one complete JSON object, else {}.
+func validArgs(a []byte) []byte {
+	t := bytes.TrimSpace(a)
+	if len(t) >= 2 && t[0] == '{' && json.Valid(t) {
+		return t
+	}
+	return []byte("{}")
+}
+
+func (g *gemReq) clientName(up string) string {
+	if o, ok := g.names[up]; ok {
+		return o
+	}
+	return up
+}
+
+// chunk framing helpers
+func appendCandidateOpen(out []byte) []byte {
+	return append(out, `{"candidates":[{"content":{"role":"model","parts":[`...)
+}
+
+func appendTrailer(out []byte, finish string, u *gemUsage, model, id []byte) []byte {
+	return appendTrailerQ(out, finish, u, quoteJSON(string(model)), quoteJSON(string(id)))
+}
+
+// appendTrailerQ takes model and id already quoted.
+func appendTrailerQ(out []byte, finish string, u *gemUsage, qModel, qID []byte) []byte {
+	out = append(out, "]}"...)
+	if finish != "" {
+		out = append(out, `,"finishReason":"`...)
+		out = append(out, finish...)
+		out = append(out, '"')
+	}
+	out = append(out, `,"index":0}]`...)
+	if u != nil && u.ok {
+		out = append(out, ',')
+		out = appendUsageMeta(out, *u)
+	}
+	out = append(out, `,"modelVersion":`...)
+	out = append(out, qModel...)
+	out = append(out, `,"responseId":`...)
+	out = append(out, qID...)
+	return append(out, '}')
+}
+
+func appendPromptFeedback(out []byte, u gemUsage, model, id []byte) []byte {
+	out = append(out, `{"candidates":[],"promptFeedback":{"blockReason":"OTHER"}`...)
+	if u.ok {
+		out = append(out, ',')
+		out = appendUsageMeta(out, u)
+	}
+	out = append(out, `,"modelVersion":`...)
+	out = append(out, quoteJSON(string(model))...)
+	out = append(out, `,"responseId":`...)
+	out = append(out, quoteJSON(string(id))...)
+	return append(out, '}')
+}
+
+// gemConvertJSON converts a complete chat completion into a GenerateContentResponse.
+func gemConvertJSON(dst, body []byte, g *gemReq, fbModel, fbID string) ([]byte, gemUsage, bool) {
+	var m [4]member
+	if !scanTop(body, m[:], "id", "model", "choices", "usage") {
+		return dst, gemUsage{}, false
+	}
+	id, model := strValue(body, m[0].value), strValue(body, m[1].value)
+	if id == "" {
+		id = fbID
+	}
+	if model == "" {
+		model = fbModel
+	}
+	u := parseUsage(body, m[3].value)
+	var pw partWriter
+	pw.out = appendCandidateOpen(dst)
+	start := len(pw.out)
+	var sig []byte
+	finish := ""
+	type tc struct {
+		id, name string
+		args     []byte
+	}
+	var texts, thoughts [][]byte
+	var calls []tc
+	nChoices := 0
+	forEachElem(body, m[2].value, func(c span) bool {
+		nChoices++
+		finish = mergeFinish(finish, mapFinish(strValue(body, field(body, c, "finish_reason"))))
+		msg := field(body, c, "message")
+		if s := field(body, msg, "reasoning_opaque"); isString(body, s) && len(interior(body, s)) > 0 && sig == nil {
+			sig = body[s.start:s.end]
+		}
+		if s := field(body, msg, "reasoning_text"); isString(body, s) && len(interior(body, s)) > 0 {
+			thoughts = append(thoughts, body[s.start:s.end])
+		}
+		if s := field(body, msg, "content"); isString(body, s) && len(interior(body, s)) > 0 {
+			texts = append(texts, body[s.start:s.end])
+		}
+		forEachElem(body, field(body, msg, "tool_calls"), func(k span) bool {
+			fn := field(body, k, "function")
+			name := strValue(body, field(body, fn, "name"))
+			if name == "" {
+				logEvent("dropped nameless tool call from upstream")
+				return true
+			}
+			args, _ := appendUnquoted(nil, body[field(body, fn, "arguments").start:field(body, fn, "arguments").end])
+			cid := strValue(body, field(body, k, "id"))
+			if cid == "" {
+				cid = randCallID()
+			}
+			calls = append(calls, tc{id: cid, name: g.clientName(name), args: validArgs(args)})
+			return true
+		})
+		return true
+	})
+	if nChoices == 0 && u.ok {
+		return appendPromptFeedback(dst, u, []byte(model), []byte(id)), u, true
+	}
+	if g.includeThoughts {
+		for _, t := range thoughts {
+			pw.text(t, true, nil)
+		}
+	}
+	sigUsed := false
+	if len(calls) == 0 && len(texts) > 0 {
+		for i, t := range texts {
+			if i == 0 && sig != nil {
+				pw.text(t, false, sig)
+				sigUsed = true
+			} else {
+				pw.text(t, false, nil)
+			}
+		}
+	} else {
+		for _, t := range texts {
+			pw.text(t, false, nil)
+		}
+	}
+	for i, k := range calls {
+		var s []byte
+		if i == 0 && !sigUsed {
+			s, sigUsed = sig, true
+		}
+		pw.call(k.id, k.name, k.args, s)
+	}
+	if len(pw.out) == start {
+		if sig != nil {
+			pw.text([]byte(`""`), false, sig)
+		} else {
+			pw.text([]byte(`""`), false, nil)
+		}
+	}
+	if finish == "" {
+		finish = "STOP"
+	}
+	return appendTrailer(pw.out, finish, &u, []byte(model), []byte(id)), u, true
+}
+
+// --- streaming ---
+
+const (
+	gsStart uint8 = iota
+	gsOpen
+	gsFinished
+	gsDone
+)
+
+type gemCallAcc struct {
+	key      uint32
+	id, name string
+	args     []byte
+}
+
+type gemStream struct {
+	g        *gemReq
+	array    bool
+	state    uint8
+	line     []byte
+	out      []byte
+	id       []byte
+	model    []byte
+	sig      []byte
+	sigUsed  bool
+	calls    []gemCallAcc
+	argBytes int
+	finish   string
+	emitted  bool
+	events   int
+	usage    gemUsage
+	fbModel  string
+	fbID     string
+	qModel   []byte // quoted, cached
+	qID      []byte
+}
+
+const maxStreamLine = 4 << 20
+
+func newGemStream(g *gemReq, array bool, fbModel, fbID string) *gemStream {
+	return &gemStream{g: g, array: array, fbModel: fbModel, fbID: fbID, out: make([]byte, 0, 16<<10)}
+}
+
+// begin/end frame one Gemini JSON object as an SSE event or array element.
+func (t *gemStream) begin() {
+	if t.array {
+		if t.events == 0 {
+			t.out = append(t.out, '[')
+		} else {
+			t.out = append(t.out, ',')
+		}
+	} else {
+		t.out = append(t.out, "data: "...)
+	}
+}
+
+func (t *gemStream) end() {
+	t.out = append(t.out, '\n', '\n')
+	t.events++
+}
+
+func (t *gemStream) ids() ([]byte, []byte) {
+	model, id := t.model, t.id
+	if len(model) == 0 {
+		model = []byte(t.fbModel)
+	}
+	if len(id) == 0 {
+		id = []byte(t.fbID)
+	}
+	return model, id
+}
+
+func (t *gemStream) quotedIDs() ([]byte, []byte) {
+	if t.qModel == nil || t.qID == nil {
+		m, id := t.ids()
+		t.qModel, t.qID = quoteJSON(string(m)), quoteJSON(string(id))
+	}
+	return t.qModel, t.qID
+}
+
+// partChunk writes one chunk holding a single text part.
+func (t *gemStream) textChunk(lit []byte, thought bool) {
+	t.begin()
+	pw := partWriter{out: appendCandidateOpen(t.out)}
+	pw.text(lit, thought, nil)
+	qm, qi := t.quotedIDs()
+	t.out = appendTrailerQ(pw.out, "", nil, qm, qi)
+	t.end()
+	t.emitted = true
+}
+
+func (t *gemStream) feed(chunk []byte) []byte {
+	t.out = t.out[:0]
+	data := chunk
+	if len(t.line) > 0 {
+		t.line = append(t.line, chunk...)
+		data = t.line
+	}
+	for t.state != gsDone {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			break
+		}
+		line := bytes.TrimRight(data[:i], "\r")
+		data = data[i+1:]
+		t.handleLine(line)
+	}
+	if t.state == gsDone {
+		t.line = t.line[:0]
+		return t.out
+	}
+	if len(data) > maxStreamLine {
+		t.fail(502, "upstream stream line too long")
+		return t.out
+	}
+	// keep the partial line (copy: data may alias t.line or the caller's buffer)
+	rest := append([]byte(nil), data...)
+	t.line = append(t.line[:0], rest...)
+	return t.out
+}
+
+func (t *gemStream) handleLine(line []byte) {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[5:])
+	if len(payload) == 0 {
+		return
+	}
+	if string(payload) == "[DONE]" {
+		t.finishStream(true)
+		return
+	}
+	var m [5]member
+	if !scanTop(payload, m[:], "id", "model", "choices", "usage", "error") {
+		return
+	}
+	if m[4].found() && !isNullOrEmptyArray(payload, m[4].value) {
+		msg := strValue(payload, field(payload, m[4].value, "message"))
+		if msg == "" {
+			msg = clip(payload[m[4].value.start:m[4].value.end], 300)
+		}
+		t.fail(502, "upstream error: "+msg)
+		return
+	}
+	if t.state == gsStart {
+		t.state = gsOpen
+	}
+	if len(t.id) == 0 {
+		if s := interior(payload, m[0].value); len(s) > 0 {
+			t.id = append(t.id, s...)
+			t.qID = nil
+		}
+	}
+	if len(t.model) == 0 {
+		if s := interior(payload, m[1].value); len(s) > 0 {
+			t.model = append(t.model, s...)
+			t.qModel = nil
+		}
+	}
+	if u := parseUsage(payload, m[3].value); u.ok {
+		t.usage = u
+	}
+	forEachElem(payload, m[2].value, func(c span) bool {
+		t.choice(payload, c)
+		return t.state != gsDone
+	})
+}
+
+func (t *gemStream) choice(b []byte, c span) {
+	ci, _ := parseInt(bytes.TrimSpace(b[field(b, c, "index").start:field(b, c, "index").end]))
+	delta := field(b, c, "delta")
+	if s := field(b, delta, "reasoning_opaque"); isString(b, s) && len(interior(b, s)) > 0 {
+		t.sig = append(t.sig[:0], b[s.start:s.end]...)
+		t.sigUsed = false
+	}
+	if s := field(b, delta, "reasoning_text"); isString(b, s) && len(interior(b, s)) > 0 && t.g.includeThoughts {
+		t.textChunk(b[s.start:s.end], true)
+	}
+	if s := field(b, delta, "content"); isString(b, s) && len(interior(b, s)) > 0 {
+		t.textChunk(b[s.start:s.end], false)
+	}
+	forEachElem(b, field(b, delta, "tool_calls"), func(k span) bool {
+		ti, _ := parseInt(bytes.TrimSpace(b[field(b, k, "index").start:field(b, k, "index").end]))
+		key := uint32(ci)<<16 | uint32(ti)
+		var acc *gemCallAcc
+		for i := range t.calls {
+			if t.calls[i].key == key {
+				acc = &t.calls[i]
+				break
+			}
+		}
+		if acc == nil {
+			t.calls = append(t.calls, gemCallAcc{key: key})
+			acc = &t.calls[len(t.calls)-1]
+		}
+		if id := strValue(b, field(b, k, "id")); id != "" && acc.id == "" {
+			acc.id = id
+		}
+		fn := field(b, k, "function")
+		if n := strValue(b, field(b, fn, "name")); n != "" && acc.name == "" {
+			acc.name = n
+		}
+		if a := field(b, fn, "arguments"); isString(b, a) {
+			before := len(acc.args)
+			acc.args, _ = appendUnquoted(acc.args, b[a.start:a.end])
+			t.argBytes += len(acc.args) - before
+		}
+		return true
+	})
+	if t.argBytes > maxStreamLine {
+		t.fail(502, "upstream tool call arguments too large")
+		return
+	}
+	if f := mapFinish(strValue(b, field(b, c, "finish_reason"))); f != "" {
+		t.flushCalls()
+		t.finish = mergeFinish(t.finish, f)
+		t.state = gsFinished
+	}
+}
+
+// flushCalls emits all accumulated calls as complete functionCall parts in one chunk.
+func (t *gemStream) flushCalls() {
+	if len(t.calls) == 0 {
+		return
+	}
+	t.begin()
+	pw := partWriter{out: appendCandidateOpen(t.out)}
+	{
+		for _, c := range t.calls {
+			if c.name == "" {
+				logEvent("dropped nameless tool call from upstream")
+				continue
+			}
+			var sig []byte
+			if !t.sigUsed && len(t.sig) > 0 {
+				sig, t.sigUsed = t.sig, true
+			}
+			id := c.id
+			if id == "" {
+				id = randCallID()
+			}
+			pw.call(id, t.g.clientName(c.name), validArgs(c.args), sig)
+		}
+		if pw.n == 0 {
+			pw.text([]byte(`""`), false, nil)
+		}
+	}
+	qm, qi := t.quotedIDs()
+	t.out = appendTrailerQ(pw.out, "", nil, qm, qi)
+	t.end()
+	t.emitted = true
+	t.calls = t.calls[:0]
+	t.argBytes = 0
+}
+
+// finishStream writes the closing chunk (finishReason + usage, once).
+func (t *gemStream) finishStream(done bool) {
+	switch t.state {
+	case gsDone:
+		return
+	case gsStart, gsOpen:
+		if !done && !t.usage.ok {
+			t.fail(502, "upstream stream ended unexpectedly")
+			return
+		}
+		t.flushCalls()
+		if !t.emitted {
+			model, id := t.ids()
+			t.begin()
+			t.out = appendPromptFeedback(t.out, t.usage, model, id)
+			t.end()
+			t.close()
+			return
+		}
+		if t.finish == "" {
+			t.finish = "STOP"
+		}
+	}
+	t.begin()
+	pw := partWriter{out: appendCandidateOpen(t.out)}
+	var sig []byte
+	if !t.sigUsed && len(t.sig) > 0 {
+		sig, t.sigUsed = t.sig, true
+	}
+	pw.text([]byte(`""`), false, sig)
+	qm, qi := t.quotedIDs()
+	t.out = appendTrailerQ(pw.out, t.finish, &t.usage, qm, qi)
+	t.end()
+	t.close()
+}
+
+func (t *gemStream) close() {
+	if t.array {
+		if t.events == 0 {
+			t.out = append(t.out, '[')
+		}
+		t.out = append(t.out, ']')
+	}
+	t.state = gsDone
+}
+
+func (t *gemStream) fail(status int, msg string) {
+	if t.state == gsDone {
+		return
+	}
+	t.begin()
+	t.out = appendGeminiError(t.out, status, msg)
+	t.end()
+	t.close()
+}
+
+func (t *gemStream) flush(err error) []byte {
+	t.out = t.out[:0]
+	if t.state == gsDone {
+		return t.out
+	}
+	if len(t.line) > 0 {
+		line := append([]byte(nil), t.line...)
+		t.line = t.line[:0]
+		t.handleLine(bytes.TrimRight(line, "\r"))
+	}
+	switch {
+	case t.state == gsDone:
+	case err == errIdle:
+		t.fail(504, "upstream stream idle timeout")
+	case err != nil:
+		t.fail(502, "upstream stream failed: "+err.Error())
+	default:
+		t.finishStream(false)
+	}
+	return t.out
+}

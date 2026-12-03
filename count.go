@@ -98,3 +98,38 @@ func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	_, _ = w.Write(body)
 }
+
+// estimateGeminiTokens: like estimateTokens for Gemini bodies; signatures are
+// not counted, inline data counts as one image (258), +4 per content.
+func estimateGeminiTokens(b []byte) int {
+	tokens, contents := 0, 0
+	lastKey := ""
+	for i := 0; i < len(b); {
+		if b[i] != '"' {
+			i++
+			continue
+		}
+		end, ok := skipString(b, i)
+		if !ok {
+			break
+		}
+		j := skipWS(b, end)
+		if j < len(b) && b[j] == ':' {
+			lastKey = string(b[i+1 : end-1])
+			if lastKey == "parts" {
+				contents++
+			}
+			i = end
+			continue
+		}
+		switch lastKey {
+		case "thoughtSignature", "thought_signature", "mimeType", "mime_type", "role":
+		case "data":
+			tokens += 258
+		default:
+			tokens += stringTokens(b[i+1 : end-1])
+		}
+		i = end
+	}
+	return tokens + 4*contents
+}

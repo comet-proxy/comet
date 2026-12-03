@@ -140,6 +140,10 @@ func (s *server) authorized(r *http.Request) bool {
 	if key == "" {
 		return false
 	}
+	return s.checkKey(key)
+}
+
+func (s *server) checkKey(key string) bool {
 	h := sha256.Sum256([]byte(key))
 	match := 0
 	for _, k := range *s.keys.Load() {
@@ -186,6 +190,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
+		if path == "/models" && hasGeminiCreds(r) {
+			if !s.authorizedGemini(r) {
+				s.writeError(w, epGemini, 401, "", "invalid API key")
+				return
+			}
+			s.serveGeminiModels(w, r, "")
+			return
+		}
 		if !s.authorized(r) {
 			s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
 			return
@@ -200,6 +212,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	default:
+		if s.routeGemini(w, r, path) {
+			return
+		}
 		s.writeError(w, epChat, 404, "not_found_error", "unknown path "+r.URL.Path)
 		return
 	}
@@ -229,19 +244,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
-	if !s.cat.loaded() && len(s.pool.list()) > 0 {
-		select {
-		case s.kick <- struct{}{}:
-		default:
-		}
-		t := time.NewTimer(10 * time.Second)
-		select {
-		case <-s.cat.ready:
-		case <-t.C:
-		case <-r.Context().Done():
-		}
-		t.Stop()
-	}
+	s.waitCatalog(r)
 	body := []byte(`{"object":"list","data":[]}`)
 	if p := s.cat.rendered.Load(); p != nil {
 		body = *p
@@ -251,9 +254,36 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// waitCatalog waits up to 10s for the first model catalog.
+func (s *server) waitCatalog(r *http.Request) {
+	if s.cat.loaded() || len(s.pool.list()) == 0 {
+		return
+	}
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+	t := time.NewTimer(10 * time.Second)
+	defer t.Stop()
+	select {
+	case <-s.cat.ready:
+	case <-t.C:
+	case <-r.Context().Done():
+	}
+}
+
 // writeError emits comet's own errors in the entry protocol's shape.
 func (s *server) writeError(w http.ResponseWriter, ep endpoint, status int, typ, msg string) {
 	var b []byte
+	if ep == epGemini || ep == epGeminiCount {
+		code, _ := geminiStatus(status)
+		b = appendGeminiError(nil, status, msg)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		w.WriteHeader(code)
+		_, _ = w.Write(b)
+		return
+	}
 	if ep == epMessages || ep == epCount {
 		b = append(b, `{"type":"error","error":{"type":`...)
 		b = append(b, quoteJSON(typ)...)

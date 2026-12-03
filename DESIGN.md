@@ -1631,21 +1631,23 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 | 透传不受影响 | 现有的 chat 字节级透传用例在改动后原样通过 |
 | 内存 | 翻译完成后原始请求体的额度已归还（读 `budget.inUse`） |
 
-### 13.16 待实测清单（并入第 12 节）
+### 13.16 待实测清单（2026-12-03 实测结果）
 
-| 条目 | 当前假设 |
+用个人版 PAT 直连 Copilot 实测：
+
+| 条目 | 结果 |
 |---|---|
-| Copilot 的 Gemini 模型接受 `stream_options.include_usage` | 接受；被拒则不发，依赖上游默认带 usage |
-| `response_format` 的 `json_schema` 在 Gemini 模型上可用 | 可用；不可用则降级为 `json_object` 并把 schema 写进 system |
-| `completion_tokens` 是否已含 `reasoning_tokens` | 已含 |
-| 文本轮（没有工具调用）是否返回 `reasoning_opaque`，在流的哪个位置 | 可能返回；状态机对位置不敏感 |
-| assistant 消息 `content:null` 加 `tool_calls` 被接受 | 接受（Astra-Gate 即如此） |
-| B 层规则在直连 Copilot 时是否每条都仍然必要 | 必要。内部代理 是经另一层网关测的，直连时逐条重放一次，去掉不再触发的 |
-| 函数声明数量与 `description` 长度上限 | 不预先拒绝 |
-| `image/gif`、`image/webp`、`image/heic` 的 data URL 是否被接受 | 原样发；被拒的类型加进「不支持」 |
-| Claude 模型经 chat 时是否把文本与 `tool_calls` 拆在不同的 choice | 会；已按合并处理 |
-| google-genai SDK 与 gemini-cli 对 SSE 注释行、空文本块的态度 | 注释行不安全，空文本块安全 |
-| 连续两条 user 消息（tool 结果之后的 user 文本）是否被 Gemini 模型接受 | 接受 |
+| Gemini 模型接受 `stream_options.include_usage` | 接受，流末尾带 usage |
+| `response_format` 在 Gemini 模型上 | **不生效**：`json_schema` 与 `json_object` 都被静默忽略（gpt-4.1 生效）。已实现降级：上游是 Gemini 模型时把「只输出 JSON、符合此 schema」写进 system，连续 3 次得到合法 JSON；`response_format` 仍照发 |
+| 文本轮返回 `reasoning_opaque` | 返回：非流式在 message 上，流式在结束前的 delta 里，落到结束块的空文本 part 上 |
+| 签名回传被采用 | 是：同一会话第二轮带签名 `promptTokenCount` 157，不带 100；两轮落在同一账号，第二轮 `X-Initiator: agent` |
+| assistant `content:null` 加 `tool_calls` | 接受 |
+| Claude 模型经 Gemini 入口的工具调用 | 正常（`claude-haiku-4.5`，`mode:ANY`） |
+| B 层 schema 清洗 | 顶层 `anyOf` 与 `type` 同级、元组 `items`、`enum` 含空串、`required` 含不存在字段、数字开头函数名的组合请求回 200 并正确调用；未逐条验证每条规则是否仍必要 |
+| `image/png` 的 data URL | 接受，识别正确 |
+| `completion_tokens` 是否含 `reasoning_tokens` | 未定：上游 usage 没有 `reasoning_tokens` 明细 |
+| gemini-cli、google-genai SDK 的兼容性 | 未测（本机没有这两个客户端），只用 curl 按协议验证 |
+| 函数声明数量与 `description` 长度上限 | 未测 |
 
 ### 13.17 实施顺序
 

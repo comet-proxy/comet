@@ -1,0 +1,522 @@
+package main
+
+// Gemini API entry points (DESIGN.md 13.2, 13.4, 13.10, 13.12).
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// routeGemini handles /v1beta/models..., /v1/models/{m}:action (seen here as
+// /models/...). Returns false when the path is not a Gemini path.
+func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string) bool {
+	rest := path
+	switch {
+	case strings.HasPrefix(rest, "/v1beta/"):
+		rest = rest[len("/v1beta"):]
+	case strings.HasPrefix(rest, "/models/"):
+	default:
+		return false
+	}
+	if rest == "/models" || rest == "/models/" {
+		if r.Method != http.MethodGet {
+			s.writeError(w, epGemini, 405, "", "method not allowed")
+			return true
+		}
+		if !s.authorizedGemini(r) {
+			s.writeError(w, epGemini, 401, "", "invalid API key")
+			return true
+		}
+		s.serveGeminiModels(w, r, "")
+		return true
+	}
+	if !strings.HasPrefix(rest, "/models/") {
+		return false
+	}
+	name := rest[len("/models/"):]
+	model, action, hasAction := strings.Cut(name, ":")
+	model = strings.TrimPrefix(model, "models/")
+	if !s.authorizedGemini(r) {
+		s.writeError(w, epGemini, 401, "", "invalid API key")
+		return true
+	}
+	if !hasAction {
+		if r.Method != http.MethodGet {
+			s.writeError(w, epGemini, 405, "", "method not allowed")
+			return true
+		}
+		s.serveGeminiModels(w, r, model)
+		return true
+	}
+	var act gemAction
+	switch action {
+	case "generateContent":
+		act = gemGenerate
+	case "streamGenerateContent":
+		act = gemStreamGenerate
+	case "countTokens":
+		act = gemCount
+	default:
+		s.writeError(w, epGemini, 404, "", "method "+action+" is not supported by comet")
+		return true
+	}
+	if r.Method != http.MethodPost {
+		s.writeError(w, epGemini, 405, "", "method not allowed")
+		return true
+	}
+	if model == "" {
+		s.writeError(w, epGemini, 400, "", "missing model")
+		return true
+	}
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, epGemini, 503, "", "too many concurrent requests")
+		return true
+	}
+	s.stats.inflight.Add(1)
+	defer s.stats.inflight.Add(-1)
+	if act == gemCount {
+		s.handleGeminiCount(w, r)
+		return true
+	}
+	s.handleGemini(w, r, model, act, queryHas(r.URL.RawQuery, "alt", "sse"))
+	return true
+}
+
+// queryParam extracts one query parameter without parsing the whole query.
+func queryParam(raw, key string) string {
+	for raw != "" {
+		var kv string
+		kv, raw, _ = strings.Cut(raw, "&")
+		k, v, _ := strings.Cut(kv, "=")
+		if k != key {
+			continue
+		}
+		if strings.ContainsAny(v, "%+") {
+			if d, err := url.QueryUnescape(v); err == nil {
+				return d
+			}
+		}
+		return v
+	}
+	return ""
+}
+
+func queryHas(raw, key, val string) bool { return queryParam(raw, key) == val }
+
+func (s *server) keyOK(key string) bool {
+	if key == "" {
+		return false
+	}
+	return s.checkKey(key)
+}
+
+// authorizedGemini also accepts x-goog-api-key and ?key=.
+func (s *server) authorizedGemini(r *http.Request) bool {
+	if s.noAuth {
+		return true
+	}
+	if k := r.Header.Get("X-Goog-Api-Key"); k != "" {
+		return s.keyOK(k)
+	}
+	if s.authorized(r) {
+		return true
+	}
+	return s.keyOK(queryParam(r.URL.RawQuery, "key"))
+}
+
+func hasGeminiCreds(r *http.Request) bool {
+	return r.Header.Get("X-Goog-Api-Key") != "" || queryParam(r.URL.RawQuery, "key") != ""
+}
+
+func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model string, act gemAction, sse bool) {
+	start := time.Now()
+	ctx := r.Context()
+	le := logEntry{ep: epGemini.String()}
+	defer func() {
+		le.dur = time.Since(start)
+		s.stats.observe(epGemini, le.status, le.tries)
+		s.logAccess(&le)
+	}()
+	fail := func(status int, msg string) {
+		le.status = status
+		s.writeError(w, epGemini, status, "", msg)
+	}
+	bb, err := readBody(ctx, r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	if err != nil {
+		switch {
+		case errors.Is(err, errTooLarge):
+			fail(413, "request body too large")
+		case errors.Is(err, errBudget):
+			w.Header().Set("Retry-After", "5")
+			fail(503, "server busy, retry later")
+		default:
+			fail(400, "cannot read request body")
+		}
+		return
+	}
+	held := true
+	defer func() {
+		if held {
+			bb.release()
+		}
+	}()
+	le.in = int64(len(bb.b))
+	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id")}
+	if ri.requestID == "" {
+		ri.requestID = newUUID()
+	}
+	le.id, le.model, le.stream = ri.requestID, model, ri.stream
+	ri.upModel = s.models.resolve(model, s.cat.has())
+	le.upModel = ri.upModel
+	if mask, known := s.cat.lookup(ri.upModel); known && mask != 0 && mask&bitChat == 0 {
+		fail(400, "model \""+ri.upModel+"\" is only served via "+describeMask(mask)+
+			" on Copilot; the Gemini-compatible endpoint requires /chat/completions support")
+		return
+	}
+
+	// reserve room for the translated copy while both exist
+	extra := int64(len(bb.b))
+	if err := s.bud.acquire(ctx, extra, 5*time.Second); err != nil {
+		w.Header().Set("Retry-After", "5")
+		fail(503, "server busy, retry later")
+		return
+	}
+	dst := getBuf(len(bb.b) + len(bb.b)/8 + 4096)
+	out, res, gerr := translateGemini(bb.b, dst, gemOpts{clientModel: model, upModel: ri.upModel, stream: ri.stream, stripParts: s.cfg.StripParts})
+	if gerr != nil {
+		s.bud.release(extra)
+		putBuf(dst)
+		fail(gerr.status, gerr.msg)
+		return
+	}
+	if int64(len(out)) > 2*s.cfg.MaxBody {
+		s.bud.release(extra)
+		fail(413, "translated request too large")
+		return
+	}
+	if cap(out) != cap(dst) {
+		putBuf(dst)
+	}
+	bb.replace(out)
+	s.bud.release(extra)
+
+	res.g.action, res.g.sse = act, sse
+	ri.gem = &res.g
+	ri.initiator, ri.vision, ri.sess = res.initiator, res.vision, res.sess
+	if h := r.Header.Get("X-Session-Id"); h != "" {
+		ri.sess = hashStr(h)
+	}
+	le.init, le.upIn = ri.initiator, int64(len(out))
+	held = false
+	s.dispatch(w, r, ri, bb, &le, start)
+}
+
+// serveGemini writes a successful upstream response in Gemini form.
+func (s *server) serveGemini(w http.ResponseWriter, resp *http.Response, cancel func(), ri *reqInfo, le *logEntry, start time.Time, a *account) {
+	defer cancel()
+	defer resp.Body.Close()
+	a.inflight.Add(1)
+	defer a.inflight.Add(-1)
+	g := ri.gem
+	clientStream := g.action == gemStreamGenerate
+	array := clientStream && !g.sse
+	upSSE := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	h := w.Header()
+	copyResponseHeaders(h, resp.Header, clientStream)
+	h.Del("Content-Length")
+	if clientStream && !array {
+		h.Set("Content-Type", "text/event-stream")
+	} else {
+		h.Set("Content-Type", "application/json")
+	}
+	le.status = 200
+	le.ttfb = time.Since(start)
+
+	if upSSE && clientStream {
+		w.WriteHeader(200)
+		st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
+		if array {
+			st.ping = []byte("\n\n")
+		} else {
+			st.ping = geminiPingSSE
+		}
+		_ = st.rc.Flush()
+		f := newGemStream(g, array, ri.upModel, ri.requestID)
+		err := s.relay(st, resp.Body, true, cancel, f)
+		le.out = st.written
+		s.stats.streamBytes.Add(uint64(st.written))
+		if f.usage.ok {
+			le.inTok, le.outTok = f.usage.prompt, f.usage.completion
+		}
+		if err != nil {
+			le.err = err.Error()
+		}
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody+1))
+	if err != nil || int64(len(body)) > s.cfg.MaxBody {
+		le.status = 502
+		s.writeError(w, epGemini, 502, "", "cannot read upstream response")
+		return
+	}
+	var conv []byte
+	var u gemUsage
+	ok := false
+	if upSSE {
+		// upstream streamed although we asked for JSON: transcode and keep the last full chunk set
+		f := newGemStream(g, true, ri.upModel, ri.requestID)
+		conv = append(conv, f.feed(body)...)
+		conv = append(conv, f.flush(nil)...)
+		u, ok = f.usage, true
+	} else {
+		conv, u, ok = gemConvertJSON(nil, body, g, ri.upModel, ri.requestID)
+	}
+	if !ok {
+		le.status = 502
+		s.writeError(w, epGemini, 502, "", "cannot parse upstream response")
+		return
+	}
+	if u.ok {
+		le.inTok, le.outTok = u.prompt, u.completion
+	}
+	var out []byte
+	switch {
+	case upSSE:
+		out = conv // already a JSON array
+	case !clientStream:
+		out = conv
+	case array:
+		out = append(append(append(out, '['), conv...), ']')
+	default:
+		out = append(append(append(out, "data: "...), conv...), "\n\n"...)
+	}
+	h.Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(200)
+	n, _ := w.Write(out)
+	le.out = int64(n)
+}
+
+var geminiPingSSE = []byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]},\"index\":0}]}\n\n")
+
+// geminiStatus maps an HTTP status to the status Gemini clients see.
+func geminiStatus(code int) (int, string) {
+	switch code {
+	case 400, 413:
+		return code, "INVALID_ARGUMENT"
+	case 422:
+		return 400, "INVALID_ARGUMENT"
+	case 401:
+		return 401, "UNAUTHENTICATED"
+	case 402:
+		return 429, "RESOURCE_EXHAUSTED"
+	case 403:
+		return 403, "PERMISSION_DENIED"
+	case 404:
+		return 404, "NOT_FOUND"
+	case 405, 501:
+		return code, "UNIMPLEMENTED"
+	case 408, 504:
+		return code, "DEADLINE_EXCEEDED"
+	case 429:
+		return 429, "RESOURCE_EXHAUSTED"
+	case 499:
+		return 499, "CANCELLED"
+	case 502, 503:
+		return code, "UNAVAILABLE"
+	}
+	if code >= 500 {
+		return code, "INTERNAL"
+	}
+	return code, "INVALID_ARGUMENT"
+}
+
+func appendGeminiError(dst []byte, code int, msg string) []byte {
+	out, status := geminiStatus(code)
+	dst = append(dst, `{"error":{"code":`...)
+	dst = strconv.AppendInt(dst, int64(out), 10)
+	dst = append(dst, `,"message":`...)
+	dst = append(dst, quoteJSON(msg)...)
+	dst = append(dst, `,"status":"`...)
+	dst = append(dst, status...)
+	return append(dst, `"}}`...)
+}
+
+// writeGeminiFailure rewrites an upstream error into Gemini's shape.
+func (s *server) writeGeminiFailure(w http.ResponseWriter, f *failure) {
+	msg := ""
+	var e struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(f.body, &e) == nil && len(e.Error) > 0 {
+		var em struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(e.Error, &em) == nil && em.Message != "" {
+			msg = em.Message
+		} else {
+			var es string
+			if json.Unmarshal(e.Error, &es) == nil {
+				msg = es
+			}
+		}
+	}
+	if msg == "" {
+		msg = clip(bytes.TrimSpace(f.body), 500)
+	}
+	if msg == "" {
+		msg = http.StatusText(f.status)
+	}
+	if f.status == 402 {
+		msg = "Copilot premium quota exhausted: " + msg
+	}
+	copyResponseHeaders(w.Header(), f.header, false)
+	w.Header().Del("Content-Length")
+	code, _ := geminiStatus(f.status)
+	b := appendGeminiError(nil, f.status, msg)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
+}
+
+// --- model list ---
+
+type gemModels struct {
+	src  *[]byte
+	list []byte
+	byID map[string][]byte
+}
+
+var gemModelsCache atomic.Pointer[gemModels]
+
+func (s *server) geminiModels() *gemModels {
+	src := s.cat.rendered.Load()
+	if c := gemModelsCache.Load(); c != nil && c.src == src {
+		return c
+	}
+	c := &gemModels{src: src, byID: map[string][]byte{}}
+	var doc struct {
+		Data []struct {
+			ID           string   `json:"id"`
+			Name         string   `json:"name"`
+			Version      string   `json:"version"`
+			Endpoints    []string `json:"supported_endpoints"`
+			Capabilities struct {
+				Type   string `json:"type"`
+				Limits struct {
+					Prompt int64 `json:"max_prompt_tokens"`
+					Output int64 `json:"max_output_tokens"`
+				} `json:"limits"`
+			} `json:"capabilities"`
+		} `json:"data"`
+	}
+	if src != nil {
+		_ = json.Unmarshal(*src, &doc)
+	}
+	list := []byte(`{"models":[`)
+	n := 0
+	for _, m := range doc.Data {
+		// only models the chat translation can serve: declared chat endpoint,
+		// or (no endpoint list) a chat-type model
+		if len(m.Endpoints) > 0 {
+			if endpointMask(m.Endpoints)&bitChat == 0 {
+				continue
+			}
+		} else if m.Capabilities.Type != "" && m.Capabilities.Type != "chat" {
+			continue
+		}
+		row := []byte(`{"name":`)
+		row = append(row, quoteJSON("models/"+m.ID)...)
+		row = append(row, `,"baseModelId":`...)
+		row = append(row, quoteJSON(m.ID)...)
+		v := m.Version
+		if v == "" {
+			v = m.ID
+		}
+		row = append(row, `,"version":`...)
+		row = append(row, quoteJSON(v)...)
+		dn := m.Name
+		if dn == "" {
+			dn = m.ID
+		}
+		row = append(row, `,"displayName":`...)
+		row = append(row, quoteJSON(dn)...)
+		if l := m.Capabilities.Limits.Prompt; l > 0 {
+			row = append(row, `,"inputTokenLimit":`...)
+			row = strconv.AppendInt(row, l, 10)
+		}
+		if l := m.Capabilities.Limits.Output; l > 0 {
+			row = append(row, `,"outputTokenLimit":`...)
+			row = strconv.AppendInt(row, l, 10)
+		}
+		row = append(row, `,"supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]}`...)
+		c.byID[m.ID] = row
+		if n > 0 {
+			list = append(list, ',')
+		}
+		n++
+		list = append(list, row...)
+	}
+	c.list = append(list, "]}"...)
+	gemModelsCache.Store(c)
+	return c
+}
+
+func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request, single string) {
+	s.waitCatalog(r)
+	c := s.geminiModels()
+	body := c.list
+	if single != "" {
+		row, ok := c.byID[single]
+		if !ok {
+			if up := s.models.resolve(single, s.cat.has()); up != single {
+				row, ok = c.byID[up]
+			}
+		}
+		if !ok {
+			s.writeError(w, epGemini, 404, "", "model "+single+" not found")
+			return
+		}
+		body = row
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}
+
+func (s *server) handleGeminiCount(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	le := logEntry{ep: epGeminiCount.String(), id: newUUID()}
+	defer func() {
+		le.dur = time.Since(start)
+		s.stats.observe(epGeminiCount, le.status, 0)
+		s.logAccess(&le)
+	}()
+	bb, err := readBody(r.Context(), r.Body, r.ContentLength, s.cfg.MaxBody, s.bud, 5*time.Second)
+	if err != nil {
+		le.status = 400
+		s.writeError(w, epGeminiCount, 400, "", "cannot read request body")
+		return
+	}
+	defer bb.release()
+	le.in = int64(len(bb.b))
+	n := estimateGeminiTokens(bb.b)
+	le.status, le.inTok = 200, int64(n)
+	body := []byte(`{"totalTokens":` + strconv.Itoa(n) + `}`)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}

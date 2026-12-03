@@ -94,6 +94,20 @@ func (b *budget) release(n int64) {
 	b.mu.Unlock()
 }
 
+// resize adjusts a reservation from old to new bytes without waiting.
+func (b *budget) resize(old, new int64) {
+	if old == new {
+		return
+	}
+	b.mu.Lock()
+	b.used += new - old
+	if new < old {
+		close(b.wake)
+		b.wake = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
+
 func (b *budget) inUse() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -124,6 +138,21 @@ func (bb *bodyBuf) release() {
 			bb.bud.release(bb.cost)
 		}
 	}
+}
+
+// replace swaps the body for out (a translated copy): the old pooled buffers
+// go back to the pool at once and the budget reservation follows len(out).
+// Only valid while the caller holds the sole reference.
+func (bb *bodyBuf) replace(out []byte) {
+	for _, b := range bb.bufs {
+		putBuf(b)
+	}
+	bb.bufs = append(bb.bufs[:0], out)
+	if bb.bud != nil {
+		bb.bud.resize(bb.cost, int64(len(out)))
+	}
+	bb.cost = int64(len(out))
+	bb.b = out
 }
 
 // own registers an extra pooled buffer to free together with the body.

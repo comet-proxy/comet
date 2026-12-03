@@ -13,16 +13,18 @@ const (
 	epMessages
 	epEmbeddings
 	epCount
+	epGemini
+	epGeminiCount
 )
 
-var epNames = [...]string{"chat", "responses", "messages", "embeddings", "count_tokens"}
+var epNames = [...]string{"chat", "responses", "messages", "embeddings", "count_tokens", "gemini", "gemini_count"}
 
 func (e endpoint) String() string { return epNames[e] }
 
 // upstream path relative to the account's endpoints.api
 func (e endpoint) path() string {
 	switch e {
-	case epChat:
+	case epChat, epGemini:
 		return "/chat/completions"
 	case epResponses:
 		return "/responses"
@@ -43,7 +45,7 @@ const (
 
 func (e endpoint) bit() uint8 {
 	switch e {
-	case epChat:
+	case epChat, epGemini:
 		return bitChat
 	case epResponses:
 		return bitResponses
@@ -91,7 +93,13 @@ func (s *server) buildHeaders(in http.Header, cr *upstreamCred, ri *reqInfo) htt
 	h["X-Github-Api-Version"] = []string{s.cfg.APIVersion}
 	h["Content-Type"] = []string{"application/json"}
 	h["Accept-Encoding"] = []string{"identity"}
-	if v := in.Get("Accept"); v != "" {
+	if ri.gem != nil {
+		if ri.stream {
+			h["Accept"] = []string{"text/event-stream"}
+		} else {
+			h["Accept"] = []string{"application/json"}
+		}
+	} else if v := in.Get("Accept"); v != "" {
 		h["Accept"] = []string{v}
 	} else if ri.stream {
 		h["Accept"] = []string{"text/event-stream"}

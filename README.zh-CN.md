@@ -36,6 +36,14 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 ## 要点
 
 - **接口**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 原样透传，不做协议互转。模型调错了端点时，comet 返回 400 并指明该用哪个端点。`count_tokens` 在本地估算，`/v1/models` 返回所有账号合并后的模型目录。
+- **Gemini API**：
+  - google-genai SDK、gemini-cli 这类 Gemini 客户端把地址指向 `http://host:8787` 就能用 Copilot 的模型。key 放在 `x-goog-api-key`、`?key=` 或其它常用头里都行。
+  - comet 把请求翻译成 Copilot 的 `/chat/completions`，响应再转回 Gemini 格式。流式支持 SSE（`alt=sse`）和 JSON 数组两种形式。
+  - **`thoughtSignature` 双向对应**：上游返回的 `reasoning_opaque` 转成 `thoughtSignature` 给客户端，下一轮再原样带回上游。会话粘性保证多轮对话落在签名所属的同一账号上。
+  - 工具 schema 会自动清洗成 Copilot 的 Gemini 模型能接受的形状，函数名会改成合法名字并在响应里还原。
+  - Copilot 对 Gemini 模型不认 `response_format`，所以要求 JSON 输出时，comet 会把 schema 同时写进 system 提示词。
+  - 不支持 `cachedContent`、内置工具（如 googleSearch）、`candidateCount` 大于 1。
+  - 只走 `/responses` 的 GPT-5 系模型从这个入口调用会返回 400。
 - **凭据**：
   - `gho_` / `ghu_` 会被换成 Copilot 短时 token，并在过期前自动刷新。
   - `github_pat_`（细粒度 PAT）不能换 token，comet 直接把它当 Bearer，发往该账号自己的 `endpoints.api`。

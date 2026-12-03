@@ -321,3 +321,131 @@ func lastIntAfter(b []byte, key string) (int64, bool) {
 	v, err := strconv.ParseInt(string(b[j:k]), 10, 64)
 	return v, err == nil
 }
+
+// eachMember calls fn for every member of the object at obj with the key's
+// raw interior (no quotes) and the value span. Returns false on malformed input.
+func eachMember(b []byte, obj span, fn func(key []byte, val span) bool) bool {
+	if !obj.ok() || b[obj.start] != '{' {
+		return false
+	}
+	i := skipWS(b, obj.start+1)
+	if i < obj.end && b[i] == '}' {
+		return true
+	}
+	for i < obj.end {
+		if b[i] != '"' {
+			return false
+		}
+		ke, ok := skipString(b, i)
+		if !ok {
+			return false
+		}
+		key := b[i+1 : ke-1]
+		i = skipWS(b, ke)
+		if i >= obj.end || b[i] != ':' {
+			return false
+		}
+		i = skipWS(b, i+1)
+		ve, ok := skipValue(b, i)
+		if !ok {
+			return false
+		}
+		if !fn(key, span{i, ve}) {
+			return true
+		}
+		i = skipWS(b, ve)
+		if i >= obj.end {
+			return false
+		}
+		if b[i] == '}' {
+			return true
+		}
+		if b[i] != ',' {
+			return false
+		}
+		i = skipWS(b, i+1)
+	}
+	return false
+}
+
+// field2 returns the value of key a, or of alt when a is absent.
+func field2(b []byte, obj span, a, alt string) span {
+	if sp := field(b, obj, a); sp.ok() {
+		return sp
+	}
+	if alt == "" {
+		return span{}
+	}
+	return field(b, obj, alt)
+}
+
+// appendQuoted appends raw bytes as the interior of a JSON string (no quotes).
+func appendQuoted(dst, raw []byte) []byte {
+	const hx = "0123456789abcdef"
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		dst = append(dst, raw[start:i]...)
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hx[c>>4], hx[c&0xf])
+		}
+		start = i + 1
+	}
+	return append(dst, raw[start:]...)
+}
+
+// appendUnquoted appends the decoded bytes of the JSON string literal lit.
+func appendUnquoted(dst, lit []byte) ([]byte, bool) {
+	if len(lit) < 2 || lit[0] != '"' || lit[len(lit)-1] != '"' {
+		return dst, false
+	}
+	inner := lit[1 : len(lit)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return append(dst, inner...), true
+	}
+	var s string
+	if json.Unmarshal(lit, &s) != nil {
+		return dst, false
+	}
+	return append(dst, s...), true
+}
+
+// interior returns the raw bytes between the quotes of a string literal span.
+func interior(b []byte, sp span) []byte {
+	if !sp.ok() || b[sp.start] != '"' || sp.end-sp.start < 2 {
+		return nil
+	}
+	return b[sp.start+1 : sp.end-1]
+}
+
+func isString(b []byte, sp span) bool { return sp.ok() && b[sp.start] == '"' }
+func isObject(b []byte, sp span) bool { return sp.ok() && b[sp.start] == '{' }
+func isArray(b []byte, sp span) bool  { return sp.ok() && b[sp.start] == '[' }
+
+// forEachElem calls fn for each element of the array at sp.
+func forEachElem(b []byte, sp span, fn func(el span) bool) {
+	if !isArray(b, sp) {
+		return
+	}
+	arr := b[:sp.end]
+	i := sp.start + 1
+	for {
+		el, next, ok := nextElem(arr, i)
+		if !ok || !fn(el) {
+			return
+		}
+		i = next
+	}
+}

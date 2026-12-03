@@ -1,0 +1,557 @@
+package main
+
+// Tool / response schema cleaning for the Gemini layer (DESIGN.md 13.7).
+// Schemas are parsed into a small order-preserving tree, because Gemini
+// generates structured output in property order and encoding/json maps would
+// sort keys. Rules run over the whole tree until nothing changes.
+
+import (
+	"bytes"
+	"strings"
+)
+
+type onode struct {
+	kind byte // 'o' object, 'a' array, 's' scalar
+	raw  []byte
+	keys []string
+	vals []*onode
+}
+
+const maxSchemaDepth = 64
+
+func parseONode(b []byte, sp span, depth int) (*onode, bool) {
+	if !sp.ok() || depth > maxSchemaDepth {
+		return nil, false
+	}
+	switch b[sp.start] {
+	case '{':
+		n := &onode{kind: 'o'}
+		ok := eachMember(b, sp, func(k []byte, v span) bool {
+			c, ok := parseONode(b, v, depth+1)
+			if !ok {
+				return false
+			}
+			key := string(k)
+			if bytes.IndexByte(k, '\\') >= 0 {
+				lit := append(append([]byte{'"'}, k...), '"')
+				if d, ok := appendUnquoted(nil, lit); ok {
+					key = string(d)
+				}
+			}
+			n.set(key, c)
+			return true
+		})
+		return n, ok
+	case '[':
+		n := &onode{kind: 'a'}
+		good := true
+		forEachElem(b, sp, func(el span) bool {
+			c, ok := parseONode(b, el, depth+1)
+			if !ok {
+				good = false
+				return false
+			}
+			n.vals = append(n.vals, c)
+			return true
+		})
+		return n, good
+	default:
+		return &onode{kind: 's', raw: b[sp.start:sp.end]}, true
+	}
+}
+
+func appendONode(dst []byte, n *onode) []byte {
+	switch n.kind {
+	case 'o':
+		dst = append(dst, '{')
+		for i, k := range n.keys {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, '"')
+			dst = appendQuoted(dst, []byte(k))
+			dst = append(dst, '"', ':')
+			dst = appendONode(dst, n.vals[i])
+		}
+		return append(dst, '}')
+	case 'a':
+		dst = append(dst, '[')
+		for i, v := range n.vals {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendONode(dst, v)
+		}
+		return append(dst, ']')
+	}
+	return append(dst, n.raw...)
+}
+
+func (n *onode) idx(k string) int {
+	if n == nil || n.kind != 'o' {
+		return -1
+	}
+	for i, kk := range n.keys {
+		if kk == k {
+			return i
+		}
+	}
+	return -1
+}
+
+func (n *onode) get(k string) *onode {
+	if i := n.idx(k); i >= 0 {
+		return n.vals[i]
+	}
+	return nil
+}
+
+func (n *onode) set(k string, v *onode) {
+	if i := n.idx(k); i >= 0 {
+		n.vals[i] = v
+		return
+	}
+	n.keys = append(n.keys, k)
+	n.vals = append(n.vals, v)
+}
+
+func (n *onode) del(k string) bool {
+	i := n.idx(k)
+	if i < 0 {
+		return false
+	}
+	n.keys = append(n.keys[:i], n.keys[i+1:]...)
+	n.vals = append(n.vals[:i], n.vals[i+1:]...)
+	return true
+}
+
+func (n *onode) rename(from, to string) bool {
+	i := n.idx(from)
+	if i < 0 {
+		return false
+	}
+	if n.idx(to) >= 0 {
+		return n.del(from)
+	}
+	n.keys[i] = to
+	return true
+}
+
+func (n *onode) isStr() bool { return n != nil && n.kind == 's' && len(n.raw) > 0 && n.raw[0] == '"' }
+
+func (n *onode) str() string {
+	if !n.isStr() {
+		return ""
+	}
+	return strValue(n.raw, span{0, len(n.raw)})
+}
+
+func strNode(s string) *onode { return &onode{kind: 's', raw: quoteJSON(s)} }
+func objNode() *onode         { return &onode{kind: 'o'} }
+
+func (n *onode) bytes() []byte { return appendONode(nil, n) }
+
+// typeNames returns the type keyword as a list of names.
+func (n *onode) typeNames() []string {
+	t := n.get("type")
+	switch {
+	case t == nil:
+		return nil
+	case t.isStr():
+		return []string{t.str()}
+	case t.kind == 'a':
+		var out []string
+		for _, v := range t.vals {
+			if v.isStr() {
+				out = append(out, v.str())
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func (n *onode) hasType(t string) bool {
+	for _, x := range n.typeNames() {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
+
+// schema-valued positions
+var (
+	schemaMaps   = []string{"properties", "$defs", "definitions", "patternProperties"}
+	schemaSingle = []string{"items", "additionalProperties", "not", "if", "then", "else", "contains"}
+	schemaLists  = []string{"anyOf", "oneOf", "allOf", "prefixItems"}
+)
+
+// walk visits every schema node; parentUnion is true for direct anyOf/oneOf branches.
+func walkSchema(n *onode, root, parentUnion bool, fn func(n *onode, root, inUnion bool)) {
+	if n == nil || n.kind != 'o' {
+		return
+	}
+	fn(n, root, parentUnion)
+	for _, k := range schemaMaps {
+		if m := n.get(k); m != nil && m.kind == 'o' {
+			for _, v := range m.vals {
+				walkSchema(v, false, false, fn)
+			}
+		}
+	}
+	for _, k := range schemaSingle {
+		walkSchema(n.get(k), false, false, fn)
+	}
+	for _, k := range schemaLists {
+		if l := n.get(k); l != nil && l.kind == 'a' {
+			for _, v := range l.vals {
+				walkSchema(v, false, k == "anyOf" || k == "oneOf", fn)
+			}
+		}
+	}
+}
+
+var openAPIKeyRenames = [][2]string{
+	{"any_of", "anyOf"}, {"one_of", "oneOf"}, {"all_of", "allOf"},
+	{"additional_properties", "additionalProperties"}, {"prefix_items", "prefixItems"},
+	{"property_ordering", "propertyOrdering"}, {"min_items", "minItems"}, {"max_items", "maxItems"},
+}
+
+// layerA: format conversion (OpenAPI subset -> JSON Schema), for every model.
+func layerA(n *onode, root, _ bool) bool {
+	changed := false
+	for _, r := range openAPIKeyRenames {
+		if n.rename(r[0], r[1]) {
+			changed = true
+		}
+	}
+	if t := n.get("type"); t != nil {
+		if t.isStr() {
+			s := t.str()
+			if strings.EqualFold(s, "TYPE_UNSPECIFIED") {
+				n.del("type")
+				changed = true
+			} else if l := strings.ToLower(s); l != s {
+				n.set("type", strNode(l))
+				changed = true
+			}
+		} else if t.kind == 'a' {
+			for i, v := range t.vals {
+				if v.isStr() {
+					if l := strings.ToLower(v.str()); l != v.str() {
+						t.vals[i] = strNode(l)
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if nb := n.get("nullable"); nb != nil {
+		n.del("nullable")
+		changed = true
+		if string(nb.raw) == "true" {
+			if t := n.get("type"); t != nil && t.isStr() {
+				n.set("type", &onode{kind: 'a', vals: []*onode{t, strNode("null")}})
+			} else if a := n.get("anyOf"); a != nil && a.kind == 'a' {
+				nul := objNode()
+				nul.set("type", strNode("null"))
+				a.vals = append(a.vals, nul)
+			}
+			if e := n.get("enum"); e != nil && e.kind == 'a' {
+				e.vals = append(e.vals, &onode{kind: 's', raw: []byte("null")})
+			}
+		}
+	}
+	if po := n.get("propertyOrdering"); po != nil {
+		if props := n.get("properties"); props != nil && props.kind == 'o' && po.kind == 'a' {
+			var keys []string
+			var vals []*onode
+			for _, o := range po.vals {
+				if i := props.idx(o.str()); i >= 0 {
+					keys = append(keys, props.keys[i])
+					vals = append(vals, props.vals[i])
+				}
+			}
+			for i, k := range props.keys {
+				found := false
+				for _, kk := range keys {
+					if kk == k {
+						found = true
+						break
+					}
+				}
+				if !found {
+					keys = append(keys, k)
+					vals = append(vals, props.vals[i])
+				}
+			}
+			props.keys, props.vals = keys, vals
+		}
+		n.del("propertyOrdering")
+		changed = true
+	}
+	if n.del("$schema") {
+		changed = true
+	}
+	if n.del("propertyNames") {
+		changed = true
+	}
+	if root && n.hasType("object") && n.get("properties") == nil {
+		n.set("properties", objNode())
+		changed = true
+	}
+	return changed
+}
+
+func isObjNode(n *onode) bool { return n != nil && n.kind == 'o' }
+
+// layerB: shapes Copilot's Gemini models reject. Each rule only loosens.
+func layerB(n *onode, root, inUnion bool) bool {
+	changed := false
+	if p := n.get("properties"); p != nil && p.kind != 'o' {
+		n.del("properties")
+		changed = true
+	}
+	if r := n.get("required"); r != nil && r.kind != 'a' {
+		n.del("required")
+		changed = true
+	}
+	if p := n.get("properties"); p != nil {
+		for i, v := range p.vals {
+			if v.kind != 'o' {
+				s := objNode()
+				s.set("type", strNode("string"))
+				if v.isStr() {
+					s.set("description", v)
+				}
+				p.vals[i] = s
+				changed = true
+			}
+		}
+	}
+	// nested_union: a branch that is only {anyOf:[...]} is flattened
+	for _, k := range []string{"anyOf", "oneOf"} {
+		if l := n.get(k); l != nil && l.kind == 'a' {
+			var out []*onode
+			flat := false
+			for _, br := range l.vals {
+				if isObjNode(br) && len(br.keys) == 1 && (br.keys[0] == "anyOf" || br.keys[0] == "oneOf") && br.vals[0].kind == 'a' {
+					out = append(out, br.vals[0].vals...)
+					flat = true
+				} else {
+					out = append(out, br)
+				}
+			}
+			if flat {
+				l.vals = out
+				changed = true
+			}
+		}
+	}
+	// root_union: merge union branches into one object
+	if root {
+		for _, k := range []string{"anyOf", "oneOf"} {
+			if l := n.get(k); l != nil {
+				props := n.get("properties")
+				if props == nil || props.kind != 'o' {
+					props = objNode()
+				}
+				if l.kind == 'a' {
+					for _, br := range l.vals {
+						if bp := br.get("properties"); isObjNode(bp) {
+							for i, pk := range bp.keys {
+								if props.idx(pk) < 0 {
+									props.set(pk, bp.vals[i])
+								}
+							}
+						}
+					}
+				}
+				n.del(k)
+				n.del("required")
+				n.set("type", strNode("object"))
+				n.set("properties", props)
+				changed = true
+			}
+		}
+	}
+	// tuple_items
+	if pi := n.get("prefixItems"); pi != nil {
+		n.del("prefixItems")
+		if n.get("items") == nil || n.get("items").kind == 'a' {
+			n.set("items", commonSchema(pi))
+		}
+		changed = true
+	}
+	if it := n.get("items"); it != nil && it.kind == 'a' {
+		n.set("items", commonSchema(it))
+		changed = true
+	}
+	// enum_on_array
+	if e := n.get("enum"); e != nil && n.hasType("array") {
+		if it := n.get("items"); isObjNode(it) && it.get("enum") == nil {
+			it.set("enum", e)
+		}
+		n.del("enum")
+		changed = true
+	}
+	// enum_empty_string
+	if e := n.get("enum"); e != nil && e.kind == 'a' {
+		var out []*onode
+		for _, v := range e.vals {
+			if !(v.isStr() && v.str() == "") {
+				out = append(out, v)
+			}
+		}
+		if len(out) != len(e.vals) {
+			changed = true
+			if len(out) == 0 {
+				n.del("enum")
+			} else {
+				e.vals = out
+			}
+		}
+	}
+	// items_on_non_array
+	if n.get("items") != nil {
+		if ts := n.typeNames(); len(ts) > 0 && !n.hasType("array") {
+			n.del("items")
+			changed = true
+		}
+	}
+	// any_of_beside_properties (before any_of_beside_type)
+	if a := n.get("anyOf"); a != nil && n.get("properties") != nil {
+		props := n.get("properties")
+		if a.kind == 'a' {
+			for _, br := range a.vals {
+				if bp := br.get("properties"); isObjNode(bp) {
+					for i, pk := range bp.keys {
+						if props.idx(pk) < 0 {
+							props.set(pk, bp.vals[i])
+						}
+					}
+				}
+			}
+		}
+		n.del("anyOf")
+		changed = true
+	}
+	if n.get("anyOf") != nil && n.get("type") != nil {
+		n.del("type")
+		changed = true
+	}
+	// array_no_items
+	if n.hasType("array") && n.get("items") == nil {
+		if t := n.get("type"); t != nil && t.kind == 'a' {
+			s := objNode()
+			s.set("type", strNode("string"))
+			n.set("items", s)
+		} else {
+			n.set("items", objNode())
+		}
+		changed = true
+	}
+	// enum_no_type (union branches)
+	if inUnion && n.get("type") == nil {
+		if e := n.get("enum"); e != nil && e.kind == 'a' {
+			t := enumType(e)
+			if t == "" {
+				n.del("enum")
+			} else {
+				n.set("type", strNode(t))
+			}
+			changed = true
+		}
+	}
+	// required_unknown
+	if r := n.get("required"); r != nil && r.kind == 'a' {
+		props := n.get("properties")
+		var out []*onode
+		for _, v := range r.vals {
+			if props != nil && props.idx(v.str()) >= 0 {
+				out = append(out, v)
+			}
+		}
+		if len(out) != len(r.vals) {
+			changed = true
+			if len(out) == 0 {
+				n.del("required")
+			} else {
+				r.vals = out
+			}
+		}
+	}
+	return changed
+}
+
+func enumType(e *onode) string {
+	t := ""
+	for _, v := range e.vals {
+		var k string
+		switch {
+		case v.isStr():
+			k = "string"
+		case v.kind == 's' && (string(v.raw) == "true" || string(v.raw) == "false"):
+			k = "boolean"
+		case v.kind == 's' && string(v.raw) != "null":
+			k = "number"
+		default:
+			return ""
+		}
+		if t != "" && t != k {
+			return ""
+		}
+		t = k
+	}
+	return t
+}
+
+// commonSchema merges positional item schemas into one.
+func commonSchema(list *onode) *onode {
+	var distinct []*onode
+	var seen [][]byte
+	for _, v := range list.vals {
+		b := v.bytes()
+		dup := false
+		for _, s := range seen {
+			if bytes.Equal(s, b) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			seen = append(seen, b)
+			distinct = append(distinct, v)
+		}
+	}
+	switch len(distinct) {
+	case 0:
+		return objNode()
+	case 1:
+		return distinct[0]
+	}
+	u := objNode()
+	u.set("anyOf", &onode{kind: 'a', vals: distinct})
+	return u
+}
+
+// cleanSchema runs the A layer (and the B layer when geminiRules) to a
+// fixpoint, at most 8 rounds. unresolved reports rules still firing.
+func cleanSchema(root *onode, geminiRules bool) (unresolved bool) {
+	for round := 0; round < 8; round++ {
+		changed := false
+		walkSchema(root, true, false, func(n *onode, isRoot, inUnion bool) {
+			if layerA(n, isRoot, inUnion) {
+				changed = true
+			}
+			if geminiRules && layerB(n, isRoot, inUnion) {
+				changed = true
+			}
+		})
+		if !changed {
+			return false
+		}
+	}
+	return true
+}
