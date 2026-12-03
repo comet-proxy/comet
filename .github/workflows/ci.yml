@@ -16,7 +16,7 @@ jobs:
         run: |
           if git grep -nE '(gho_|ghu_|github_pat_)[A-Za-z0-9_]{20,}' -- . ':!*_test.go'; then echo "token-like string found"; exit 1; fi
       - name: shellcheck
-        run: shellcheck -s sh install.sh scripts/*.sh
+        run: shellcheck -s sh install.sh && shellcheck scripts/*.sh
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
