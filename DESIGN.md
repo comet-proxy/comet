@@ -827,14 +827,19 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 
 ## 12. 待实测清单
 
-实现到对应阶段时，用真实账号各验证一次，并把结果写回本文。
+2026-12-03 用一个个人版（individual）细粒度 PAT 实测，结果如下。
 
-| 条目 | 阶段 | 当前假设 |
-|---|---|---|
-| OAuth 交换得到的 token 配 `copilot-developer-cli` 身份可用于三种协议 | 1 | 可用（Astra-Gate 即如此配置） |
-| PAT 能否调用 `/v1/messages` 与 `/responses` | 2 | 可用；线上只验证过 `/chat/completions` |
-| `/v1/messages` 对 `anthropic-version` 与未知 `anthropic-beta` 的态度 | 2 | 原样转发；若被拒则改为白名单 |
-| Claude 模型是否仍接受 `/chat/completions` | 2 | 不假设，以 `/models` 的 `supported_endpoints` 为准 |
-| 402 响应是否带可用的重置时间头 | 3 | 不带，用 `userInfo` 的 `quota_reset_date` |
-| `Transport.HTTP2.MaxReceiveBufferPerStream` 在所选 Go 版本的客户端侧是否生效 | 1 | 生效；不生效则用慢客户端写期限兜底 |
-| `X-GitHub-Api-Version: 2026-07-01` 与 CLI 的 User-Agent 版本是否仍被接受 | 1 | 接受；已提供环境变量覆盖 |
+| 条目 | 结果 |
+|---|---|
+| PAT 配 `copilot-developer-cli` 身份调用三种协议 | 通过：`/chat/completions`（JSON 与 SSE）、`/responses`（JSON 与 SSE）、`/v1/messages`（JSON 与 SSE）都回 200 |
+| `/v1/messages` 带 `anthropic-version` 与 `anthropic-beta` | 原样转发即可，上游接受 |
+| Claude 模型是否接受 `/chat/completions` | 接受：`/models` 里 Claude 系的 `supported_endpoints` 同时列出 `/v1/messages` 与 `/chat/completions` |
+| `X-GitHub-Api-Version: 2026-07-01` 与 CLI 的 User-Agent | 被接受 |
+| 模型名规范化 | `claude-haiku-4-5-20251001` 改写为 `claude-haiku-4.5` 后回 200 |
+| 端点不匹配回 400 | 生效（`gpt-5.4-nano` 只走 `/responses`） |
+| X-Initiator | 最后一条是工具结果时发 `agent`，上游正常应答 |
+| `/embeddings` | **新发现**：上游只收数组形式的 `input`，字符串回裸 400。comet 现在把字符串包成数组 |
+| Gemini 模型经 chat | 回 200，响应带 `reasoning_opaque`（见第 13 节） |
+| 402 | 未能复现：高级额度已为负，高级模型仍回  200（账号允许超额），402 路径只有测试覆盖 |
+| OAuth（`gho_`）交换 | 未实测：手上没有 OAuth token |
+| `MaxReceiveBufferPerStream` 在客户端侧是否生效 | 未实测 |
