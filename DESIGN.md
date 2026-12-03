@@ -41,7 +41,7 @@
 
 ### 非目标
 - 不接任何其它上游，不做多 provider 抽象。
-- 不做通用协议互转。唯一例外见 2.3，且放在最后一个阶段。
+- 不做通用协议互转。唯一例外见第 13 节，且放在最后一个阶段。
 - 不做管理界面、数据库、计费、用户体系、按 key 限流。
 - 不终结 TLS；公网暴露由前置的 Caddy、nginx 或 CDN 负责。
 - 不代理 Copilot 的补全（`/v1/engines/...`）、图像生成、WebSocket Responses。
@@ -74,17 +74,9 @@
 
 理由：不透明地翻译会让客户端拿到形状正确但语义有损的结果；明确的 400 让用户改一行配置就能走原生路径。
 
-### 2.3 唯一的翻译层：chat 到 responses 的桥（阶段 4，默认关闭）
+### 2.3 翻译层
 
-GPT 系模型在 Copilot 上只走 Responses，而只会说 chat 的客户端最多，所以这是唯一值得做的翻译方向。其它方向（messages 与 chat 互转、responses 转 messages）不做。
-
-- 开关：`COMET_CHAT_BRIDGE=1`。
-- 代价：
-  - 请求体必须完整解码再编码，没有字节级捷径。
-  - 响应流要逐事件转码，不再零拷贝，每条流多一个约 4KB 的状态机。
-  - reasoning、内置工具等字段有损。
-- 实现约束：单独放在 `bridge.go`，对主流水线只暴露两个函数，关掉时零开销。
-- 桥接请求若客户端没给 `prompt_cache_key`，一并注入（见 5.3）。
+只有一处：Gemini 兼容层，见第 13 节。chat 到 responses 的桥已取消。
 
 ### 2.4 客户端鉴权
 
@@ -633,7 +625,6 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | `COMET_STRIP_PARTS` | `1` | 剔除 chat 不支持的内容块 |
 | `COMET_STRIP_STALE_REASONING` | `1` | 见 5.4 |
 | `COMET_PIN_ITEM_IDS` | `1` | 见 5.4 |
-| `COMET_CHAT_BRIDGE` | `0` | 见 2.3 |
 
 ### 8.5 应急覆盖
 
@@ -677,7 +668,7 @@ comet/
   login.go                # login 与 check 子命令
   stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
   bufpool.go              # 分级缓冲池、bodyBuf、预算
-  bridge.go               # 阶段 4：chat 到 responses 的桥
+  gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
   *_test.go
   fakeupstream_test.go    # 假 GitHub 与假 Copilot
   bench_test.go
@@ -820,8 +811,8 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 6. `deploy/` 下的 systemd 单元与 Dockerfile；发布工作流；中英文 README。
 7. `scripts/soak.sh` 与内存目标的验证。
 
-### 阶段 4：可选的 chat 到 responses 桥
-按 2.3 实现，默认关闭。在阶段 1 到 3 稳定并有用户明确需要之后再做。
+### 阶段 4：Gemini 兼容层
+见第 13 节，实施顺序见 13.17。
 
 ---
 
@@ -843,3 +834,847 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 | 402 | 未能复现：高级额度已为负，高级模型仍回  200（账号允许超额），402 路径只有测试覆盖 |
 | OAuth（`gho_`）交换 | 未实测：手上没有 OAuth token |
 | `MaxReceiveBufferPerStream` 在客户端侧是否生效 | 未实测 |
+
+---
+
+## 13. Gemini 兼容层
+
+> 本节取代 2.3（chat 到 responses 的桥已取消），是 comet 唯一的翻译层。
+> 说 Gemini 协议的客户端（gemini-cli、google-genai SDK 等）连到 comet，comet 把请求翻译成 Copilot 的 `/chat/completions`，再把响应翻译回 Gemini 形状。
+> 「待实测」的条目汇总在 13.16。
+
+### 13.0 设计依据
+
+| 事实 | 来源 |
+|---|---|
+| Copilot chat 在 assistant 消息上返回 `reasoning_opaque`，等价于 Gemini 的 `thoughtSignature`。流式时它与 `tool_calls` 在同一个 delta 里，Gemini 模型不流 `reasoning_text`；非流式时在 `message` 上 | 线上运行事实 |
+| 下一轮把真实 opaque 原样放回 assistant 消息，Copilot 会使用它（`prompt_tokens` 上升），但仅限同一账号；外来或伪造的 opaque 被静默忽略（200） | 同上 |
+| OpenAI 到 Gemini 方向丢掉 `reasoning_opaque` 是 Astra-Gate 出过的 bug。旧版本的 `ChatResponseDecoder.cs` 只把它当 `EncryptedContent`，`GeminiResponseEncoder` 只认 `Origin == Gemini` 的签名 | Astra-Gate `Protocol/Chat/ChatResponseDecoder.cs`、`Protocol/Gemini/GeminiResponseEncoder.cs` |
+| Gemini 的 `parameters` 是 OpenAPI 子集（类型名大写、`nullable`、`propertyOrdering`）；大写类型名原样发给 Copilot 的 Gemini 模型会 400 `invalid request body` | Astra-Gate `GeminiSchemas.cs` |
+| 一批 schema 写法会让 Copilot 的 Gemini 模型整请求 400，例如顶层联合、`anyOf` 与 `properties` 或 `type` 同级、元组 `items`、无 `items` 的数组、`required` 列了不存在的字段。分趟改写会互相改回被拒形状，必须跑到不动点 | 内部 Gemini 代理 `toolrules.go`、`toolschema.go`（2026-11-28 事故）、`openai.go` 的 `sanitizeSchema` |
+| 数字开头的函数名整请求 400 | 内部 Gemini 代理 `toolname.go` |
+| 工具调用历史的坑：call 与 response 的 id 对不上、`functionResponse.name` 填成调用 id、孤立的 response、调用没有结果就接了别的消息、并行调用结果之间夹文本、末尾是 assistant、整段对话没有非空文字 | 内部 Gemini 代理 `contents.go`、`openai.go`（`fixOpenAIToolHistory`、`fixOpenAITextAndTail`） |
+| Gemini 模型的 `reasoning_effort` 只认 `low`、`medium`、`high` | 内部 Gemini 代理 `reasoning.go`、`openai.go`（`mapGeminiEffort`） |
+| 名字为空或缺参数的半截 `functionCall` 会被客户端当成一次调用执行，下一轮触发 400 `Tool name is required` | 内部 Gemini 代理 `callmerge.go` |
+| Gemini 流的 `usageMetadata` 与 `finishReason` 只在最后一块；上游有「带用量却没有 finish」和中途断流两种异常结尾 | 内部 Gemini 代理 `finishtail.go`、`streamend.go` |
+| Copilot 拒绝提示词的表现是空 `choices` 加 `usage`；Gemini 的对应表达是 `promptFeedback.blockReason` | Astra-Gate `GeminiResponseEncoder.PromptRefused` |
+| 有的上游每块都发 `finish_reason:""`，它不是结束信号 | Astra-Gate `ChatResponseDecoder.cs` |
+| Gemini 错误体 `{"error":{"code","message","status"}}`，`status` 是 google.rpc.Code 名 | Astra-Gate `GeminiCodec.StatusName` |
+
+### 13.1 对既有章节的修订
+
+- **1 非目标**：「唯一例外见 2.3」改为「唯一例外见 13」。
+- **2.3、阶段 4**：删除 chat 到 responses 的桥、`bridge.go` 和 `COMET_CHAT_BRIDGE`。阶段 4 改为本节。
+- **2.2**：原则不变，Gemini 入口同样适用（见 13.3）。
+- **2.4**：Gemini 路径额外接受 `x-goog-api-key` 与 `?key=`。
+- **2.5**：增加 Gemini 错误形状。Gemini 入口的上游错误要改写（见 13.10），其它入口仍原样转发。
+- **9.1**：新增 `gemini.go`、`gemini_req.go`、`gemini_schema.go`、`gemini_resp.go` 及对应测试。
+
+### 13.2 对外端点
+
+| 客户端路径 | 处理 |
+|---|---|
+| `POST /v1beta/models/{model}:generateContent` | 翻译成 `/chat/completions`，`stream:false` |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | 翻译，`stream:true`，输出 SSE |
+| `POST /v1beta/models/{model}:streamGenerateContent`（无 `alt=sse`） | 翻译，`stream:true`，输出流式 JSON 数组（见 13.8） |
+| `POST /v1beta/models/{model}:countTokens` | 本地估算，返回 `{"totalTokens":N}` |
+| `GET /v1beta/models` | Gemini 形状的模型列表 |
+| `GET /v1beta/models/{model}` | 单个模型，不存在回 404 `NOT_FOUND` |
+| 以上全部的 `/v1/` 写法 | 同上 |
+
+- **`GET /v1/models` 的冲突**：它已经是 OpenAI 列表。带 `x-goog-api-key` 头或 `?key=` 时返回 Gemini 形状，否则保持 OpenAI 形状。`/v1beta/models` 永远是 Gemini 形状。
+- **`{model}`**：取 `r.URL.Path`，去掉可能重复的 `models/` 前缀，然后走现有的 `modelMap.resolve`。用户用 `COMET_MODEL_MAP` 把 `gemini-2.5-pro` 之类的名字指到 Copilot 的实际 id，不另设 Gemini 专用映射。
+- **不支持的路径**：`embedContent`、`batchEmbedContents`、`cachedContents`、`files`、`tunedModels`、`:predict` 等一律 404 `NOT_FOUND`，消息写明不支持。
+- **请求体里的 `model`**：忽略，以路径为准。
+
+**鉴权**（`authorizedGemini`）按顺序取第一个有的：`x-goog-api-key` 头；现有三种头（复用 `authorized`）；查询参数 `key`。
+
+- `key` 用手写的 RawQuery 扫描提取，只有含 `%` 或 `+` 时才调 `url.QueryUnescape`。
+- 现有 `authorized` 不改，透传路径不多一次查找。
+- RawQuery 永远不进日志，因为 key 在里面。
+
+**路由的零开销**：`ServeHTTP` 现有 `switch` 不动，只在 `default:` 分支开头调 `s.routeGemini(w, r, path)`，返回 `false` 才落到原来的 404。`/v1/models` 的 Gemini 判定加在 `/models` 分支内。已有端点的匹配路径没有新增指令。
+
+### 13.3 上游协议：只翻译到 `/chat/completions`
+
+| 模型的 `supported_endpoints` | 处理 |
+|---|---|
+| 含 `/chat/completions`（Copilot 的 Gemini 模型，以及目录里同时列了 chat 的 Claude、GPT-4 类模型） | 翻译 |
+| 只有 `/responses`（GPT-5 系） | 400 `INVALID_ARGUMENT`：`model "X" is only served via /v1/responses on Copilot; the Gemini-compatible endpoint requires /chat/completions support` |
+| 只有 `/v1/messages` | 400，同上，指向 `/v1/messages` |
+| 目录未加载或模型未知 | 放行，交给上游 |
+
+理由：
+
+- 一个翻译目标只需要一套请求映射和一个流状态机。再加 Responses 与 Messages 两个目标，代码与测试是三倍，而且各有自己的 reasoning 回传格式（`encrypted_content`、`signature`）。
+- Gemini 客户端的主要用途是用 Gemini 模型，它们在 Copilot 上走 chat，`reasoning_opaque` 也只在 chat 上有定义。
+- 与 2.2 一致：给出明确的 400，比形状正确但语义有损的翻译好。
+
+非 Gemini 模型经 chat 可用，但不保证思考连续性（见 13.6 末）。
+
+### 13.4 接入现有流水线
+
+原则：翻译只发生在尝试循环的两端，循环本身（`pick`、`attempt`、冷却、换号、401 重换）一行不复制。
+
+**`headers.go`** 增加两个 `endpoint` 值：
+
+```go
+const ( ...; epGemini; epGeminiCount )   // String(): "gemini"、"gemini_count"
+// epGemini.path() == "/chat/completions"；epGemini.bit() == bitChat
+```
+
+这样 `attempt` 的上游路径、目录位掩码检查、`stats.observe`、访问日志的 `ep=` 都不用改。
+
+**`body.go`**：`reqInfo` 增加 `gem *gemReq`，透传路径上恒为 nil。
+
+**`proxy.go`**：把 `handleGenerate` 从 `cands := s.pool.pick(...)` 起的后半段原样切出来：
+
+```go
+// 接管 handler 对 bb 的那一个引用；le 由调用方 defer 写日志。
+func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, bb *bodyBuf, le *logEntry, start time.Time)
+```
+
+`handleGenerate` 保留前半段后调用 `dispatch`。`dispatch` 内只有两处分支，各是一次指针判空：
+
+| 位置 | 改动 |
+|---|---|
+| 2xx | `if ri.gem != nil { s.serveGemini(...) } else { s.serveSuccess(...) }` |
+| `writeFailure(w, f)` 的两处调用 | `if ri.gem != nil { s.writeGeminiFailure(w, f) } else { s.writeFailure(w, f) }` |
+
+- comet 自己的错误（`writeError`、`writeNoAccount`）靠 `ep == epGemini` 在 `writeError` 里多一个形状分支，调用点不变。
+- `buildHeaders`：`ri.gem != nil` 时 `Accept` 按 `ri.stream` 取 `text/event-stream` 或 `application/json`，不沿用客户端的。其余头照旧。`x-goog-*` 不在白名单里，自然不转发。
+
+**`stream.go`**：`relay` 的最后一个参数从 `*idPinner` 改为接口，`idPinner` 已经是这个形状：
+
+```go
+type streamFilter interface {
+    feed(chunk []byte) []byte   // 返回值在下一次调用前有效
+    flush(err error) []byte     // 上游结束时调用；err 为 nil 表示正常 EOF
+}
+```
+
+- `relay` 在读循环结束时把读错误（空闲超时用 `errIdle`）传给 `flush`。`idPinner.flush` 忽略参数。
+- 透传时传真正的 nil 接口，判空成本与原来的指针判空相同。
+- `streamState` 增加 `ping []byte`，为 nil 时用 `: ping\n\n`，保活定时器写它（见 13.9）。
+
+**Gemini 的前半段**（`gemini.go` 的 `handleGemini`）：
+
+1. `readBody`，与透传路径同一份预算。
+2. 模型解析与位掩码检查（13.3）。
+3. `s.bud.acquire` 再申请 `len(in)` 的额度给输出缓冲，等待最多 5 秒，否则 503 `UNAVAILABLE`。
+4. `translateGemini` 把请求体翻译进一个新的池化缓冲。只做一次，重试时重放翻译后的字节。
+5. `bb.replace(out)` 立即归还原始缓冲及其额度。之后在途只占翻译后的一份。
+6. 填 `reqInfo`：`ep=epGemini`、`model`、`upModel`、`stream`、`initiator`、`vision`、`sess`、`gem`。
+7. `s.dispatch(...)`。
+
+`bufpool.go` 新增：
+
+```go
+// 释放当前持有的池化缓冲，换成 out，并把预算占用从旧值调整为 len(out)。
+func (bb *bodyBuf) replace(out []byte)
+func (b *budget) resize(old, new int64)   // 无条件调整，差额很小
+```
+
+### 13.5 请求翻译（`gemini_req.go`）
+
+```go
+type gemOpts struct {
+    upModel    string
+    stream     bool
+    stripParts bool   // 复用 COMET_STRIP_PARTS
+}
+type gemReq struct {
+    action          gemAction         // gemGenerate、gemStream、gemCount
+    sse             bool              // alt=sse
+    includeThoughts bool
+    names           map[string]string // 改过名的函数：上游名 -> 客户端原名；没改名时为 nil
+}
+type gemResult struct {
+    g         gemReq
+    initiator string
+    vision    bool
+    sess      uint64
+}
+type gemError struct{ status int; msg string }
+
+func translateGemini(in, dst []byte, o gemOpts) (out []byte, res gemResult, err *gemError)
+```
+
+**做法**：延续 comet 的风格，不做整体 `json.Unmarshal`。
+
+- 用 `scanTop` 一次拿到所有顶层键的片段。camelCase 与 snake_case 两种写法都认（`systemInstruction` 与 `system_instruction` 等），因为 Gemini 的 proto JSON 两种都收。
+- 按固定顺序往 `dst` 追加输出：`model`、`messages`、`tools`、`tool_choice`、采样参数、`response_format`、`reasoning_effort`、`stream`、`stream_options`。输出字节是确定的，对上游提示词缓存友好。
+- `contents` 按元素和 part 的边界遍历。大字段不解码：
+  - `text` 的 JSON 字符串字面量原样拷贝，它本身就是合法的 JSON 字符串。
+  - `inlineData.data` 的 base64 原样拷贝进 data URL。片段里含反斜杠时才走解码的慢路径。
+  - `thoughtSignature` 原样拷贝。
+- 只有小而结构化的部分才解码：`generationConfig`、`toolConfig`、`tools`（见 13.7）、`functionCall` 的 `name` 与 `id`。
+
+`jsonscan.go` 新增三个原语：
+
+```go
+func eachMember(b []byte, obj span, fn func(key, val span) bool) bool // 遍历对象成员
+func field2(b []byte, obj span, a, alt string) span                   // 两种键名取其一
+func appendQuoted(dst, raw []byte) []byte                             // 把原始 JSON 字节转义成一个 JSON 字符串
+func appendUnquoted(dst, lit []byte) ([]byte, bool)                   // JSON 字符串字面量解成字节
+```
+
+#### 13.5.1 顶层字段
+
+| Gemini | chat | 说明 |
+|---|---|---|
+| 路径里的 `{model}` | `model` | 解析后的上游名 |
+| `systemInstruction`（字符串、`{parts:[{text}]}` 或 `{text}`） | 第一条 `{"role":"system","content":"..."}` | 多个 text part 用 `\n\n` 连接；非文本 part 丢弃；其中的 `role` 忽略 |
+| `contents` | `messages` | 见 13.5.2 |
+| `tools`、`toolConfig` | `tools`、`tool_choice` | 见 13.5.4 |
+| `generationConfig` | 见 13.5.3 | |
+| `safetySettings`、`labels`、其它未知键 | 丢弃 | |
+| `cachedContent` | 400 `INVALID_ARGUMENT` | 缓存里装的是上下文，静默丢弃会改变语义。消息写明 Copilot 的提示词缓存是隐式的 |
+| 流式端点 | `"stream":true,"stream_options":{"include_usage":true}` | |
+
+#### 13.5.2 `contents` 与 parts
+
+角色：`model` 变 `assistant`；`user`、缺省、旧式的 `function` 或 `tool` 都按 user 侧处理。连续的 model content 合并成一条 assistant 消息。
+
+| part | 所在角色 | chat |
+|---|---|---|
+| `text` | user | 只有一个文本 part 时 `content` 是字符串；否则是 `[{"type":"text","text":...}, ...]` |
+| `text` | model | 各 part 的字符串内容直接拼接成 `content`。没有文本但有调用时 `content:null` |
+| `text` 且 `thought:true` | model | 文本丢弃，同一 part 上的 `thoughtSignature` 保留 |
+| `inlineData`，`image/*` | user | `{"type":"image_url","image_url":{"url":"data:<mime>;base64,<data>"}}`，置 `vision` |
+| `inlineData`，`text/*`、`application/json` | user | base64 解码后作为文本 part；解码后超过 1MiB 按不支持处理 |
+| `inlineData` 其它类型（pdf、音频、视频） | 任意 | 不支持 |
+| `fileData`（任何 URI） | 任意 | 不支持。comet 不替客户端下载，Files API 与 `gs://` 也到不了 Copilot |
+| `functionCall` | model | `tool_calls[]`，见 13.5.5 |
+| `functionResponse` | user | `role:"tool"` 消息，见 13.5.5 |
+| `executableCode`、`codeExecutionResult` | 任意 | 丢弃 |
+| `thoughtSignature` | model | 见 13.6 |
+
+「不支持」的统一处理沿用现有开关，不新增配置：
+
+- `COMET_STRIP_PARTS=1`（默认）：换成文本 part `[unsupported content omitted: <mime>]`。
+- `COMET_STRIP_PARTS=0`：400 `INVALID_ARGUMENT`，消息里写出 content 与 part 的下标和 mime。
+
+尾部修正，取自 内部 Gemini 代理 `openai.go` 的 `fixOpenAITextAndTail`：
+
+- 整段对话（system 不算）没有任何非空文字时，给最后一条 user 消息追加 `{"type":"text","text":"."}`。否则上游回 `Request must contain at least one non-empty message`。
+- 上游模型名以 `gemini` 开头，且最后一条是不带调用的 assistant 时，追加 `{"role":"user","content":"Continue."}`。其它模型不追加，Claude 把末尾 assistant 当作预填。
+- 内容为空的消息整条跳过。
+
+`initiator` 按 Gemini 原始输入判定，不看翻译结果：最后一个 content 是 user 且不含 `functionResponse` 时为 `user`，否则为 `agent`。追加的 `Continue.` 不改变这个判定。
+
+#### 13.5.3 `generationConfig`
+
+| Gemini | chat | 说明 |
+|---|---|---|
+| `temperature` | `temperature` | |
+| `topP` | `top_p` | |
+| `topK` | 丢弃 | chat 没有对应字段 |
+| `maxOutputTokens` | `max_tokens` | 上游模型名以 `gpt-5`、`o1`、`o3`、`o4` 开头时用 `max_completion_tokens`（Astra-Gate `ChatCodec.cs`） |
+| `stopSequences` | `stop` | 永远是列表，空则省略（第 0 节：字符串会 400） |
+| `candidateCount` | 无 | 缺省或 1 接受；大于 1 回 400。流状态机因此只需处理一个候选 |
+| `responseMimeType: application/json`，无 schema | `response_format:{"type":"json_object"}` | |
+| 同上，带 `responseJsonSchema` 或 `responseSchema` | `response_format:{"type":"json_schema","json_schema":{"name":"response","schema":{...}}}` | `responseJsonSchema` 优先；`responseSchema` 先过 13.7 的 A 层转换 |
+| `responseMimeType: text/plain` | 无 | |
+| 其它 `responseMimeType` | 400 | |
+| `thinkingConfig.thinkingLevel` | `reasoning_effort` | 转小写，去掉 `THINKING_LEVEL_` 前缀，再按模型夹取 |
+| `thinkingConfig.thinkingBudget` | `reasoning_effort` | 仅在没有 `thinkingLevel` 时生效：`-1` 省略；`0` 到 `2048` 为 `low`；到 `8192` 为 `medium`；更大为 `high` |
+| `thinkingConfig.includeThoughts` | 不发上游 | 只记入 `gemReq.includeThoughts`，决定响应里是否输出 thought part |
+| `responseModalities` 含 `IMAGE` 或 `AUDIO` | 400 | |
+| `seed`、`presencePenalty`、`frequencyPenalty`、`responseLogprobs`、`logprobs`、`speechConfig`、`mediaResolution` 等 | 丢弃 | Copilot 的 Gemini 模型是否接受它们没有证据；多发一个未知字段的代价是整请求 400 |
+
+`reasoning_effort` 的夹取（内部 Gemini 代理 `mapGeminiEffort`）：
+
+- 上游模型名以 `gemini` 开头：只允许 `low`、`medium`、`high`。`none` 和 `minimal` 变 `low`，`xhigh` 和 `max` 变 `high`。
+- 其它模型：原值透传。
+- 请求里没有 `thinkingConfig` 时不发 `reasoning_effort`。
+
+#### 13.5.4 `tools` 与 `toolConfig`
+
+- **`functionDeclarations[]`**（及 `function_declarations`）逐个变成 `{"type":"function","function":{"name","description","parameters"}}`。
+  - `parametersJsonSchema` 优先于 `parameters`。
+  - 两者都没有时用 `{"type":"object","properties":{}}`。
+  - 声明里的 `response`（输出 schema）丢弃。
+  - schema 清洗见 13.7。
+- **内置工具**（`googleSearch`、`googleSearchRetrieval`、`codeExecution`、`urlContext`、`computerUse`、`fileSearch`、`googleMaps`）：
+  - 请求里只有内置工具、没有任何函数声明：400 `INVALID_ARGUMENT`，`tool "googleSearch" is not available via Copilot`。这种请求的全部目的就是那个内置工具，丢掉后模型会凭空作答。
+  - 与函数声明并存：丢弃内置工具，agent 请求照常工作。
+- **函数名清洗**（`sanitizeToolName`）。内部 Gemini 代理 `toolname.go` 的教训，推广到 OpenAI 的名字规则 `[A-Za-z0-9_-]{1,64}`：
+  - 规则之外的字符换成 `_`；数字开头的前面加 `_`；超过 64 字节截断；清洗后重名的追加 `_2`、`_3`。
+  - 声明、`allowedFunctionNames`、历史里的 `functionCall.name` 用同一个函数。
+  - 发生改名时把「上游名到原名」记进 `gemReq.names`，响应侧据此精确还原。内部代理 的响应侧没有请求状态，只能按形状猜；comet 有每请求状态，不会误伤。
+- **`toolConfig.functionCallingConfig`**：
+
+| `mode` | `allowedFunctionNames` | `tool_choice` |
+|---|---|---|
+| 缺省、`AUTO`、`MODE_UNSPECIFIED`、`VALIDATED` | 任意 | `"auto"` |
+| `NONE` | 任意 | `"none"` |
+| `ANY` | 空 | `"required"` |
+| `ANY` | 恰好一个 | `{"type":"function","function":{"name":X}}` |
+| `ANY` | 多个 | `"required"`，并把发往上游的 `tools` 过滤成这几个 |
+
+翻译后没有任何 `tools` 时不发 `tool_choice`（第 0 节：会 400）。
+
+#### 13.5.5 工具调用的 id 与配对
+
+Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要求每个调用有 id、每个结果指明 id。翻译器在遍历 `contents` 时维护一个待配对队列 `pending []gemCall{id, name, ordinal}`。
+
+**调用的 id**：
+
+- 客户端带了 `id`，且是 1 到 64 字节的 `[A-Za-z0-9_-]`：原样使用。comet 的响应总是带上游的 `tool_call.id`（13.8），回显 id 的客户端因此让上游看到它自己的 id，缓存前缀逐字节一致。
+- 带了但不合规：`call_` 加 `fnv64(id)` 的十六进制。
+- 没带：`call_<上游函数名>_<该名字在整段对话中的序号>`。它由位置决定，同一段历史每一轮都翻译出相同的字节。做法取自 Astra-Gate `GeminiRequests.DecodeState`。
+
+**`functionCall` 到 `tool_calls[]`**：
+
+- `function.arguments` 是 `args` 原始字节经 `appendQuoted` 转义成的字符串。
+- `args` 缺失、为 null 或不是对象时是 `"{}"`。
+
+**`functionResponse` 的配对**，按顺序取第一条成立的（内部 Gemini 代理 `contents.go` 第 1 项与 Astra-Gate `DecodeFunctionResponse` 的合并）：
+
+1. response 带 `id`，且等于某个待配对调用的 id：配它。
+2. response 带 `id`，没有 id 相等的，但有同名且客户端没给 id 的待配对调用：配最早的那个，tool 消息用该调用的合成 id。
+3. 没带 `id`：配最早的同名待配对调用。
+4. 名字对不上任何待配对调用（常见于 `name` 填成了调用 id，或为空）：配队首（FIFO）。
+5. 队列为空（孤立的结果）：不产生 tool 消息，把内容并入随后的 user 消息，文本为 `[tool result <name>] <内容>`。
+
+**tool 消息的 `content`**：
+
+- `response` 是单键对象，键是 `output`、`result` 或 `content`，且值是字符串：取该字符串字面量，原样拷贝。
+- 否则：整个 `response` 对象的原始 JSON，经 `appendQuoted`。
+- `functionResponse.parts[]` 里的 `inlineData` 图片：chat 的 tool 消息只能是文本，所以挪到紧随其后的 user 消息里，前面加一个文本 part `[image from tool <name>]`。
+
+**顺序与补全**：
+
+- 一个 user content 里的所有 tool 消息先发出，按对应调用在 assistant 消息里的顺序排列；该 content 剩下的文本和图片 part 随后合成一条 user 消息。并行调用的结果之间夹一条 user 文本会被拒（内部代理 `dropDuplicateToolText` 的注释）。
+- 轮到下一条非 tool 消息或对话结束时，队列里还有没结果的调用：为每个补一条 `{"role":"tool","tool_call_id":id,"content":"(no result: this tool call was not completed)"}`（内部代理 `addMissingResponses`、`fixOpenAIToolHistory`）。
+- 历史里名字为空的 `functionCall`：紧跟在一个无参数调用之后时并入前者（取它的 `args`）。否则丢弃该调用，它的结果按孤立结果处理。
+
+### 13.6 `thoughtSignature` 与 `reasoning_opaque`
+
+这是本层最容易丢、丢了又不报错的字段，两个方向都必须有专门的测试。
+
+**响应方向**（`reasoning_opaque` 到 `thoughtSignature`）：
+
+- 记住本轮收到的 opaque，流式时取最近一个非空值。
+- 挂在本轮第一个 `functionCall` part 上，作为与 `functionCall` 同级的 `"thoughtSignature"`。并行调用只有第一个带，与原生 Gemini 一致。
+- 本轮没有任何调用时：非流式挂在文本 part 上；流式挂在结束块的空文本 part 上（`{"text":"","thoughtSignature":"..."}`）。原生 Gemini 也这样发，Astra-Gate 的 `SignaturePart` 同此。
+- opaque 的字符串字面量原样拷贝，不解码。
+
+**请求方向**（`thoughtSignature` 到 `reasoning_opaque`）：
+
+- 每条合并后的 assistant 消息取其中第一个非空的 `thoughtSignature`，优先取 `functionCall` part 上的，写成消息顶层的 `"reasoning_opaque":"..."`。
+- 只带签名的空文本 part 不贡献 `content`。
+- 不校验、不过滤签名内容。外来签名（客户端自造的占位值、别的账号的 opaque）上游会静默忽略。
+
+**`reasoning_text`**：
+
+- delta 或 message 上的 `reasoning_text` 非空，且请求开了 `includeThoughts`：输出 `{"text":"...","thought":true}`。否则丢弃。
+- Copilot 的 Gemini 模型目前不发它，这条主要服务于经 chat 暴露的其它模型。
+- 历史里的 thought 文本不回传上游。
+
+**已知限制**（写进 README）：
+
+- 签名只在同一 Copilot 账号上有效。会话粘性（13.11）保证正常情况下多轮落在同一账号。账号冷却或换号后，旧签名被忽略，表现为一次缓存未命中，不会报错。
+- Claude 模型的扩展思考需要思考文本与签名成对回传，本层不回传思考文本，所以不保证连续性。需要它的用户走原生的 `/v1/messages`。
+
+### 13.7 工具 schema 清洗（`gemini_schema.go`）
+
+**保序树**。`encoding/json` 解到 `map` 会按字母序重排属性。Gemini 按 schema 里的属性顺序生成结构化输出，重排会改变「先推理、后结论」这类依赖顺序的 schema 的行为，所以用一个最小的保序树：
+
+```go
+type onode struct {
+    kind byte      // 'o' 对象、'a' 数组、's' 标量
+    raw  []byte    // 标量的原始字节，直接指向请求体，不解码
+    keys []string  // 对象的键，保持出现顺序
+    vals []*onode  // 对象的值或数组的元素
+}
+func parseONode(b []byte, sp span, depth int) (*onode, bool) // 深度上限 64
+func appendONode(dst []byte, n *onode) []byte
+func cleanSchema(root *onode, openAPI, geminiRules bool) (unresolved bool)
+```
+
+- 建在 `eachMember` 与 `nextElem` 之上，约一百多行，不引入第三方模块。
+- 深度上限取 64，因为下游解析请求时超过 64 层整请求 400（内部代理 `nested_union` 的注释）。
+- 只解析 `tools` 与 `responseSchema` 这两段，其余请求体不建树。
+
+**遍历规则**（内部代理 `toolschema.go` 的教训）：
+
+- 只进入值是 schema 的位置：
+  - 「名字到 schema」的表：`properties`、`$defs`、`definitions`、`patternProperties`。表的键是属性名，不是关键字。
+  - 单个 schema：`items`、`additionalProperties`、`not`、`if`、`then`、`else`、`contains`。
+  - schema 列表：`anyOf`、`oneOf`、`allOf`。
+- `enum`、`default`、`example`、`const`、`required`、`description` 是数据，不进去。
+- 所有规则在整棵树上反复跑，直到一轮没有改动，最多 8 轮。不分趟，因为分趟的后一趟会把前一趟修好的形状改回去。
+- 到上限仍有命中时请求照发，记一条日志。
+
+**A 层：格式转换，对所有模型生效。**
+
+| 规则 | 来源 |
+|---|---|
+| `parameters` 与 `responseSchema`（OpenAPI 子集）的类型名转小写；`TYPE_UNSPECIFIED` 删除 | Astra-Gate `GeminiSchemas.cs` |
+| `nullable:true` 改成 `type:[t,"null"]`；没有 `type` 而有 `anyOf` 时追加 `{"type":"null"}`；`enum` 里补 `null` | 同上 |
+| `propertyOrdering`：先按它重排 `properties`，再删除该键 | 同上（Astra-Gate 直接丢弃；这里多做一步重排以保留语义） |
+| `any_of`、`additional_properties`、`prefix_items` 改成 JSON Schema 的写法 | 内部代理 `toolschema.go` 的键表 |
+| 删除 `$schema`、`propertyNames` | 内部代理 `openai.go` 的 `sanitizeSchema` |
+| `type` 写成列表时类型名必须小写 | 内部代理 `type_list_upper` |
+| 顶层是 object 却没有 `properties`：补 `"properties":{}` | 内部代理 `root_object_no_properties` |
+
+**B 层：Copilot 的 Gemini 模型会拒的写法，仅当上游模型名以 `gemini` 开头时生效。** 每条都只放宽约束，不改含义。规则名与 内部代理 `toolrules.go` 一致，便于对照。
+
+| 规则 | 改写 |
+|---|---|
+| `decl_empty_name` | 删掉名字为空的函数声明 |
+| `decl_duplicate_name` | 同名声明只留第一个 |
+| `properties_not_object`、`required_not_list` | 删掉该键 |
+| `property_not_schema` | 属性值不是对象时改成 `{"type":"string"}`，原值是字符串则留作 `description` |
+| `nested_union` | `anyOf` 的分支本身只有 `anyOf` 时拍平 |
+| `root_union` | 顶层出现 `anyOf` 或 `oneOf`（不论同级有没有 `type`）：合成一个 object，收齐各分支的 `properties`，不留 `required` |
+| `tuple_items` | `prefixItems` 或列表形式的 `items`：取各位置共同的 schema，不止一种时写成 `anyOf` |
+| `enum_on_array` | 数组上的 `enum` 挪到 `items`，挪不了就删 |
+| `enum_empty_string` | 去掉 `enum` 里的 `""`，去完为空则删 `enum` |
+| `items_on_non_array` | 删 `items` |
+| `any_of_beside_properties` | 把各分支的 `properties` 并入，删 `anyOf`。排在下一条之前 |
+| `any_of_beside_type` | 删同级的 `type` |
+| `array_no_items` | 补 `"items":{}`；`type` 是列表时补 `{"type":"string"}` |
+| `enum_no_type` | `anyOf` 或 `oneOf` 之下不写 `type` 的 `enum`：按枚举值补 `type`，类型混杂则删 `enum` |
+| `required_unknown` | 删掉 `required` 里 `properties` 没有的项 |
+
+不移植的部分：
+
+- 函数声明 512 个上限、`description` 一百万字节上限。它们是 内部代理 所在链路上测得的，comet 直连时不预先拒绝，由上游报错，列入待实测。
+- 图片缩放、GIF 转 PNG、下载远程图片。它们需要图像编解码与出站请求，超出本层范围。
+
+### 13.8 响应翻译（`gemini_resp.go`）
+
+```go
+type gemUsage struct{ prompt, completion, total, cached, reasoning int64; ok bool }
+
+// 非流式：把一个完整的 chat completion 转成 GenerateContentResponse。
+func gemConvertJSON(dst, body []byte, g *gemReq, fbModel, fbID string) ([]byte, gemUsage, bool)
+
+// 流式：实现 streamFilter。
+type gemStream struct {
+    g       *gemReq
+    array   bool          // 无 alt=sse 的 JSON 数组形式
+    state   uint8         // gsStart、gsOpen、gsFinished、gsDone
+    line    []byte        // 跨读取的半行
+    out     []byte        // 复用的输出缓冲
+    id, model []byte
+    sig     []byte        // 待挂的 reasoning_opaque 字面量
+    sigUsed bool
+    calls   []gemCallAcc  // 通常一到几个，线性查找
+    finish  string        // 已映射的 finishReason
+    emitted bool          // 是否发出过任何 part
+    usage   gemUsage
+}
+type gemCallAcc struct {
+    key      uint32   // choice.index<<16 | tool_call.index
+    id, name string
+    args     []byte
+}
+func newGemStream(g *gemReq, array bool, fbModel, fbID string) *gemStream
+func (t *gemStream) feed(chunk []byte) []byte
+func (t *gemStream) flush(err error) []byte
+```
+
+`serveGemini` 按上游响应的 `Content-Type` 选路径，不按请求：
+
+| 上游 | 客户端要流式 | 做法 |
+|---|---|---|
+| `text/event-stream` | 是 | `relay(st, body, true, cancel, newGemStream(...))` |
+| JSON | 否 | 读完（上限 `COMET_MAX_BODY`），`gemConvertJSON`，带 `Content-Length` 写出 |
+| JSON | 是 | `gemConvertJSON` 的结果作为唯一一个事件按流式成帧写出 |
+
+响应头：`Content-Type` 由 comet 设置（SSE 为 `text/event-stream`，其余 `application/json`）。`x-request-id` 等白名单头照常转发。流式补 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`。
+
+#### 13.8.1 字段映射（两条路径共用）
+
+| chat | Gemini |
+|---|---|
+| `id` | `responseId`；缺失用请求 id |
+| `model` | `modelVersion`；缺失用上游模型名 |
+| `choices[*]` | 全部合并进 `candidates[0]`，`index:0`，`content.role:"model"` |
+| `message.content` 或 `delta.content` | `{"text":...}` |
+| `reasoning_text` | `{"text":...,"thought":true}`，仅当 `includeThoughts` |
+| `reasoning_opaque` | `thoughtSignature`，见 13.6 |
+| `tool_calls[]` | `{"functionCall":{"name","args","id"}}` |
+| `finish_reason` | `finishReason` |
+| `usage` | `usageMetadata` |
+| 空 `choices` 加 `usage`，且没有产出任何内容 | `{"candidates":[],"promptFeedback":{"blockReason":"OTHER"},"usageMetadata":{...}}` |
+
+`choices` 合并：`candidateCount` 被限制为 1，所以多个 choice 只可能是上游把一次回答拆开（Copilot 的 Claude 模型经 chat 时把文本和 `tool_calls` 放在不同的 choice 里，待实测）。parts 按 choice 顺序拼接。
+
+`functionCall` 的细节：
+
+- `name`：经 `gemReq.names` 还原成客户端的原名。
+- `args`：`arguments` 字符串解开后必须是一个完整的 JSON 对象，原样嵌入。为空或不是对象时用 `{}`。
+- `id`：上游的 `tool_call.id`。缺失时生成 `call_` 加 24 位随机十六进制。
+- 名字为空的调用不输出，记一条日志（13.0 的 callmerge 一行）。
+
+`finish_reason`：
+
+| chat | Gemini |
+|---|---|
+| `stop`、`tool_calls`、`function_call` | `STOP` |
+| `length` | `MAX_TOKENS` |
+| `content_filter` | `SAFETY` |
+| 其它非空值 | `OTHER` |
+| `""` 或 null | 不是结束信号 |
+
+多个 choice 的结束原因不同时，`MAX_TOKENS` 与 `SAFETY` 优先于 `STOP`。
+
+`usage`：
+
+| Gemini | 取值 |
+|---|---|
+| `promptTokenCount` | `prompt_tokens` |
+| `cachedContentTokenCount` | `prompt_tokens_details.cached_tokens`，为 0 时省略 |
+| `thoughtsTokenCount` | `completion_tokens_details.reasoning_tokens`，为 0 时省略 |
+| `candidatesTokenCount` | `completion_tokens - reasoning_tokens`；`reasoning_tokens` 大于 `completion_tokens` 时取 `completion_tokens` |
+| `totalTokenCount` | `total_tokens`；缺失时 `prompt_tokens + completion_tokens` |
+
+`completion_tokens` 是否已包含 `reasoning_tokens` 待实测；若不包含，`candidatesTokenCount` 直接取 `completion_tokens`。
+
+#### 13.8.2 流式状态机
+
+**成帧**：
+
+- 上游按行切，认 `\n` 与 `\r\n`。只处理 `data:` 行，注释、`event:`、空行忽略。
+- 半行存进 `line`，上限 4MiB，超过按上游错误结束。
+- 每个事件用 `scanTop` 和 `field` 取片段，不做 `json.Unmarshal`。纯文本 delta 的路径是「取 `choices[0].delta.content` 的字符串字面量，原样拷进输出模板」，零分配。
+- 一次上游读取里的多个事件翻译后拼成一次写出和一次 flush。
+
+**输出成帧**：
+
+| 形式 | 每个事件 | 结束 |
+|---|---|---|
+| SSE（`alt=sse`） | `data: {...}\n\n` | 无 `[DONE]`，Gemini 的 SSE 没有它 |
+| JSON 数组 | 第一个前面加 `[`，之后每个前面加 `,`；每个后面跟 `\n\n` | `]`；一个事件都没有时输出 `[]` |
+
+数组元素后的 `\n\n` 是合法的 JSON 空白。它让 `streamState.boundary` 的两字节判断不用改。
+
+**状态与转移**：
+
+| 状态 | 输入 | 动作 | 下一状态 |
+|---|---|---|---|
+| `gsStart` | 任意数据块 | 记 `id`、`model`，然后按 `gsOpen` 的规则处理这一块 | `gsOpen` |
+| `gsOpen` | `delta.content` 非空 | 立即输出一个文本块，`emitted = true` | `gsOpen` |
+| `gsOpen` | `delta.reasoning_text` 非空 | `includeThoughts` 时输出 thought 块，否则丢弃 | `gsOpen` |
+| `gsOpen` | `delta.reasoning_opaque` 非空 | 存入 `sig` | `gsOpen` |
+| `gsOpen` | `delta.tool_calls[i]` | 按 `key` 找累加器：没有就新建并记 `id`、`name`；`function.arguments` 片段经 `appendUnquoted` 追加到 `args`。出现了新的 `key` 时，之前的累加器已经完整，冲刷它们 | `gsOpen` |
+| `gsOpen` | `finish_reason` 非空 | 冲刷全部累加器，记 `finish` | `gsFinished` |
+| `gsOpen`、`gsFinished` | 带 `usage` 的块 | 记 `usage` | 不变 |
+| `gsOpen`、`gsFinished` | 带 `error` 的块 | 输出错误事件（13.10） | `gsDone` |
+| `gsFinished` | `data: [DONE]`，或 `flush(nil)` | 输出结束块 | `gsDone` |
+| `gsOpen` | `data: [DONE]`，或已收到 `usage` 后 `flush(nil)` | 冲刷累加器，`finish` 取 `STOP`，输出结束块。空 `choices` 且 `emitted == false` 时改为输出 `promptFeedback` 块 | `gsDone` |
+| `gsOpen` | `flush(nil)`，既没有 finish 也没有 `usage` | 丢弃未完成的累加器，输出错误事件（502，`UNAVAILABLE`，`upstream stream ended unexpectedly`） | `gsDone` |
+| 任意未结束状态 | `flush(err)`，`err != nil` | 输出错误事件；`errIdle` 用 504 `DEADLINE_EXCEEDED`，其它用 502 `UNAVAILABLE` | `gsDone` |
+| `gsDone` | 任意 | 忽略 | `gsDone` |
+
+**冲刷累加器**：
+
+- 所有待冲刷的调用放进同一个块的 `parts` 里。并行调用在原生 Gemini 里就在同一个 content 里。
+- 第一个调用带 `thoughtSignature`（若 `sig` 未用过），置 `sigUsed`。
+- 调用只以完整形态输出：`args` 必须是完整的 JSON 对象。comet 不会发出半截调用，所以 内部代理 `callmerge.go` 要修的那种拆分在这里不会产生。
+- 所有累加器的 `args` 合计上限 4MiB，超过按上游错误结束。
+
+**结束块**的形状固定，`finishReason` 与 `usageMetadata` 永远在同一块里且只出现一次：
+
+```json
+{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP","index":0}],
+ "usageMetadata":{...},"modelVersion":"...","responseId":"..."}
+```
+
+`sig` 还没用过时，那个空文本 part 带上 `thoughtSignature`。上游没给 `usage` 时省略 `usageMetadata`。
+
+**与 内部代理 `streamend.go` 的差别**：内部代理 在断流时补一个带估算用量的结束块，因为它的下游按用量计费。comet 不计费，断流时如实输出错误事件，不伪造 `STOP`，也不估算用量。
+
+### 13.9 保活
+
+- 时机与 5.6 相同：只在上游响应头到达之后，空闲超过 `COMET_KEEPALIVE` 且停在事件边界时发。
+- Gemini 流的保活内容不同，通过 `streamState.ping` 注入：
+
+| 形式 | 保活字节 | 原因 |
+|---|---|---|
+| SSE | `data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"index":0}]}\n\n` | 部分 Gemini SDK 的 SSE 解析只剥掉 `data: ` 前缀就做 JSON 解析，遇到注释行可能报错（待实测）。空文本块是原生 Gemini 也会发的合法块，对拼接出的文本没有影响 |
+| JSON 数组 | `\n` | 元素之间的空白是合法 JSON |
+
+- 对照：内部 Gemini 代理 `keepalive.go` 默认发 `: ping`，它的下游是另一个网关而不是 SDK，所以不能作为 SDK 兼容的证据。
+- 非流式的 `generateContent` 无法保活，与 5.6 一致。
+- 空闲超时沿用 `COMET_STREAM_IDLE_TIMEOUT`，触发时走 13.8.2 的 `flush(errIdle)`。
+
+### 13.10 错误映射
+
+Gemini 的 SDK 靠 `error.status` 与 HTTP 状态码决定是否重试，所以这个入口的错误全部改写成 Gemini 形状：
+
+```json
+{"error":{"code":429,"message":"...","status":"RESOURCE_EXHAUSTED"}}
+```
+
+```go
+func geminiStatus(httpStatus int) (outHTTP int, status string)
+func appendGeminiError(dst []byte, httpStatus int, msg string) []byte
+func (s *server) writeGeminiFailure(w http.ResponseWriter, f *failure)
+```
+
+| 输入状态码 | 输出状态码 | `status` |
+|---|---|---|
+| 400、413 | 不变 | `INVALID_ARGUMENT` |
+| 422 | 400 | `INVALID_ARGUMENT` |
+| 401 | 401 | `UNAUTHENTICATED` |
+| 402 | 429 | `RESOURCE_EXHAUSTED` |
+| 403 | 403 | `PERMISSION_DENIED` |
+| 404 | 404 | `NOT_FOUND` |
+| 405、501 | 不变 | `UNIMPLEMENTED` |
+| 408、504 | 不变 | `DEADLINE_EXCEEDED` |
+| 429 | 429 | `RESOURCE_EXHAUSTED` |
+| 499 | 499 | `CANCELLED` |
+| 502、503 | 不变 | `UNAVAILABLE` |
+| 其它 5xx | 不变 | `INTERNAL` |
+| 其它 4xx | 不变 | `INVALID_ARGUMENT` |
+
+`code` 字段等于输出的 HTTP 状态码。402 改成 429，是因为 Gemini 客户端不认识 402；消息前加 `Copilot premium quota exhausted: `。
+
+三个来源：
+
+1. **comet 自己的错误**：`writeError` 在 `ep` 为 `epGemini` 或 `epGeminiCount` 时用上表。翻译器的 `gemError` 也走这里。
+2. **上游错误响应**（`writeGeminiFailure`）：
+   - `message` 取上游体里的 `error.message`。
+   - 上游体不是 JSON 时取原文，截断到 500 字节。
+   - `Retry-After` 与限流头照常转发。
+3. **流中途的错误**：
+   - SSE 写 `data: {"error":{...}}\n\n` 后结束。
+   - 数组形式追加一个 `{"error":{...}}` 元素后写 `]`。
+   - HTTP 状态码已经是 200，改不了。
+
+冷却与换号的判定用的是上游的原始状态码和响应体，在改写之前，所以 4.4 的表不受影响。
+
+### 13.11 会话粘性
+
+Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的：
+
+1. 客户端头 `X-Session-Id`（与 4.3 相同）。
+2. `fnv64("gemini" + 客户端模型名 + systemInstruction 值的前 2KB 原始字节 + contents 第一个元素的前 4KB 原始字节)`。
+
+- 哈希的是客户端发来的原始字节，在翻译之前算，不依赖翻译结果。
+- 只取第一个 content：它在整段对话里不变，后面的每轮都在增长。第一个 content 带大图也只读 4KB。
+- 这个键保证带着 `reasoning_opaque` 的第 N 轮与产生它的第 N-1 轮落在同一账号。
+- 会失效的情形：客户端压缩或改写了历史开头；账号冷却后换号。两种情形下旧签名被上游忽略，只损失缓存。
+- 不为 Gemini 另建账号映射表。rendezvous hashing 已经够用，多一张表就多一份要过期的状态。
+
+### 13.12 模型列表与 `countTokens`
+
+**模型列表**（`serveGeminiModels`）：
+
+- 惰性渲染。请求到来时比较 `s.cat.rendered` 的指针；变了才从目录的原始行重新生成 Gemini 形状的列表和按 id 的索引，放进一个 `atomic.Pointer`。没有 Gemini 客户端时不产生任何工作。
+- 只列出位掩码含 `bitChat` 的模型，因为只有它们能经本层使用。
+- 每行：
+
+```json
+{"name":"models/<id>","baseModelId":"<id>","version":"<version 或 id>","displayName":"<name 或 id>",
+ "inputTokenLimit":<capabilities.limits.max_prompt_tokens>,"outputTokenLimit":<capabilities.limits.max_output_tokens>,
+ "supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]}
+```
+
+- 目录行里没有的字段省略。
+- 不分页，忽略 `pageSize` 与 `pageToken`，不返回 `nextPageToken`。
+- 目录还没加载时与 `/v1/models` 一样同步等待最多 10 秒。
+
+**`countTokens`**（`handleGeminiCount`）：
+
+- Copilot 没有计数接口（第 0 节），所以本地估算。
+- `count.go` 新增 `estimateGeminiTokens(b []byte) int`，复用 `stringTokens`，遍历方式与 `estimateTokens` 相同，三处不同：
+  - 键为 `thoughtSignature` 的字符串不计。
+  - `inlineData.data` 每个按 258 计（Gemini 单张图片的最低计数）。
+  - 每个 content 加 4。
+- 请求体是 `{"contents":[...]}` 或 `{"generateContentRequest":{...}}` 两种形状都直接遍历。
+- 返回 `{"totalTokens":N}`。
+
+### 13.13 性能与内存
+
+**透传路径的新增成本**：`ServeHTTP` 无新增指令；`dispatch` 两处指针判空；`buildHeaders` 一处指针判空；`relay` 的指针判空换成接口判空。`authorized` 与 `scanRequest` 不变。
+
+**请求翻译**：
+
+| 项目 | 数字 |
+|---|---|
+| 遍历 | 大字段靠 `skipString` 的 `bytes.IndexByte` 跳过，嵌套四层就是四遍 memchr 加一次拷贝 |
+| 输出缓冲 | `getBuf(len(in) + len(in)/8 + 4096)`，不够时追加增长 |
+| 输出上限 | `2 × COMET_MAX_BODY`，超过回 413。最坏情况是全是需要转义的 `args`，输出接近输入的两倍 |
+| 峰值占用 | 翻译期间输入加输出两份，都记在 `COMET_BODY_BUDGET` 里；翻译结束立即归还输入 |
+| 在途占用 | 一份翻译后的请求体，与透传路径相同，同样在收到 2xx 响应头后释放 |
+| 建树 | 只有 `tools` 与 `responseSchema`，标量指向原缓冲不拷贝 |
+
+**响应翻译**：
+
+| 项目 | 数字 |
+|---|---|
+| 每条 Gemini 流的额外内存 | 约 20KB：16KB 输出缓冲、半行缓冲、状态结构、工具调用累加器 |
+| 文本 delta | 零分配 |
+| 写出 | 每次上游读取一次写出和一次 flush，与透传相同 |
+| 非流式 | 响应体读入一个池化缓冲，上限 `COMET_MAX_BODY` |
+
+**新增基准**（`bench_test.go`）：
+
+| 基准 | 断言目标 |
+|---|---|
+| `BenchmarkGeminiTranslate`，分 1KB、100KB、5MB（含 base64 图片）三档，不带工具 | 目标缓冲来自池时 0 allocs/op；5MB 档以 GB/s 计 |
+| `BenchmarkGeminiTranslateTools`（30 个函数声明） | 记录 allocs/op 作为基线 |
+| `BenchmarkGeminiStreamText`（每块 200 字节的文本 delta） | 每事件 0 allocs |
+| `BenchmarkRelaySSE`（既有） | 改接口后仍为每块 0 allocs |
+
+### 13.14 配置、日志、指标
+
+**配置**：不新增任何环境变量。端点始终可用，没人用时零成本。复用的现有配置：
+
+| 配置 | 在本层的作用 |
+|---|---|
+| `COMET_MODEL_MAP` | Gemini 模型名到 Copilot 模型名的别名 |
+| `COMET_STRIP_PARTS` | 不支持的 part 是换成占位文本还是回 400 |
+| `COMET_KEEPALIVE`、`COMET_STREAM_IDLE_TIMEOUT` | 保活与空闲超时 |
+| `COMET_MAX_BODY`、`COMET_BODY_BUDGET` | 输入、翻译输出、非流式响应的上限 |
+| `COMET_API_KEYS` | 同一组 key，多两种写法 |
+
+**访问日志**：
+
+```
+ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=ab12cd34 status=200 tries=1 stream=1 init=agent ttfb_ms=412 dur_ms=8731 in=18234 up_in=17902 out=40211 in_tok=5120 out_tok=803
+```
+
+- `ep=gemini` 或 `ep=gemini_count`。
+- 新增 `up_in`：翻译后发往上游的字节数，只在 Gemini 入口出现。
+- `in_tok` 与 `out_tok` 直接取转码器记下的 `gemUsage`，不扫尾窗口。
+- `out` 是写给客户端的字节数，即翻译后的。
+- 流中途的错误记在 `err=` 里，`status` 仍是 200。
+- schema 清洗到轮数上限仍有命中时，单独记一条事件日志，带函数名和规则名。
+
+**指标**：`comet_requests_total{endpoint="gemini",...}` 自动出现，不加新指标。
+
+### 13.15 测试
+
+全部用标准库，不联网。`testModels` 增加 `{"id":"gemini-x","supported_endpoints":["/chat/completions"]}`。
+
+**请求映射的表驱动测试**（`gemini_req_test.go`）。每个用例是「Gemini 请求体、选项、期望的 chat 请求体」，按解码后的 JSON 值比较；另有少数用例做字节级比较以锁定确定性。
+
+| 领域 | 用例 |
+|---|---|
+| 顶层 | `systemInstruction` 的三种形状；snake_case 键；`cachedContent` 回 400；未知键丢弃；流式带 `stream_options` |
+| parts | 单文本是字符串、多 part 是数组；图片转 data URL 且 base64 逐字节不变；含反斜杠的 base64 走慢路径；`text/*` 的 `inlineData` 解码；pdf 与 `fileData` 在 `StripParts` 两种取值下的结果；thought 文本丢弃 |
+| `generationConfig` | 13.5.3 表里每一行一个用例；`candidateCount:2` 回 400；`stopSequences` 永远是列表；`reasoning_effort` 的夹取分 gemini 与非 gemini；`max_completion_tokens` 的模型前缀 |
+| 工具 | 两种参数键及优先级；无参数补空 object；只有内置工具回 400；内置与函数并存时丢内置；`toolConfig` 表里每一行；多个 `allowedFunctionNames` 时过滤工具；没有工具时不发 `tool_choice` |
+| 函数名 | 数字开头、含点号、超长、清洗后重名；历史与 `allowedFunctionNames` 同步改名；`gemReq.names` 的内容 |
+| 调用配对 | 双方都带 id；call 没 id 而 response 有；都没 id 按名字；`name` 填成调用 id 走 FIFO；孤立结果转文本；缺结果补占位；并行调用的结果按调用顺序排在 user 文本之前；同名调用两次的序号；空名调用并入前一个；结果里的图片挪到 user 消息 |
+| 签名 | 调用 part 上的签名变成 `reasoning_opaque`；只带签名的空文本 part；一条消息多个签名取第一个；签名字节逐字不变 |
+| 尾部 | 只有图片时补 `.`；末尾 assistant 在 gemini 模型上补 `Continue.`、在其它模型上不补；`initiator` 的三种情形 |
+| 确定性 | 同一输入翻译两次字节相同；在历史末尾追加一轮后，前缀对应的 `messages` 元素字节不变 |
+| 会话键 | 多轮增长后键不变；改第一个 content 后键变；`X-Session-Id` 优先 |
+
+`FuzzGeminiTranslate`：对任何合法 JSON 输入不 panic，成功时输出能通过 `json.Valid`。
+
+**schema 测试**（`gemini_schema_test.go`）：
+
+- A 层与 B 层每条规则一个「改前、改后」用例。
+- 规则互相触发的组合用例，包括 内部代理 事故里的那个：顶层 `anyOf` 与 `type` 同级。
+- 属性名恰好叫 `enum`、`items`、`$schema` 时不被当成关键字。
+- 属性顺序保持；`propertyOrdering` 生效。
+- 性质测试：清洗结果再清洗一次没有改动。
+- 非 gemini 模型不跑 B 层。
+
+**响应转码的黄金测试**（`gemini_resp_test.go`，样本在 `testdata/gemini/`）。每个样本是一对文件：上游的 chat SSE 与期望的 Gemini SSE。
+
+| 样本 | 内容 |
+|---|---|
+| `text` | 纯文本，末尾单独一个 usage 块 |
+| `tool_single` | 一个调用，参数分多个 delta，带 `reasoning_opaque` |
+| `tool_parallel` | 两个并行调用，只有第一个 part 带签名，两个 part 在同一块 |
+| `tool_after_text` | 先文本后调用 |
+| `sig_no_tool` | 只有文本和 opaque，签名落在结束块 |
+| `thoughts_on`、`thoughts_off` | `reasoning_text` 在 `includeThoughts` 两种取值下 |
+| `split_choices` | 文本与调用分在两个 choice |
+| `finish_length`、`finish_filter` | `MAX_TOKENS`、`SAFETY` |
+| `empty_finish_string` | 每块都有 `finish_reason:""` |
+| `refused` | 空 `choices` 加 usage，输出 `promptFeedback` |
+| `usage_no_finish` | 有 usage 没有 finish |
+| `truncated` | 没有 finish 也没有 usage 就 EOF，输出错误事件 |
+| `midstream_error` | 上游的 `error` 块 |
+| `renamed_tool` | 调用名经 `gemReq.names` 还原 |
+| `bad_args` | 参数不是合法 JSON 对象，输出 `{}` |
+| `crlf` | `\r\n` 行尾，夹注释行 |
+
+每个样本的执行方式：
+
+- 整块喂入。
+- 在每一个字节位置切一刀喂入。
+- 固定种子的随机多刀切分 200 次。
+- 三种方式下输出拼接起来都必须与期望文件逐字节相同。
+- 每个样本再以数组形式跑一遍，断言整个输出是一个合法的 JSON 数组，且元素与 SSE 形式一一相等。
+
+非流式：`gemConvertJSON` 的表驱动测试，覆盖 13.8.1 每一行，以及 opaque 分别落在调用 part 和文本 part 上。
+
+**假上游集成测试**（`gemini_test.go`，用现有的 `harness`）：
+
+| 用例 | 断言 |
+|---|---|
+| 签名往返 | 两个账号。第一轮流式：上游发带 `reasoning_opaque:"OPQ1"` 的调用，客户端收到的 `functionCall` part 带 `thoughtSignature:"OPQ1"` 和上游的 id。第二轮客户端回带这段历史加 `functionResponse`：假上游录到的请求体里 assistant 消息有 `reasoning_opaque:"OPQ1"`，`tool_calls[0].id` 与 tool 消息的 `tool_call_id` 等于第一轮的 id；两轮的 `Authorization` 是同一个账号 |
+| 工具调用累加 | 上游把参数拆成五个 delta 且跨两次写出，客户端只收到一个完整的 `functionCall` |
+| 换号 | 第一个账号回 429，第二个账号成功；客户端只看到 200；上游两次收到的请求体字节相同 |
+| 错误改写 | 上游 400 带 OpenAI 形状的错误体，客户端收到 Gemini 形状且 `status` 为 `INVALID_ARGUMENT`；402 变 429；全部冷却时 503 `UNAVAILABLE` 带 `Retry-After` |
+| 协议不匹配 | 对 `gpt-x`（只有 `/responses`）回 400，消息里有 `/v1/responses` |
+| 鉴权 | `x-goog-api-key`、`?key=`、`Authorization` 三种都通过；错误 key 回 401 `UNAUTHENTICATED`；日志里不出现 key |
+| 请求头 | 上游收到 CLI 身份头、`X-Initiator` 与 `Copilot-Vision-Request` 正确；`x-goog-*` 没有转发；`Accept` 按流式与否设置 |
+| 三种输出形式 | 非流式有 `Content-Length`；SSE 没有 `[DONE]`；数组形式是合法 JSON |
+| 保活 | 上游块间隔超过保活周期时，SSE 里出现空文本块而不是注释行，数组形式里出现的是空白 |
+| 空闲超时 | 输出 504 的错误事件后结束 |
+| 模型列表 | `/v1beta/models` 是 Gemini 形状且不含 `gpt-x`；`/v1/models` 不带 Gemini 凭据时仍是 OpenAI 形状，带了则是 Gemini 形状；单个模型的 200 与 404 |
+| `countTokens` | 返回 `totalTokens`；不触达上游 |
+| 透传不受影响 | 现有的 chat 字节级透传用例在改动后原样通过 |
+| 内存 | 翻译完成后原始请求体的额度已归还（读 `budget.inUse`） |
+
+### 13.16 待实测清单（并入第 12 节）
+
+| 条目 | 当前假设 |
+|---|---|
+| Copilot 的 Gemini 模型接受 `stream_options.include_usage` | 接受；被拒则不发，依赖上游默认带 usage |
+| `response_format` 的 `json_schema` 在 Gemini 模型上可用 | 可用；不可用则降级为 `json_object` 并把 schema 写进 system |
+| `completion_tokens` 是否已含 `reasoning_tokens` | 已含 |
+| 文本轮（没有工具调用）是否返回 `reasoning_opaque`，在流的哪个位置 | 可能返回；状态机对位置不敏感 |
+| assistant 消息 `content:null` 加 `tool_calls` 被接受 | 接受（Astra-Gate 即如此） |
+| B 层规则在直连 Copilot 时是否每条都仍然必要 | 必要。内部代理 是经另一层网关测的，直连时逐条重放一次，去掉不再触发的 |
+| 函数声明数量与 `description` 长度上限 | 不预先拒绝 |
+| `image/gif`、`image/webp`、`image/heic` 的 data URL 是否被接受 | 原样发；被拒的类型加进「不支持」 |
+| Claude 模型经 chat 时是否把文本与 `tool_calls` 拆在不同的 choice | 会；已按合并处理 |
+| google-genai SDK 与 gemini-cli 对 SSE 注释行、空文本块的态度 | 注释行不安全，空文本块安全 |
+| 连续两条 user 消息（tool 结果之后的 user 文本）是否被 Gemini 模型接受 | 接受 |
+
+### 13.17 实施顺序
+
+1. **接缝，不带任何 Gemini 逻辑**：
+   - `proxy.go` 切出 `dispatch`。
+   - `relay` 改用 `streamFilter`，`idPinner.flush` 加参数。
+   - `streamState.ping`、`bodyBuf.replace`、`budget.resize`。
+   - 现有测试与基准全部通过，`BenchmarkRelaySSE` 仍为零分配。单独提交。
+2. **`jsonscan.go` 的新原语**：`eachMember`、`field2`、`appendQuoted`、`appendUnquoted`，带与 `encoding/json` 比对的模糊测试。
+3. **`gemini_schema.go`**：`onode` 的解析与输出，然后 A 层，然后 B 层，各带测试。
+4. **`gemini_req.go`**，按这个顺序：
+   - 顶层与文本。
+   - 图片与不支持的 part。
+   - `generationConfig`。
+   - 工具与 `toolConfig`。
+   - 调用配对。
+   - 签名。
+   - 尾部修正、`initiator`、会话键。
+   - 最后是模糊测试与基准。
+5. **`gemini_resp.go`**：共用的 part、usage、finish 追加函数；`gemConvertJSON`；`gemStream` 的 SSE 形式；数组形式；黄金样本与切分测试。
+6. **`gemini.go`**：
+   - `epGemini`、`epGeminiCount`，`writeError` 的 Gemini 形状，`geminiStatus`。
+   - 路径解析、`routeGemini`、`authorizedGemini`。
+   - `handleGemini`、`serveGemini`、`writeGeminiFailure`。
+7. **模型列表与 `countTokens`。**
+8. **假上游集成测试**（13.15 最后一张表）。
+9. **用真实账号过一遍 13.16**，把结果写回本文。至少用 gemini-cli 与 google-genai 的 Python SDK 各完成一段带工具调用的多轮会话，并确认第二轮的 `prompt_tokens` 因签名被采用而上升。
+10. **文档**：
+    - 中英文 README 增加 Gemini 客户端的配置示例与 13.6 的已知限制。
+    - 按 13.1 修订 DESIGN.md 的既有章节。
+
+完成标准：gemini-cli 指向 comet，用 Copilot 的 Gemini 模型完成带并行工具调用的多轮会话；两个账号时 429 自动换号且会话在恢复后回到原账号；透传路径的基准数字与改动前一致。
