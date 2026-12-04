@@ -231,6 +231,7 @@ func (s *server) maintain(ctx context.Context) {
 		now := time.Now()
 		s.clients.sweep(now)
 		s.gh.shared.sweep(now)
+		imgSharedCur.Load().sweep(now)
 		for _, ca := range s.clients.list() {
 			a := ca.a
 			cr := a.cred.Load()

@@ -70,6 +70,8 @@ type Config struct {
 	ImageMaxSide     int   // long side of a downscaled image
 	ChatUpstreamMax  int64 // Copilot's /chat/completions body limit (413 above it)
 
+	DJPEG, CJPEG string // libjpeg-turbo tools for shrinking (imgtool.go); "off" = pure Go
+
 	WebSearch     bool
 	SearchModel   string
 	SearchRounds  int
@@ -197,6 +199,8 @@ func loadConfig(args []string) (*Config, error) {
 		ImageTrim:        envBool("COMET_IMAGE_TRIM", true),
 		ImageClean:       envBool("COMET_IMAGE_CLEAN", true),
 		ImageMaxSide:     envInt("COMET_IMAGE_MAX_SIDE", 2048),
+		DJPEG:            env("COMET_DJPEG", "djpeg"),
+		CJPEG:            env("COMET_CJPEG", "cjpeg"),
 		ChatUpstreamMax:  envSize("COMET_CHAT_UPSTREAM_MAX_BODY", 5<<20),
 		WebSearch:        envBool("COMET_WEB_SEARCH", false),
 		SearchModel:      env("COMET_SEARCH_MODEL", "gpt-6-luna"),

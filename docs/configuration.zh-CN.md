@@ -29,7 +29,7 @@
 | `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。双实例（`comet@a`、`comet@b`）时用 journald，或者每个实例一个文件：两个进程不能轮转同一个文件 |
 | **诊断** | | |
 | `COMET_CAPTURE_DIR` | –（关） | Copilot 以 4xx 拒绝的请求（401/402/403/429 除外），把请求体存成 JSON 文件放在这里，用来复现问题。相对路径按 systemd 的 `$STATE_DIRECTORY` 解析，写 `captures` 就落在 `/var/lib/comet/captures`（`comet@` 实例是 `/var/lib/comet-<实例>/captures`；v0.7.3 之前是 `/var/lib/comet/<实例>/captures`，旧文件留在原处） |
-| `COMET_SHARED_DIR` | –（关；systemd 单元里是 `/run/comet`） | 各实例共享每个 token 的 Copilot 凭据和模型目录的目录，新起或重启的实例不用再重新获取。文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密（AES-256-GCM）；2 小时没有实例重写过的条目会被删除（使用中的条目会在刷新时被重写）。应放在 tmpfs 上，只让 comet 的用户可读 |
+| `COMET_SHARED_DIR` | –（关；systemd 单元里是 `/run/comet`） | 各实例共享每个 token 的 Copilot 凭据和模型目录的目录，新起或重启的实例不用再重新获取。文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密（AES-256-GCM）；2 小时没有实例重写过的条目会被删除（使用中的条目会在刷新时被重写）。缩图结果也在这里共享（见「缩图」）。应放在 tmpfs 上，只让 comet 的用户可读 |
 | `COMET_CAPTURE_PER_HOUR` | `2` | 每类失败（上游模型、状态码、数字抹掉后的错误信息）每小时最多存几份 |
 | `COMET_CAPTURE_MAX_FILES` | `200` | 文件数超过这个就删最旧的 |
 | `COMET_CAPTURE_MAX_SIZE` | `256MiB` | 总大小超过这个也删最旧的 |
@@ -45,6 +45,7 @@
 | `COMET_IMAGE_TRIM` | `1` | 缩完还放不下时，把最早的图片换成文字说明 |
 | `COMET_IMAGE_CLEAN` | `1` | 上游返回 400 时，去掉解不开的图片和 JPEG 的 ICC 色彩配置，重发一次 |
 | `COMET_IMAGE_MAX_SIDE` | `2048` | 缩图后长边的像素数（256–8000） |
+| `COMET_DJPEG` / `COMET_CJPEG` | `djpeg` / `cjpeg` | libjpeg-turbo 的命令行工具（Debian/Ubuntu 装 `libjpeg-turbo-progs`，Homebrew 装 `jpeg-turbo`）。找得到且能用时，缩图的解码和编码交给它们在子进程里做，CPU 约为 Go 解码器的 1/3 到 1/2；找不到，或某张图上失败时，用 Go 缩。设为 `off` 关闭。Windows 和容器镜像里不用 |
 | `COMET_CHAT_UPSTREAM_MAX_BODY` | `5MiB` | Copilot `/chat/completions` 的请求体上限（超过返回 413）；Gemini 请求翻译后也走 chat |
 | `COMET_VIDEO_FRAMES` | `0` | Gemini：视频转宫格图（需要 ffmpeg） |
 | `COMET_FFMPEG`、`COMET_FFPROBE` | `ffmpeg`、`ffprobe` | 两个程序的路径 |
@@ -88,7 +89,7 @@ comet 启动时会在日志里输出当前版本，并在后台到 `COMET_DOWNLO
 | Word 转文本 | `COMET_DOCX_TEXT` | **开** | `.docx` 附件转成一段文本，保留段落、表格和换行，上限 1 MiB。覆盖的位置：Gemini 的 `inlineData` 和下载来的 `fileData`、chat 里带 data URL 的 `{"type":"file"}`、Anthropic 里 base64 来源的 `{"type":"document"}`。不开的话 Copilot 收不了这个文件：`/v1/messages` 直接返回 400（`media_type must be application/pdf`），chat 里只剩一段占位说明。纯 Go 实现，有 zip 炸弹防护。读不出来的文件换成一句说明，请求照常发出。PDF 等其他类型原样不动。 |
 | 提前提交 | `COMET_STREAM_EARLY_COMMIT` | **开**（20 秒） | 推理模型思考时，Copilot 可能迟迟不回响应头（实测 gpt-5.4-nano 开高推理要 30 秒）。comet 前面如果有 Cloudflare 这类代理，约 100 秒收不到字节就会断开连接。所以流式请求等上游响应头超过 20 秒，comet 就先发 200 和事件流的响应头，然后定期发保活。这时回答还一个字没发，重试照常进行。如果最后还是失败，错误没法再用 HTTP 状态码返回，就改成各协议自己的流内错误：chat 用 `data: {"error":…}`，messages 用 `event: error`，Responses 用 `response.failed`，Gemini 用错误对象。类型和错误码都保留，超长报错照样能被客户端识别。20 秒内回了响应头的请求不受影响。 |
 | 工具结果里的图片 | `COMET_TOOL_RESULT_IMAGES` | **开** | Codex 的 view_image 这类工具，会把截图写成 Gemini `functionResponse` 里的 `"data:image/png;base64,..."` 字符串。作为文本，一张 3 MB 的截图约算 200 万 token，模型看到的也只是一串 base64。comet 把每个 data URL 挪成真正的图片 part，原位置留一句 `[image N attached]`；嵌在序列化 JSON 字符串里的 data URL 也会处理。 |
-| 缩图 | `COMET_IMAGE_SHRINK` | **开** | Copilot 的 `/chat/completions` 请求体超过 5 MiB 就返回 413，几张截图就能到；Gemini 请求翻译后走 chat，受同样的限制。Claude 模型还会拒收超过 10 MiB 或某一边超过 8000 px 的图，messages 和 chat 入口都一样。只有这些情况下，comet 才把内联的 PNG、JPEG、GIF 缩到长边 `COMET_IMAGE_MAX_SIDE` 并转成 JPEG（透明处铺白底）；放得下的请求一个字节都不改。为了请求体上限而缩图时，200 KB 以下的图不动，缩完更小才替换。结果是确定的，并按内容哈希缓存，同一段历史每轮得到同样的字节，提示词缓存的前缀不会被打乱。 |
+| 缩图 | `COMET_IMAGE_SHRINK` | **开** | Copilot 的 `/chat/completions` 请求体超过 5 MiB 就返回 413，几张截图就能到；Gemini 请求翻译后走 chat，受同样的限制。Claude 模型还会拒收超过 10 MiB 或某一边超过 8000 px 的图，messages 和 chat 入口都一样。只有这些情况下，comet 才把内联的 PNG、JPEG、GIF 缩到长边 `COMET_IMAGE_MAX_SIDE` 并转成 JPEG（透明处铺白底）；放得下的请求一个字节都不改。为了请求体上限而缩图时，200 KB 以下的图不动，缩完更小才替换。结果是确定的，并按内容哈希缓存，同一段历史每轮得到同样的字节，提示词缓存的前缀不会被打乱。设置了 `COMET_SHARED_DIR` 时各实例共享缩图结果（`img/`，1 小时没用就删，最多 64 MiB：在 tmpfs 上，这些文件计入写入它的实例的内存上限），文件名是图片的哈希，内容用由图片派生的密钥加密。 |
 | 裁旧图 | `COMET_IMAGE_TRIM` | **开** | 缩完 chat 请求体仍然超限时，从对话里最早的图片开始换成一句文字说明，每次按 5 张一批裁，会话变长时被裁的集合很少变化。system 提示词里的图不动。不开的话，从这一轮起每一轮都会 413。 |
 | 坏图清洗 | `COMET_IMAGE_CLEAN` | **开** | 所有入口遇到解不开的图片（截断的 PNG、损坏的数据）都返回 400，而这张图会一直留在历史里，之后每一轮都失败。上游对带图的请求返回 400 时，comet 把图片逐张解码，解不开的换成文字说明，JPEG 去掉 ICC 色彩配置，然后重发一次。平时没有任何开销；如果没有需要清洗的图，原样返回这个 400。 |
 | 本地超限预检 | `COMET_CONTEXT_CHECK` | 关 | 按估算 token 数和模型目录里的 `max_prompt_tokens` 在本地拒绝。Copilot 自己 1 秒内就会拒绝真正超限的请求；估算本来不精确；目录里的上限也不是每个模型都严格执行（实测 Claude 接受了 18 万 token，而目录写的是 12.8 万）。收益小，还可能误拒正常请求。 |

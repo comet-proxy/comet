@@ -37,10 +37,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"image"
-	"image/color"
-	"image/draw"
 	_ "image/gif" // image.Decode
-	"image/jpeg"
 	_ "image/png" // image.Decode
 	"net/http"
 	"strings"
@@ -356,7 +353,8 @@ var imgCache = struct {
 }{m: map[[32]byte]string{}}
 
 // shrinkCached downscales one base64 image to JPEG. With onlySmaller the
-// result must be smaller than the input. "" results are cached too.
+// result must be smaller than the input. "" results are cached too, here and
+// in the instances' shared cache (imgshared.go).
 func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	h := sha256.New()
 	var hdr [9]byte
@@ -371,64 +369,48 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	imgCache.Lock()
 	v, hit := imgCache.m[k]
 	imgCache.Unlock()
-	if !hit {
-		v, _ = shrinkImage(b64, side, onlySmaller)
-		imgCache.Lock()
-		if _, dup := imgCache.m[k]; !dup {
-			imgCache.m[k] = v
-			imgCache.order = append(imgCache.order, k)
-			imgCache.bytes += len(v) + 64
-			for imgCache.bytes > imgCacheMaxBytes && len(imgCache.order) > 0 {
-				old := imgCache.order[0]
-				imgCache.order = imgCache.order[1:]
-				imgCache.bytes -= len(imgCache.m[old]) + 64
-				delete(imgCache.m, old)
-			}
-		}
-		imgCache.Unlock()
+	if hit {
+		imgCacheHits.Add(1)
+		return v, v != ""
 	}
+	t := imgToolsCur.Load()
+	enc := "go"
+	if t != nil {
+		enc = "tool"
+	}
+	sh := imgSharedCur.Load()
+	if v, hit = sh.get(k, enc); hit {
+		imgCacheShared.Add(1)
+	} else {
+		imgCacheComputed.Add(1)
+		var cacheable bool
+		v, _, cacheable = shrinkImageWith(t, b64, side, onlySmaller)
+		if !cacheable {
+			return v, v != "" // a stand-in result: not to be served again
+		}
+		sh.put(k, enc, v)
+	}
+	imgCache.Lock()
+	if _, dup := imgCache.m[k]; !dup {
+		imgCache.m[k] = v
+		imgCache.order = append(imgCache.order, k)
+		imgCache.bytes += len(v) + 64
+		for imgCache.bytes > imgCacheMaxBytes && len(imgCache.order) > 0 {
+			old := imgCache.order[0]
+			imgCache.order = imgCache.order[1:]
+			imgCache.bytes -= len(imgCache.m[old]) + 64
+			delete(imgCache.m, old)
+		}
+	}
+	imgCache.Unlock()
 	return v, v != ""
 }
 
-// shrinkImage: long side at most side, JPEG, transparency on white.
+// shrinkImage: long side at most side, JPEG, transparency on white; through
+// djpeg / cjpeg when available (imgtool.go).
 func shrinkImage(b64 string, side int, onlySmaller bool) (string, bool) {
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return "", false
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > imgMaxPixels {
-		return "", false
-	}
-	src, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return "", false
-	}
-	bnd := src.Bounds()
-	w, h := bnd.Dx(), bnd.Dy()
-	nw, nh := w, h
-	if max(w, h) > side {
-		if w >= h {
-			nw, nh = side, max(1, h*side/w)
-		} else {
-			nw, nh = max(1, w*side/h), side
-		}
-	}
-	flat := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(flat, flat.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
-	draw.Draw(flat, flat.Bounds(), src, bnd.Min, draw.Over)
-	dst := flat
-	if nw != w || nh != h {
-		dst = boxResize(flat, nw, nh)
-	}
-	var out bytes.Buffer
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: imgQuality}); err != nil {
-		return "", false
-	}
-	if onlySmaller && out.Len() >= len(raw) {
-		return "", false
-	}
-	return base64.StdEncoding.EncodeToString(out.Bytes()), true
+	v, ok, _ := shrinkImageWith(imgToolsCur.Load(), b64, side, onlySmaller)
+	return v, ok
 }
 
 // boxResize averages source pixels per target pixel (downscaling only).

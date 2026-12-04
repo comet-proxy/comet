@@ -57,6 +57,10 @@ func newServer(cfg *Config) *server {
 	}
 	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now, shared: newSharedCache(cfg.SharedDir)}
 	s.capture = newCapturer(cfg, s.stats)
+	if cfg.ImageShrink {
+		initImgTools(cfg.DJPEG, cfg.CJPEG)
+		imgSharedCur.Store(newImgShared(cfg.SharedDir))
+	}
 	return s
 }
 
