@@ -55,7 +55,7 @@ func newServer(cfg *Config) *server {
 		sem:      make(chan struct{}, cfg.MaxConc),
 		started:  time.Now(),
 	}
-	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now}
+	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now, shared: newSharedCache(cfg.SharedDir)}
 	s.capture = newCapturer(cfg, s.stats)
 	return s
 }
@@ -81,6 +81,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var ep endpoint
 	switch path {
+	case "/copilot_internal/user":
+		s.serveCopilotUser(w, r)
+		return
 	case "/healthz":
 		if s.draining.Load() {
 			http.Error(w, "draining", 503)

@@ -135,33 +135,52 @@ func (c *catalog) has() func(string) bool {
 	return func(id string) bool { _, ok := (*m)[id]; return ok }
 }
 
+// fetchModelRows returns the account's model list: another instance's copy
+// in the shared cache while younger than catalogTTL, otherwise Copilot's.
 func (s *server) fetchModelRows(ctx context.Context, a *account) ([]modelRow, error) {
-	cr, err := a.credential(ctx, s.gh, false)
-	if err != nil {
-		return nil, err
+	if e, ok := s.gh.shared.load(a.gh); ok && len(e.Models) > 0 && time.Since(time.Unix(0, e.ModelsAt)) < catalogTTL {
+		if rows, err := parseModels(e.Models); err == nil {
+			// a credential stays needed for the request itself; take it from here too
+			if _, err := a.credential(ctx, s.gh, false); err != nil {
+				return nil, err
+			}
+			return rows, nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cr.apiBase+"/models", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header = s.catalogHeaders(cr)
-	resp, err := s.upstream.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models: HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(body), 200))
+	var body []byte
+	for force := false; ; force = true {
+		cr, err := a.credential(ctx, s.gh, force)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cr.apiBase+"/models", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = s.catalogHeaders(cr)
+		resp, err := s.upstream.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && !force && a.reauth(s.gh) {
+			continue // e.g. an OAuth token Copilot takes only through the exchange
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("models: HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(body), 200))
+		}
+		break
 	}
 	rows, err := parseModels(body)
 	if err != nil {
 		return nil, fmt.Errorf("models: %v", err)
 	}
+	s.gh.shared.update(a.gh, func(e *sharedEntry) { e.Models, e.ModelsAt = body, time.Now().UnixNano() })
 	return rows, nil
 }

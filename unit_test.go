@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeClaudeID(t *testing.T) {
@@ -339,5 +342,31 @@ func TestToolIndexer(t *testing.T) {
 	want := strings.NewReplacer(`"index":1,"type"`, `"index":0,"type"`, `"arguments":"{}"},"index":1`, `"arguments":"{}"},"index":0`, `"index":2,"type"`, `"index":1,"type"`).Replace(stream)
 	if string(out) != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestWatchdogProbe(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "30000000")
+	t.Setenv("WATCHDOG_PID", strconv.Itoa(os.Getpid()))
+	if got := watchdogInterval(); got != 10*time.Second {
+		t.Fatalf("interval %v", got)
+	}
+	t.Setenv("WATCHDOG_PID", "1")
+	if watchdogInterval() != 0 {
+		t.Fatal("pinged for another process")
+	}
+	cfg, _ := loadConfig(nil)
+	s := newServer(cfg)
+	if !s.probe(time.Second) {
+		t.Fatal("healthy server failed the probe")
+	}
+	s.draining.Store(true)
+	if !s.probe(time.Second) {
+		t.Fatal("draining server failed the probe")
+	}
+	s.clients.mu.Lock() // a hang
+	defer s.clients.mu.Unlock()
+	if s.probe(50 * time.Millisecond) {
+		t.Fatal("hung server passed the probe")
 	}
 }

@@ -106,6 +106,9 @@ func runServe(args []string) error {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	go s.maintain(ctx)
+	if every := watchdogInterval(); every > 0 {
+		go s.watchdog(ctx, every)
+	}
 
 	hs := &http.Server{
 		Handler:           s,

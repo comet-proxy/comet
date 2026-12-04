@@ -42,6 +42,7 @@ type Config struct {
 	PinItemIDs    bool
 
 	CaptureDir      string // failed-request samples (capture.go); "" = off
+	SharedDir       string // credentials and model lists shared by instances (sharedcache.go); "" = off
 	CapturePerHour  int
 	CaptureMaxFiles int
 	CaptureMaxSize  int64
@@ -172,6 +173,7 @@ func loadConfig(args []string) (*Config, error) {
 		StripStale:       envBool("COMET_STRIP_STALE_REASONING", true),
 		PinItemIDs:       envBool("COMET_PIN_ITEM_IDS", true),
 		CaptureDir:       env("COMET_CAPTURE_DIR", ""),
+		SharedDir:        env("COMET_SHARED_DIR", ""),
 		CapturePerHour:   envInt("COMET_CAPTURE_PER_HOUR", 2),
 		CaptureMaxFiles:  envInt("COMET_CAPTURE_MAX_FILES", 200),
 		CaptureMaxSize:   envSize("COMET_CAPTURE_MAX_SIZE", 256<<20),
@@ -251,7 +253,7 @@ func (c *Config) features() string {
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
 		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
-		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}} {
+		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
 		if x.on {
 			f = append(f, x.name)
 		}

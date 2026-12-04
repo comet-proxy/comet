@@ -164,7 +164,7 @@ func TestImageCleanRetry(t *testing.T) {
 	good := plainPNG(t, 50, 50)
 	broken := good[:len(good)-30]
 	body := chatImageBody(good, broken)
-	h.f.push("cop-gho_aaa", reply{status: 400, body: `Bad Request`})
+	h.f.push("gho_aaa", reply{status: 400, body: `Bad Request`})
 	if resp, out := h.do(t, "/v1/chat/completions", body, nil); resp.StatusCode != 200 {
 		t.Fatalf("%d %s", resp.StatusCode, out)
 	}
@@ -177,7 +177,7 @@ func TestImageCleanRetry(t *testing.T) {
 		t.Fatalf("cleaned parts: %v", parts)
 	}
 	// a 400 with nothing to clean is passed through after one attempt
-	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"bad field"}}`})
+	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"bad field"}}`})
 	if resp, _ := h.do(t, "/v1/chat/completions", chatImageBody(good), nil); resp.StatusCode != 400 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}

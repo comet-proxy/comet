@@ -3,6 +3,8 @@ Description=comet - GitHub Copilot reverse proxy
 Documentation=https://github.com/comet-proxy/comet
 Requires=comet.socket
 After=network-online.target comet.socket
+# Never give up restarting.
+StartLimitIntervalSec=0
 
 [Service]
 # comet reports READY=1 once it serves, and STOPPING=1 when it drains
@@ -13,10 +15,18 @@ ExecStart=/usr/local/bin/comet serve
 EnvironmentFile=-/etc/comet/comet.env
 Environment=GOMEMLIMIT=384MiB
 DynamicUser=yes
+User=comet
 # writable /var/lib/comet; a relative COMET_CAPTURE_DIR lands here
 StateDirectory=comet
+# credentials and model lists survive a restart (sharedcache.go)
+RuntimeDirectory=comet
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=COMET_SHARED_DIR=/run/comet
 Restart=always
 RestartSec=1
+# comet pings only while a self-check passes; a hung process is restarted
+WatchdogSec=30s
 TimeoutStopSec=75
 MemoryMax=512M
 LimitNOFILE=65536

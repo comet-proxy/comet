@@ -8,13 +8,15 @@
 # Options (or environment variables):
 #   --version <tag>   COMET_VERSION       release tag, default: latest
 #   --dir <path>      COMET_INSTALL_DIR   install directory, default: /usr/local/bin
-#   --systemd                             also install systemd units (Linux, needs root)
-#   --swap                                with --systemd: run two instances (comet@a, comet@b)
-#                                         so upgrades never drop a request
-#   --no-swap             COMET_NO_SWAP=1 do not restart comet@a / comet@b after installing
+#   --systemd                             also install and start systemd units (Linux, needs
+#                                         root): two instances, comet@a and comet@b, serve
+#                                         together, so one that fails never stops the service
+#   --single                              with --systemd: one instance (comet.service) instead
+#   --no-swap             COMET_NO_SWAP=1 do not restart the running instances after installing
 #
-# When comet@a or comet@b is running, the new binary is put in service with
-# `comet swap`: the idle instance starts on it, the old one drains and exits.
+# When comet@ instances are running, the new binary is put in service with
+# `comet swap`: the other pair starts on it, the old pair drains and exits.
+# A running comet.service is moved to the two instances without a gap.
 set -eu
 
 REPO="comet-proxy/comet"
@@ -22,7 +24,7 @@ BASE="${COMET_DOWNLOAD_BASE:-https://github.com/$REPO/releases}"
 VERSION="${COMET_VERSION:-latest}"
 DIR="${COMET_INSTALL_DIR:-/usr/local/bin}"
 SYSTEMD=0
-SWAP=0
+SINGLE=0
 NOSWAP="${COMET_NO_SWAP:-0}"
 
 say() { printf 'comet-install: %s\n' "$*" >&2; }
@@ -35,9 +37,10 @@ while [ $# -gt 0 ]; do
 	--dir) DIR="${2:?--dir needs a path}"; shift 2 ;;
 	--dir=*) DIR="${1#*=}"; shift ;;
 	--systemd) SYSTEMD=1; shift ;;
-	--swap) SWAP=1; shift ;;
+	--swap) shift ;; # the default now
+	--single) SINGLE=1; shift ;;
 	--no-swap) NOSWAP=1; shift ;;
-	-h|--help) sed -n '2,17p' "$0" 2>/dev/null || true; exit 0 ;;
+	-h|--help) sed -n '2,19p' "$0" 2>/dev/null || true; exit 0 ;;
 	*) die "unknown option: $1" ;;
 	esac
 done
@@ -121,18 +124,24 @@ $SUDO cp "$BIN" "$DIR/.comet.new"
 $SUDO mv -f "$DIR/.comet.new" "$DIR/comet"
 say "installed $("$DIR/comet" version 2>/dev/null || echo "$DIR/comet")"
 
-[ "$SWAP" = 0 ] || [ "$SYSTEMD" = 1 ] || die "--swap needs --systemd"
+[ "$SINGLE" = 0 ] || [ "$SYSTEMD" = 1 ] || die "--single needs --systemd"
 SUDO_S=""; [ "$(id -u)" -eq 0 ] || SUDO_S=sudo
 
-# instances: comet@a / comet@b running?
+# comet@ instances running?
 instances_running() {
 	command -v systemctl >/dev/null 2>&1 || return 1
-	systemctl is-active --quiet comet@a.service || systemctl is-active --quiet comet@b.service
+	for i in a b c d; do
+		systemctl is-active --quiet "comet@$i.service" && return 0
+	done
+	return 1
 }
 
 if [ "$SYSTEMD" = 1 ]; then
 	[ "$OS" = linux ] || die "--systemd is Linux only"
 	command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
+	if [ "$SINGLE" = 1 ] && instances_running; then
+		die "comet@ instances are running; stop them before --single: sudo systemctl disable --now comet@a comet@b comet@c comet@d"
+	fi
 	RAW="${COMET_RAW_BASE:-https://raw.githubusercontent.com/$REPO/$VERSION}"
 	for f in comet.service comet@.service comet.socket comet.env.example; do
 		fetch "$RAW/deploy/$f" "$TMP/$f" || die "download failed: deploy/$f"
@@ -144,30 +153,52 @@ if [ "$SYSTEMD" = 1 ]; then
 	$SUDO_S install -m 644 "$TMP/comet.socket" /etc/systemd/system/comet.socket
 	$SUDO_S install -d -m 755 /etc/comet
 	[ -e /etc/comet/comet.env ] || $SUDO_S install -m 600 "$TMP/comet.env.example" /etc/comet/comet.env
-	if [ "$SWAP" = 1 ]; then
-		$SUDO_S install -d -m 755 /etc/systemd/system/comet.socket.d
-		printf '[Socket]\nService=comet@a.service\n' > "$TMP/instances.conf"
-		$SUDO_S install -m 644 "$TMP/instances.conf" /etc/systemd/system/comet.socket.d/instances.conf
-	fi
-	$SUDO_S systemctl daemon-reload
-	if instances_running; then
-		: # upgrade of a two-instance setup: swapped below
-	elif [ "$SWAP" = 1 ]; then
-		say "systemd units installed for two instances. Next:"
-		say "  sudo systemctl disable --now comet.service 2>/dev/null; sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket"
-		say "  upgrades: rerun this installer, or install the binary and run: sudo comet swap"
-		exit 0
-	else
+	if [ "$SINGLE" = 1 ]; then
+		$SUDO_S rm -f /etc/systemd/system/comet.socket.d/instances.conf
+		$SUDO_S systemctl daemon-reload
 		say "systemd units installed. Next: sudo systemctl enable --now comet.socket"
 		exit 0
 	fi
+	$SUDO_S install -d -m 755 /etc/systemd/system/comet.socket.d
+	printf '[Socket]\nService=comet@a.service\n' > "$TMP/instances.conf"
+	$SUDO_S install -m 644 "$TMP/instances.conf" /etc/systemd/system/comet.socket.d/instances.conf
+	$SUDO_S systemctl daemon-reload
+	if ! instances_running; then
+		$SUDO_S systemctl start comet.socket
+		say "starting comet@a and comet@b"
+		$SUDO_S systemctl start comet@a.service comet@b.service || {
+			$SUDO_S systemctl stop --no-block comet@a.service comet@b.service
+			die "the instances did not start (journalctl -u comet@a); nothing else was changed"
+		}
+		INSTANCES_STARTED=1
+	fi
+fi
+
+# the instances serve: an old single comet.service drains and exits, for good
+retire_single() {
+	if systemctl is-enabled --quiet comet.service 2>/dev/null || systemctl is-active --quiet comet.service; then
+		say "moving from comet.service to the two instances"
+		$SUDO_S systemctl disable --quiet comet.service
+		$SUDO_S systemctl stop --no-block comet.service
+	fi
+	# boot starts comet@a and comet@b
+	$SUDO_S systemctl enable --quiet comet.socket comet@a.service comet@b.service
+}
+
+if [ "${INSTANCES_STARTED:-0}" = 1 ]; then
+	retire_single
+	say "comet@a and comet@b are serving on $(systemctl show -p Listen --value comet.socket)"
+	say "upgrades: sudo comet update, or rerun this installer"
+	exit 0
 fi
 
 if [ "$NOSWAP" != 1 ] && instances_running; then
-	say "swapping the running instance onto the new binary"
-	$SUDO_S "$DIR/comet" swap || die "swap failed; the old instance keeps serving"
+	say "swapping the running instances onto the new binary"
+	$SUDO_S "$DIR/comet" swap || die "swap failed; the old instances keep serving"
+	[ "$SYSTEMD" = 0 ] || retire_single
 	exit 0
 fi
+[ "$SYSTEMD" = 0 ] || ! instances_running || retire_single
 
 case ":$PATH:" in *":$DIR:"*) ;; *) say "note: $DIR is not on your PATH" ;; esac
 say "next: run comet, and give clients a GitHub token as their API key"

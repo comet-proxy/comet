@@ -22,24 +22,24 @@ const ctxErr = `{"error":{"message":"prompt token count of 180009 exceeds the li
 
 func TestContextErrorsRewritten(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 400, body: ctxErr})
+	h.f.push("gho_aaa", reply{status: 400, body: ctxErr})
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, `"code":"context_length_exceeded"`) || !strings.Contains(out, "maximum context length is 64000") {
 		t.Fatalf("chat: %s", out)
 	}
-	h.f.push("cop-gho_aaa", reply{status: 400, body: ctxErr})
+	h.f.push("gho_aaa", reply{status: 400, body: ctxErr})
 	_, out = h.do(t, "/v1/messages", `{"model":"claude-sonnet-4.5","max_tokens":5,"messages":[{"role":"user","content":"x"}]}`, nil)
 	if !strings.Contains(out, "prompt is too long: 180009 tokens > 64000 maximum") || !strings.Contains(out, `"type":"error"`) {
 		t.Fatalf("messages: %s", out)
 	}
-	h.f.push("cop-gho_aaa", reply{status: 400, body: ctxErr})
+	h.f.push("gho_aaa", reply{status: 400, body: ctxErr})
 	_, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", `{"contents":[{"parts":[{"text":"x"}]}]}`, nil)
 	if !strings.Contains(out, "The input token count (180009) exceeds the maximum number of tokens allowed (64000).") || !strings.Contains(out, "INVALID_ARGUMENT") {
 		t.Fatalf("gemini: %s", out)
 	}
 
 	off := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.ContextErrors = false })
-	off.f.push("cop-gho_aaa", reply{status: 400, body: ctxErr})
+	off.f.push("gho_aaa", reply{status: 400, body: ctxErr})
 	_, out = off.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`, nil)
 	if out != ctxErr {
 		t.Fatalf("disabled: %s", out)
@@ -218,7 +218,7 @@ func searchRound2() reply {
 
 func TestWebSearchStream(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
-	h.f.push("cop-gho_aaa", searchRound1("web_search"), reply{status: 200, body: searchResp}, searchRound2())
+	h.f.push("gho_aaa", searchRound1("web_search"), reply{status: 200, body: searchResp}, searchRound2())
 	body := `{"contents":[{"role":"user","parts":[{"text":"latest Go?"}]}],"tools":[{"googleSearch":{}}]}`
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent?alt=sse", body, nil)
 	if resp.StatusCode != 200 {
@@ -272,7 +272,7 @@ func TestWebSearchCollectAndLimit(t *testing.T) {
 	// round 2 asks to search again past the limit: that call is dropped
 	again := sse(`{"choices":[{"index":0,"delta":{"content":"Answer.","tool_calls":[{"index":0,"id":"call_s2","function":{"name":"comet_web_search","arguments":"{\"query\":\"more\"}"}}]}}]}`,
 		`{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
-	h.f.push("cop-gho_aaa", searchRound1("comet_web_search"), reply{status: 200, body: searchResp}, again)
+	h.f.push("gho_aaa", searchRound1("comet_web_search"), reply{status: 200, body: searchResp}, again)
 	body := `{"contents":[{"role":"user","parts":[{"text":"latest Go?"}]}],"tools":[{"google_search":{}},{"functionDeclarations":[{"name":"web_search"}]}]}`
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/json" {
@@ -312,7 +312,7 @@ func TestWebSearchOffAndClientCalls(t *testing.T) {
 	}
 	// search on, model calls a client function: passed to the client, no search
 	on := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
-	on.f.push("cop-gho_aaa", sse(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c9","function":{"name":"get","arguments":"{}"}}]}}]}`,
+	on.f.push("gho_aaa", sse(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c9","function":{"name":"get","arguments":"{}"}}]}}]}`,
 		`{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
 	_, out := gdo(t, on, "/v1beta/models/gemini-x:generateContent", `{"contents":[{"parts":[{"text":"x"}]}],"tools":[{"googleSearch":{}},{"functionDeclarations":[{"name":"get"}]}]}`, nil)
 	if !strings.Contains(out, `"functionCall":{"name":"get"`) || len(on.f.requests("/responses")) != 0 {
@@ -322,7 +322,7 @@ func TestWebSearchOffAndClientCalls(t *testing.T) {
 
 func TestAlphaSearch(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
-	h.f.push("cop-gho_aaa", reply{status: 200, body: searchResp})
+	h.f.push("gho_aaa", reply{status: 200, body: searchResp})
 	resp, out := h.do(t, "/v1/alpha/search", `{"id":"sess1","model":"gpt-5","commands":{"search_query":[{"q":"latest go"}]},"settings":{"search_context_size":"medium"}}`, nil)
 	if resp.StatusCode != 200 || !strings.Contains(out, `"output":"Go 1.27 is the latest release."`) || !strings.Contains(out, `"ref_id":"turn0search0"`) {
 		t.Fatalf("%d %s", resp.StatusCode, out)

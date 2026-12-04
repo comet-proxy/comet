@@ -38,8 +38,10 @@ type fake struct {
 	script    map[string][]reply // bearer -> queued replies
 	rejected  map[string]bool    // GitHub tokens the exchange rejects
 	noExch    map[string]bool    // valid tokens the exchange refuses (GitHub CLI's)
+	noDirect  map[string]bool    // GitHub tokens Copilot refuses as Bearer (401 on every call)
 	exchanges atomic.Int32
 	userCalls atomic.Int32
+	modelGets atomic.Int32
 	models    string
 }
 
@@ -51,7 +53,7 @@ const testModels = `{"data":[
  {"id":"gemini-x","supported_endpoints":["/chat/completions"],"capabilities":{"limits":{"max_prompt_tokens":1000}}}]}`
 
 func newFake(t *testing.T) *fake {
-	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, noExch: map[string]bool{}, models: testModels}
+	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, noExch: map[string]bool{}, noDirect: map[string]bool{}, models: testModels}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -102,7 +104,14 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, `{"login":"octo","copilot_plan":"individual","endpoints":{"api":"https://api.individual.githubcopilot.com"},"quota_reset_date":"2099-01-01","quota_snapshots":{"premium_interactions":{"remaining":42,"percent_remaining":14,"unlimited":false}}}`)
 		return
+	}
+	if f.noDirect[strings.TrimPrefix(auth, "Bearer ")] {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	switch r.URL.Path {
 	case "/models":
+		f.modelGets.Add(1)
 		fmt.Fprint(w, f.models)
 		return
 	}

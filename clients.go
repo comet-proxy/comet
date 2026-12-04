@@ -230,10 +230,11 @@ func (s *server) maintain(ctx context.Context) {
 	for {
 		now := time.Now()
 		s.clients.sweep(now)
+		s.gh.shared.sweep(now)
 		for _, ca := range s.clients.list() {
 			a := ca.a
 			cr := a.cred.Load()
-			if cr == nil || a.kind != credOAuth || now.UnixNano()-a.lastUsed.Load() > int64(30*time.Minute) || cr.refreshAt.Sub(now) > 2*time.Minute {
+			if cr == nil || now.UnixNano()-a.lastUsed.Load() > int64(30*time.Minute) || cr.refreshAt.Sub(now) > 2*time.Minute {
 				continue
 			}
 			if _, busy := running.LoadOrStore(a, true); !busy {

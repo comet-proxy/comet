@@ -63,6 +63,7 @@
 | `POST /v1/messages/count_tokens` | 无 | 本地估算，因为 Copilot 没有这个接口 |
 | `POST /v1/embeddings` | `/embeddings` | 透传 |
 | `GET /v1/models` | `/models` | 返回该客户端账号缓存的目录（见 4.2） |
+| `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | 用请求里的 GitHub token 透传，状态码和响应体原样返回；也接受 `Authorization: token …` |
 | `GET /healthz` | 无 | 不需要 token |
 | `GET /stats`、`GET /metrics` | 无 | 不需要 token，内容不含任何凭据或单个账号的数据 |
 
@@ -108,7 +109,7 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 
 | 前缀 | 类型 | 用法 |
 |---|---|---|
-| `gho_`、`ghu_` | OAuth | 用它调 `copilot_internal/v2/token` 换短时 Copilot token，拿 `token` 与 `endpoints.api`。换 token 只接受 Copilot 自家 OAuth 应用签发的 token；其他应用的（比如 GitHub CLI 的）回 403。被拒时 comet 按 PAT 的方式再试一次：`copilot_internal/user` 成功就把 token 直接当 Bearer 用，并记在账号上（`direct`），以后不再尝试换 token（2026-12-04 实测：`gh` 的 token 换 token 回 403，直接当 Bearer 调 `/models`、`/chat/completions` 都回 200） |
+| `gho_`、`ghu_` | OAuth | 先直接用，和 Copilot 自己的 CLI 一样：调 `copilot_internal/user` 确认订阅并取 `endpoints.api`，token 本身当 Bearer。Copilot 回 401 时（`account.reauth`）改为调 `copilot_internal/v2/token` 换短时 Copilot token，并记在账号上（`exchanged`）。换 token 只接受 Copilot 自家 OAuth 应用签发的 token，其他应用的（比如 GitHub CLI 的）回 403，这时退回直接用（2026-12-04 实测：`gh` 的 token 换 token 回 403，直接当 Bearer 调 `/models`、`/chat/completions` 都回 200）。`copilot_internal/user` 拒绝时也会试一次换 token |
 | `github_pat_` | 细粒度 PAT | 不换 token。调 `copilot_internal/user` 确认订阅并取 `endpoints.api`，之后 PAT 本身当 Bearer |
 | 其它 | 不是 GitHub token | 忽略，继续看请求里的下一个值；都不是则按 2.4 回 401 |
 
@@ -633,6 +634,9 @@ comet/
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
   chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
+  sharedcache.go          # 实例间共享的凭据与模型目录（按 token 加密）
+  watchdog.go             # systemd watchdog 自检
+  ghuser.go               # /copilot_internal/user 透传
   account.go              # account、凭据交换与刷新、githubClient
   clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
   models.go               # 单个账号的模型目录与 /v1/models
@@ -722,7 +726,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 - `main.go` 的 `listen` 函数：`LISTEN_PID` 等于自身 pid 且 `LISTEN_FDS` 大于等于 1 时，接管 fd 3；否则自己绑定 `COMET_LISTEN`。不需要任何 systemd 库。接管 fd 3 不用 `net.FileListener`，而用 `sdlisten.go` 里的监听器，原因见 9.8 的「共享 socket 的非阻塞标志」。
 - `comet.socket`：`ListenStream=127.0.0.1:8787`，`Backlog=4096`。
-- `comet.service`：`DynamicUser=yes`、`EnvironmentFile=/etc/comet/comet.env`、`Environment=GOMEMLIMIT=384MiB`、`MemoryMax=512M`、`LimitNOFILE=65536`、`Restart=always`、`TimeoutStopSec=75`，外加 `ProtectSystem=strict`、`NoNewPrivileges=yes` 等加固项。服务端没有 token 要提供。
+- `comet.service`（`install.sh --systemd --single`）：`DynamicUser=yes`、`EnvironmentFile=/etc/comet/comet.env`、`Environment=GOMEMLIMIT=384MiB`、`MemoryMax=512M`、`LimitNOFILE=65536`、`Restart=always`、`StartLimitIntervalSec=0`、`WatchdogSec=30s`、`TimeoutStopSec=75`，外加 `ProtectSystem=strict`、`NoNewPrivileges=yes` 等加固项。服务端没有 token 要提供。
 - socket 激活的好处是重启期间监听 socket 由 systemd 持有，新连接排队而不是被拒绝。
 - `Type=notify`：开始服务后发 `READY=1`，开始排空时发 `STOPPING=1`（`sdNotify`，往 `$NOTIFY_SOCKET` 写一个 unixgram 报文，十几行）。`systemctl start` 因此会等到真正能服务才返回，启动失败也能被发现。
 - 优雅退出（`drain`）分三步：
@@ -735,15 +739,31 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 最初的设计不提供双实例，理由是单实例的 socket 激活加优雅退出已经够用。这个判断低估了长请求：单实例重启时，新进程要等旧进程退出才启动。在途的推理流动辄几分钟，`COMET_DRAIN_TIMEOUT` 设短了会切断它们，设长了新请求就要排队那么久。实测单实例重启时，一路 15 秒的流让新请求等了 12.4 秒。
 
-- `deploy/comet@.service`：模板单元，`Sockets=comet.socket`，两个实例共用同一个监听 socket。`COMET_DRAIN_IDLE=15s`、`COMET_DRAIN_TIMEOUT=10m`、`TimeoutStopSec=11min`，因为排空期间有另一个实例服务，等多久都不影响新请求。`StateDirectory=comet/%i` 给每个实例一个可写目录。
-- `comet.socket` 需要 `Service=comet@a.service`（`install.sh --swap` 写在 drop-in 里）。它只在两个实例都没运行、又有连接进来时才用到。
-- `comet swap`（swap.go）：找出正在运行的实例，`systemctl start` 另一个（Type=notify，就绪才返回；失败则旧实例继续服务），再 `systemctl stop --no-block` 旧的。命令几秒内返回，旧实例在后台排空。在线实例因此在 a、b 之间轮换，不像内部代理那样每次切回 a：切回 a 要等 a 排空，命令会阻塞到最长的流结束。旧实例还在排空时拒绝再次切换，因为 `systemctl start` 一个正在停止的单元会排队等它停完。
-- `comet update`（update.go）：解析 `/releases/latest` 的跳转得到版本号，下载安装包和 `SHA256SUMS` 并校验，解压出二进制，先在原目录写临时文件并执行一次 `version` 确认能跑，再 rename 覆盖正在运行的文件（运行中的进程持有旧 inode，不受影响）。如果有 `comet@a`/`comet@b` 在运行，接着执行 swap。`install.sh` 也在检测到实例运行时调用 `comet swap`。
+- `deploy/comet@.service`：模板单元，`Sockets=comet.socket`，所有实例共用同一个监听 socket。`COMET_DRAIN_IDLE=15s`、`COMET_DRAIN_TIMEOUT=10m`、`TimeoutStopSec=11min`，因为排空期间有别的实例服务，等多久都不影响新请求。`StateDirectory=comet-%i` 给每个实例一个可写目录；不用 `comet/%i`，因为在 `DynamicUser` 下它和 `comet.service` 的 `/var/lib/comet` 冲突，实例会因 `STATE_DIRECTORY: File exists` 起不来（实测从单实例迁移时踩到）。
+- `comet.socket` 需要 `Service=comet@a.service`（`install.sh` 写在 drop-in 里）。它只在没有实例运行、又有连接进来时才用到。改了 drop-in 只需 `daemon-reload`，不用重启 socket。
+- 2026-12-04 起默认两个实例同时运行（`install.sh --systemd`），见 9.9。实例成对使用：平时 `a`、`b`，升级时换到 `c`、`d`，下次再换回来。
+- `comet swap`（swap.go）：找出正在运行的那一对，`systemctl start` 另一对的两个实例（Type=notify，两个都就绪才返回；失败则停掉新的一对，旧的继续服务），再 `systemctl stop --no-block` 旧的一对。命令一秒内返回，旧实例在后台排空。用另一对而不是逐个重启，是因为同一个单元在旧进程排空完之前起不了新进程，逐个重启会让命令阻塞到最长的流结束。旧实例还在排空时拒绝再次切换，因为 `systemctl start` 一个正在停止的单元会排队等它停完。最后 `enable` `a`、`b`，让旧版本只启用了 `comet@a` 的部署在开机时也起两个。
+- `comet update`（update.go）：解析 `/releases/latest` 的跳转得到版本号，下载安装包和 `SHA256SUMS` 并校验，解压出二进制，先在原目录写临时文件并执行一次 `version` 确认能跑，再 rename 覆盖正在运行的文件（运行中的进程持有旧 inode，不受影响）。如果有 `comet@` 实例在运行，接着执行 swap。`install.sh` 也在检测到实例运行时调用 `comet swap`；没有实例在运行时，它启用并启动 `a`、`b`，正在跑的 `comet.service` 在两个实例就绪后才停（`--no-block`，排空后退出），迁移没有空档（实测 1379 个请求 0 失败）。
 - **共享 socket 的非阻塞标志**（实测踩到的坑）：两个实例和 systemd 共享同一个打开文件描述，`O_NONBLOCK` 属于这个描述，不属于某个进程。有两处会把它清掉：systemd 拉起实例时按单元的 `NonBlocking=` 设置标志，默认是清除，实例随后启动失败也一样清了；Go 的 `net.FileListener` 会调 `(*os.File).Fd()`，先把文件切成阻塞模式再 dup。描述变成阻塞后，正在服务的实例下一次 `accept4` 会阻塞在内核里，而不是停在 netpoller 上；排空时关闭监听要等这次 accept 返回，于是一直卡到下一个连接进来。实测：一次 comet@b 启动失败，就让 comet@a 的监听变成阻塞，之后切换时 comet@a 卡在退出阶段。修法：
   - 两个单元都设 `NonBlocking=yes`，systemd 拉起实例时改为设置标志；
   - `sdListener` 不调 `Fd()`：通过文件的 `RawConn` 等待可读（netpoller），每次 `accept4` 前再设一次 `O_NONBLOCK`，旧单元没有 `NonBlocking=yes` 时也不会卡住。每个连接多一次 dup（`net.FileConn`），相对建连成本可以忽略。
   - 单元测试 `TestSDListener` 模拟别的进程把描述切成阻塞；同样的场景下旧的 `net.FileListener` 关闭时会卡住。
 - 实测（假上游，40 秒的流加每秒约 20 个新连接请求和一个长连接客户端）：流完整跑完，735 个短请求和 206 个长连接请求全部成功，长连接客户端收到一次 `Connection: close` 后重连；对比单实例重启，新请求最长等待从 12.4 秒降到 46 毫秒。
+
+### 9.9 互相保活、自愈与共享缓存（2026-12-04 加入）
+
+- **两个实例同时运行**：共用一个监听 socket（同一个打开文件描述，不是 `SO_REUSEPORT`），两个进程都在 netpoller 上等它可读。内核通常把新连接交给最近等待的那个进程，实测 8 个新连接全落在 a 上，所以 b 是热备而不是均分负载。a 不再接连接（退出、崩溃、卡死、被 SIGSTOP）时，队列里的连接由 b 接走。代价是常驻两个进程：空闲约 2×14 MB，各自的内存上限不变。
+- **自愈**：
+  - 崩溃、OOM：`Restart=always`、`RestartSec=1`。`StartLimitIntervalSec=0` 去掉默认的「10 秒内 5 次就放弃」，否则连续失败后单元停在 failed，不再重启。
+  - 卡死：`WatchdogSec=30s`。comet 每 10 秒（`WATCHDOG_USEC` 的三分之一）做一次自检（watchdog.go）：在一个超时内能拿到账号表的锁，并且处理器能回答 `/healthz`（排空中的 503 也算正常），通过才发 `WATCHDOG=1`。单独一个定时 goroutine 发心跳不够：处理器全卡在锁上时它照样跳。超时后 systemd 发 SIGABRT，Go 运行时把所有 goroutine 的栈写进日志，再由 `Restart=` 拉起。排空期间 watchdog 继续工作。
+  - 实测（`WatchdogSec=6s` 的测试单元，持续压测）：`kill -9` a，1 秒后重启；`SIGSTOP` a，6 秒后 `Watchdog timeout`、SIGABRT、重启。期间 2116 个请求 0 失败。
+- **共享缓存**（sharedcache.go，`COMET_SHARED_DIR`，单元里是 `/run/comet`）：
+  - 内容：每个 token 一个文件，存 Copilot 凭据（Bearer、`endpoints.api`、刷新时间、是否走换 token）和 `/models` 的原始响应及其时间。凭据在仍然有效时直接用；模型目录在 `catalogTTL`（10 分钟）内直接用。用 `force` 重新获取（收到 401 之后）时跳过共享的凭据。GitHub 拒绝 token 时删除它的文件。
+  - 加密：文件名是 `sha256("comet/shared/name\0"+token)`，内容用 `sha256("comet/shared/key\0"+token)` 作密钥的 AES-256-GCM 封装，文件名作附加数据。只有出示原 GitHub token 的请求才打得开，而 GitHub token 本身比文件里的一切都值钱，所以共享不增加泄露面。token 被直接当 Bearer 用时（PAT，以及默认情况下的 OAuth token），文件里的 Bearer 就是 GitHub token 本身，用由它自己派生的密钥加密；除此之外它不写入任何地方。
+  - 写入：在 `.lock` 上取 `flock` 排他锁，读出、修改、写临时文件、rename；删除也取这把锁。不加锁时，同时写模型目录和刷新凭据会让一方把旧凭据写回去（Fable 5.2 审查发现）。
+  - 收到 401 时（`account.reauth`）同时删掉共享文件，其他实例不会再读到被拒的凭据；读共享条目时 `exchanged` 只会从 false 变成 true，不会把本地已经切到换 token 的账号改回直接用。每个实例在 `maintain` 里删掉 2 小时没写过的文件。
+  - systemd：所有实例 `User=comet`，`DynamicUser` 下同名的单元共用一个动态 uid；`RuntimeDirectory=comet`、`RuntimeDirectoryPreserve=yes`，目录在实例来去时保留。systemd 用 idmapped 挂载，root 看到的属主是 65534，实例里看到的是自己的 uid（实测进入实例命名空间读写正常）。
+  - 实测：swap 后新实例的第一个请求，有共享缓存 3 毫秒，清空后 0.99 秒（换 token 或查 `copilot_internal/user` 加拉模型目录）。
 
 ---
 

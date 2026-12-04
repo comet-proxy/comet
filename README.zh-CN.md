@@ -18,7 +18,8 @@ GitHub Copilot 反向代理：用一个静态二进制，把 Copilot 以 OpenAI�
 - **处理 Copilot 读不了的附件**：Word `.docx` 在 Gemini、chat、messages 三个入口都会转成文本。需开启的：视频抽帧成宫格图；`fileData` 链接自动下载，带 SSRF 防护。
 - **客户端看得懂的超长报错**：Copilot 的超限错误被改写成各协议自己的格式（`context_length_exceeded`、`prompt is too long`、Gemini 的 token 数报错），Codex、Claude Code、gemini-cli 会自动压缩历史，而不是直接失败。
 - **客户端自带 token**：客户端把自己的 GitHub token 当 API key 发来，comet 就用这个账号处理请求。comet 不保存 token，也没有自己的鉴权，由 GitHub 判断 token 是否有效。支持 OAuth（`gho_`、`ghu_`）和细粒度 PAT（`github_pat_`）。
-- **升级不丢请求**：`comet update` 下载并校验新版本，再由 `comet swap` 在两个 systemd 实例之间交接：新实例立刻接新连接，旧实例把在途的流跑完再退出。实测带着一路 40 秒的流和每秒约 20 个请求升级：流完整跑完，没有请求失败，最长等待 46 毫秒；普通重启时新请求要等 12 秒。
+- **两个实例互相保活**：`install.sh --systemd` 在同一个 socket 上同时运行两个实例。一个崩溃或卡死时（卡死由 systemd watchdog 发现，并把它的 goroutine 栈写进日志），另一个照常服务，systemd 再把出问题的那个重启。压测时分别用 `kill -9` 和 `SIGSTOP` 实测：2116 个请求，没有失败。两个实例通过一个 tmpfs 目录共享每个 token 的 Copilot 凭据和模型目录，文件用这个 token 加密。
+- **升级不丢请求**：`comet update` 下载并校验新版本，再由 `comet swap` 用新版本启动另一组实例，旧的那组把在途的流跑完再退出。实测：切换用时 0.6 秒，期间 1009 个请求没有失败；新实例借助共享缓存，第一个请求 3 毫秒就返回（不共享时要 1 秒）。
 - **配置少**：一个监听地址就能跑，每个可选功能都有独立开关。
 
 ## 性能
@@ -39,7 +40,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把 Copilot 以 OpenAI�
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# 可选参数：sh -s -- --version v0.5.0 --dir ~/.local/bin --systemd [--swap]
+# 可选参数：sh -s -- --version v0.7.3 --dir ~/.local/bin --systemd [--single]
 # 也可以从源码装：go install github.com/comet-proxy/comet@latest
 
 comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8787）
@@ -63,38 +64,42 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
 - **凭据**：
   - 客户端把 GitHub token 放在 SDK 放 API key 的位置：`Authorization: Bearer`、`x-api-key` 或 `api-key`，Gemini 路径也可以用 `x-goog-api-key` 或 `?key=`。同时带了几个时，用第一个像 GitHub token 的。
   - 请求里没有 GitHub token 返回 401；GitHub 拒绝 token 或账号没有 Copilot 也返回 401。
-  - `gho_` 和 `ghu_` 会换成 Copilot 短时 token，缓存并在过期前刷新。只有 Copilot 自家应用签发的 token 能换；其他应用的，比如 GitHub CLI 的（`gh auth token`），只要账号有 Copilot，就像 PAT 一样直接当 Bearer 用。`github_pat_` 直接当 Bearer 用。
-  - 新 token 的第一个请求会等 token 交换和模型目录；之后都缓存在内存里，一小时不用就丢弃。token 不落盘，也不进日志。
-  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。只在同一账号上重试三种情况：OAuth 的 401（先重新换 token）、过期的加密推理内容、图片导致的 400。
+  - 所有 token 都先直接用，和 Copilot 自己的 CLI 一样：调 `copilot_internal/user` 确认订阅并取账号的 `endpoints.api`，token 本身当 Bearer。细粒度 PAT（`github_pat_`）和任何应用签发的 OAuth token 都这样用，包括 GitHub CLI 的（`gh auth token`）。
+  - OAuth token（`gho_`、`ghu_`）直接用时如果 Copilot 回 401，就改为换成 Copilot 短时 token，并在过期前刷新。
+  - 新 token 的第一个请求会等凭据和模型目录；之后都缓存在内存里，一小时不用就丢弃。在 systemd 下，各实例还通过 `/run/comet`（tmpfs，`COMET_SHARED_DIR`）共享这些缓存：文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密，没有 token 本身就打不开。token 被直接当 Bearer 用时，文件里也存着它，同样用由它派生的密钥加密；除此之外它不写入任何地方，也不进日志。
+  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。只在同一账号上重试三种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400。
   - 能连上 comet 的人都能用自己的 token 使用它，开了 `COMET_FETCH_URLS` 之类的功能还能让 comet 代为下载链接。只对信任的客户端开放，或者在前面放一个做鉴权的代理。
 - **可观测**：`/healthz` 不需要 token，退出过程中返回 503；`/stats` 和 `/metrics` 不需要 token，也不含账号信息。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
 - **部署**：
-  - `install.sh` 从 GitHub Release 下载对应平台的二进制并校验 SHA256；加 `--systemd` 还会装好 systemd 单元。
+  - `install.sh` 从 GitHub Release 下载对应平台的二进制并校验 SHA256；加 `--systemd` 还会装好并启动 systemd 单元，默认是两个实例。
   - `deploy/` 下提供 socket 激活单元和 Dockerfile。单实例重启时不拒绝连接，但新请求要等旧进程把流跑完（最长 `COMET_DRAIN_TIMEOUT`）；不想等就用下面的双实例。
 
-## 不中断升级
-
-两个实例 `comet@a`、`comet@b`（`deploy/comet@.service`）共用 `comet.socket`，平时只跑一个。先做一次设置：
+## 双实例与不中断升级
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd --swap
-sudo systemctl disable --now comet.service 2>/dev/null
-sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd
 ```
 
-之后升级用下面任意一种：
+这条命令会在 `comet.socket` 上启动 `comet@a` 和 `comet@b`，并设为开机自启。如果已经在跑 `comet.service`，会无缝迁移过去：先启动两个实例，再让原来的单实例排空退出。两个实例从同一个 socket 接连接，内核通常把新连接交给其中一个；它一停止接连接，另一个立刻接手：
+
+- 崩溃或被 OOM 杀掉：systemd 1 秒后重启它，重启次数不设上限。
+- 卡死：comet 只在自检通过时才向 systemd 报告存活（`WatchdogSec=30s`）。卡住的进程会被 `SIGABRT` 杀掉并重启，所有 goroutine 的栈会写进日志。
+
+不想要双实例时，加 `--single` 只装 `comet.service` 一个实例：重启时连接不会被拒绝，但新请求要等旧进程把流跑完（最长 `COMET_DRAIN_TIMEOUT`）。
+
+升级用下面任意一种：
 
 ```sh
-sudo comet update                 # 最新版；指定版本：sudo comet update -version v0.6.0
-curl -fsSL .../install.sh | sh    # 效果相同：检测到 comet@a/b 在跑就会自动切换
+sudo comet update                 # 最新版；指定版本：sudo comet update -version v0.7.3
+curl -fsSL .../install.sh | sh -s -- --systemd    # 效果相同，还会顺带更新单元文件
 ```
 
 两种方式都会下载发布包、校验 SHA-256、替换二进制，然后执行 `comet swap`。自己换了二进制的话，也可以手动执行 `comet swap`，它做两件事：
 
-1. 用新二进制启动空闲的那个实例。systemd 要等它报告就绪才返回；启动失败的话旧实例照常服务。
-2. 不等待地停掉旧实例。旧实例停止接新连接，在 `COMET_DRAIN_IDLE`（15 秒）内给已有长连接上的请求回 `Connection: close`，并让在途的流最多跑 `COMET_DRAIN_TIMEOUT`（10 分钟）。这期间新连接都由新实例处理。
+1. 用新二进制启动另一组实例：`comet@c` 和 `comet@d`，下次换回 `a` 和 `b`。systemd 要等两个都报告就绪才返回；有一个启动失败的话，旧的那组照常服务。
+2. 不等待地停掉旧的那组。它们停止接新连接，在 `COMET_DRAIN_IDLE`（15 秒）内给已有长连接上的请求回 `Connection: close`，并让在途的流最多跑 `COMET_DRAIN_TIMEOUT`（10 分钟）。这期间新连接都由新的一组处理。
 
-在线的实例在 `a` 和 `b` 之间轮换，`systemctl status 'comet@*'` 可以看到当前是哪个。上一次切换的旧实例还在排空时，再次切换会被拒绝。不在 systemd 下（或只有一个实例）时，`comet update` 只替换二进制并提示你重启。
+`systemctl status 'comet@*'` 可以看到当前是哪一组在服务；开机启动的是 `a` 和 `b`。上一次切换的旧实例还在排空时，再次切换会被拒绝。不在 systemd 下时，`comet update` 只替换二进制并提示你重启。
 
 ## 配置
 

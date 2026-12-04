@@ -74,7 +74,7 @@ func TestCapture(t *testing.T) {
 		return reply{status: 400, body: `{"error":{"message":"` + msg + `","type":"invalid_request_error"}}`}
 	}
 	for i := 0; i < 3; i++ {
-		h.f.push("cop-gho_aaa", bad("bad field 1"+strings.Repeat("0", i)))
+		h.f.push("gho_aaa", bad("bad field 1"+strings.Repeat("0", i)))
 		h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"secret prompt"}]}`, nil)
 	}
 	waitFor(t, func() bool { return h.s.stats.capturesSaved.Load() == 2 })
@@ -98,7 +98,7 @@ func TestCapture(t *testing.T) {
 	}
 	// two more kinds of error: the cap of 3 files drops the oldest
 	for _, m := range []string{"other error", "third error"} {
-		h.f.push("cop-gho_aaa", bad(m))
+		h.f.push("gho_aaa", bad(m))
 		h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	}
 	waitFor(t, func() bool { return h.s.stats.capturesSaved.Load() == 4 })
@@ -109,7 +109,7 @@ func TestCapture(t *testing.T) {
 		}
 	}
 	// a rate limit is about the account: not captured
-	h.f.push("cop-gho_aaa", reply{status: 429, body: `{"error":{"message":"slow down"}}`})
+	h.f.push("gho_aaa", reply{status: 429, body: `{"error":{"message":"slow down"}}`})
 	h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	time.Sleep(50 * time.Millisecond)
 	if n := h.s.stats.capturesSaved.Load() + h.s.stats.capturesDropped.Load(); n != 5 {
@@ -122,7 +122,7 @@ func TestCaptureOff(t *testing.T) {
 	if h.s.capture != nil {
 		t.Fatal("capture on by default")
 	}
-	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"x"}}`})
+	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"x"}}`})
 	h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 }
 
@@ -138,7 +138,7 @@ func TestCaptureDirState(t *testing.T) {
 
 func TestAccessLogFinish(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{
 		`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n",
 		`data: {"choices":[{"delta":{},"finish_reason":"length"}]}` + "\n\n",
 		`data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":2}}}` + "\n\ndata: [DONE]\n\n"}})

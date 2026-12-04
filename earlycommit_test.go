@@ -29,7 +29,7 @@ func streamReq(t *testing.T, h *harness, path, body string, hdr map[string]strin
 
 func TestEarlyCommitSuccess(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.EarlyCommit = 50 * time.Millisecond; c.Keepalive = 30 * time.Millisecond })
-	h.f.push("cop-gho_aaa", reply{status: 200, delay: 200 * time.Millisecond, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, delay: 200 * time.Millisecond, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: {\"a\":1}\n\n", "data: [DONE]\n\n"}})
 	resp, body, hdrAfter := streamReq(t, h, "/v1/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
 	if resp.StatusCode != 200 || hdrAfter > 150*time.Millisecond {
@@ -62,7 +62,7 @@ func TestEarlyCommitErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		h := newHarness(t, []string{"gho_aaa"}, func(cf *Config) { cf.EarlyCommit = 30 * time.Millisecond })
-		h.f.push("cop-gho_aaa", reply{status: 400, delay: 100 * time.Millisecond, body: ctxErr})
+		h.f.push("gho_aaa", reply{status: 400, delay: 100 * time.Millisecond, body: ctxErr})
 		resp, body, _ := streamReq(t, h, c.path, c.body, map[string]string{"anthropic-version": "2023-06-01", "x-goog-api-key": "gho_aaa"})
 		if resp.StatusCode != 200 {
 			t.Fatalf("%s: status %d", c.path, resp.StatusCode)
@@ -78,8 +78,8 @@ func TestEarlyCommitErrors(t *testing.T) {
 // After a commit the request can still be retried: nothing was sent yet.
 func TestEarlyCommitRetry(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.EarlyCommit = 30 * time.Millisecond })
-	h.f.push("cop-gho_aaa", reply{status: 401, delay: 80 * time.Millisecond, body: `{"error":{"message":"expired"}}`},
-		reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{"data: {\"ok\":1}\n\n"}})
+	h.f.push("gho_aaa", reply{status: 401, delay: 80 * time.Millisecond, body: `{"error":{"message":"expired"}}`})
+	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{"data: {\"ok\":1}\n\n"}})
 	resp, body, _ := streamReq(t, h, "/v1/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
 	if resp.StatusCode != 200 || !strings.Contains(body, `{"ok":1}`) || strings.Contains(body, "error") || len(h.f.requests("/chat/completions")) != 2 {
 		t.Fatalf("%d %q", resp.StatusCode, body)

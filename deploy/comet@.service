@@ -3,10 +3,14 @@ Description=comet - GitHub Copilot reverse proxy (instance %i)
 Documentation=https://github.com/comet-proxy/comet
 Requires=comet.socket
 After=network-online.target comet.socket
-# Two instances, comet@a and comet@b, share comet.socket for zero-downtime
-# upgrades: install the new binary, then run `comet swap` (or rerun
-# install.sh, which does it). The socket needs Service=comet@a.service, which
-# install.sh --swap sets in /etc/systemd/system/comet.socket.d/instances.conf.
+# Two instances, comet@a and comet@b, run at once on comet.socket: the kernel
+# spreads connections over both, so one that crashes or hangs (see WatchdogSec)
+# is restarted while the other serves. Upgrades start the other pair, comet@c
+# and comet@d, on the new binary and let the old pair drain: `comet swap`, run
+# by `comet update` and install.sh. The socket needs Service=comet@a.service,
+# which install.sh sets in /etc/systemd/system/comet.socket.d/instances.conf.
+# Never give up restarting.
+StartLimitIntervalSec=0
 
 [Service]
 # comet reports READY=1 once it serves, and STOPPING=1 when it drains
@@ -22,11 +26,23 @@ Environment=COMET_DRAIN_IDLE=15s
 Environment=COMET_DRAIN_TIMEOUT=10m
 EnvironmentFile=-/etc/comet/comet.env
 Environment=GOMEMLIMIT=384MiB
+# one user for every instance, so they share /run/comet
 DynamicUser=yes
-# writable /var/lib/comet/<instance>; a relative COMET_CAPTURE_DIR lands here
-StateDirectory=comet/%i
+User=comet
+# writable /var/lib/comet-<instance>; a relative COMET_CAPTURE_DIR lands here.
+# Not comet/<instance>: that would clash with comet.service's /var/lib/comet
+StateDirectory=comet-%i
+# Copilot credentials and model lists the instances share, sealed per GitHub
+# token (sharedcache.go); tmpfs, kept while instances come and go
+RuntimeDirectory=comet
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=COMET_SHARED_DIR=/run/comet
 Restart=always
 RestartSec=1
+# comet pings only while a self-check passes; a hung process is killed (with
+# a goroutine dump in the journal) and restarted
+WatchdogSec=30s
 TimeoutStopSec=11min
 MemoryMax=512M
 LimitNOFILE=65536

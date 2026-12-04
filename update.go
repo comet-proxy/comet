@@ -1,7 +1,7 @@
 package main
 
 // comet update: replace this binary with a release from GitHub, then put it in
-// service without dropping a request when comet@a / comet@b run (comet swap).
+// service without dropping a request when comet@ instances run (comet swap).
 //
 // It does what install.sh does: resolve the tag (latest by default), download
 // comet_<tag>_<os>_<arch>.tar.gz and SHA256SUMS, check the checksum, and
@@ -114,17 +114,17 @@ func runUpdate(args []string) error {
 	case swapAvailable():
 		return runSwap(nil)
 	default:
-		fmt.Println("restart comet to use it (with comet@a / comet@b, `comet swap` restarts without dropping requests)")
+		fmt.Println("restart comet to use it (with the comet@ instances, `comet swap` restarts without dropping requests)")
 	}
 	return nil
 }
 
-// swapAvailable reports whether comet@a or comet@b is running.
+// swapAvailable reports whether comet@ instances are running.
 func swapAvailable() bool {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return false
 	}
-	return unitState("comet@a.service") == "active" || unitState("comet@b.service") == "active"
+	return len(runningInstances("comet")) > 0
 }
 
 func download(hc *http.Client, url string) ([]byte, error) {

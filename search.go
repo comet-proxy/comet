@@ -105,8 +105,7 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		cancel()
-		if resp.StatusCode == 401 && a.kind == credOAuth && !reauthed {
-			a.dropCred()
+		if resp.StatusCode == 401 && !reauthed && a.reauth(s.gh) {
 			continue
 		}
 		return nil, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(b), 200))

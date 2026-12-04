@@ -606,7 +606,7 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 	turn1 := `{"contents":[{"role":"user","parts":[{"text":"weather?"}]}],"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}`
 	sse := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"OPQ1\",\"tool_calls\":[{\"index\":0,\"id\":\"call_up\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"c\\\":\\\"a\\\"}\"}}]}}]}\n\n" +
 		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{sse}})
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{sse}})
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent?alt=sse", turn1, nil)
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("%d %s", resp.StatusCode, out)
@@ -625,7 +625,7 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 	turn2 := `{"contents":[{"role":"user","parts":[{"text":"weather?"}]},{"role":"model","parts":[` + string(callJSON) + `]},` +
 		`{"role":"user","parts":[{"functionResponse":{"id":"call_up","name":"get","response":{"output":"sunny"}}}]}],` +
 		`"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}`
-	h.f.push("cop-gho_aaa", reply{status: 200, body: `{"id":"c2","choices":[{"finish_reason":"stop","message":{"content":"Sunny."}}],"usage":{"prompt_tokens":20,"completion_tokens":2}}`})
+	h.f.push("gho_aaa", reply{status: 200, body: `{"id":"c2","choices":[{"finish_reason":"stop","message":{"content":"Sunny."}}],"usage":{"prompt_tokens":20,"completion_tokens":2}}`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", turn2, nil)
 	if resp.StatusCode != 200 || !strings.Contains(out, `"text":"Sunny."`) || resp.Header.Get("Content-Length") == "" {
 		t.Fatalf("%d %s", resp.StatusCode, out)
@@ -646,17 +646,17 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 func TestGeminiErrors(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
-	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"bad schema","code":"invalid"}}`})
+	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"bad schema","code":"invalid"}}`})
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, `"status":"INVALID_ARGUMENT"`) || !strings.Contains(out, "bad schema") {
 		t.Fatalf("%d %s", resp.StatusCode, out)
 	}
-	h.f.push("cop-gho_aaa", reply{status: 402, body: `quota`})
+	h.f.push("gho_aaa", reply{status: 402, body: `quota`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 429 || !strings.Contains(out, "RESOURCE_EXHAUSTED") {
 		t.Fatalf("402: %d %s", resp.StatusCode, out)
 	}
-	h.f.push("cop-gho_aaa", reply{status: 429, body: `{"error":{"message":"slow down"}}`})
+	h.f.push("gho_aaa", reply{status: 429, body: `{"error":{"message":"slow down"}}`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 429 || !strings.Contains(out, "slow down") {
 		t.Fatalf("429: %d %s", resp.StatusCode, out)
@@ -725,14 +725,14 @@ func TestGeminiAuthModelsCount(t *testing.T) {
 
 func TestGeminiStreamArrayAndKeepalive(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.Keepalive = 40 * 1e6 })
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n", "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n"}, gap: 150 * 1e6})
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent", `{"contents":[{"parts":[{"text":"x"}]}]}`, nil)
 	var arr []map[string]any
 	if resp.StatusCode != 200 || json.Unmarshal([]byte(out), &arr) != nil || len(arr) != 2 {
 		t.Fatalf("array stream: %q", out)
 	}
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n", "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n"}, gap: 150 * 1e6})
 	_, out = gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent?alt=sse", `{"contents":[{"parts":[{"text":"x"}]}]}`, nil)
 	if strings.Contains(out, ": ping") || strings.Count(out, `"text":""`) < 2 {

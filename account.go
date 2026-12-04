@@ -20,7 +20,7 @@ import (
 type credKind uint8
 
 const (
-	credOAuth credKind = iota // gho_ / ghu_: exchanged for a short-lived Copilot token
+	credOAuth credKind = iota // gho_ / ghu_: used as Bearer; exchanged for a Copilot token when that is refused
 	credPAT                   // github_pat_: used directly as Bearer
 )
 
@@ -45,9 +45,9 @@ type account struct {
 	kind credKind
 	gh   string // never logged
 
-	exch   sync.Mutex
-	cred   atomic.Pointer[upstreamCred]
-	direct atomic.Bool // OAuth token the exchange refuses (e.g. GitHub CLI's): used as Bearer like a PAT
+	exch      sync.Mutex
+	cred      atomic.Pointer[upstreamCred]
+	exchanged atomic.Bool // OAuth token Copilot refused as Bearer: exchanged for a short-lived Copilot token
 
 	lastUsed atomic.Int64
 	inflight atomic.Int32
@@ -67,6 +67,7 @@ func (a *account) dropCred() { a.cred.Store(nil) }
 // githubClient talks to api.github.com / github.com.
 type githubClient struct {
 	hc      *http.Client
+	shared  *sharedCache // nil: nothing shared
 	apiBase string
 	cfg     *Config
 	now     func() time.Time
@@ -96,12 +97,7 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "token "+gh)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Editor-Version", ghEditorVersion)
-	req.Header.Set("Editor-Plugin-Version", ghPluginVersion)
-	req.Header.Set("User-Agent", ghUserAgent)
-	req.Header.Set("X-GitHub-Api-Version", ghAPIVersion)
+	setGitHubHeaders(req.Header, gh)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return err
@@ -121,6 +117,16 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 		return fmt.Errorf("%s: unexpected response (%d bytes): %v", path, len(body), err)
 	}
 	return nil
+}
+
+// setGitHubHeaders identifies requests to api.github.com as Copilot's.
+func setGitHubHeaders(h http.Header, gh string) {
+	h.Set("Authorization", "token "+gh)
+	h.Set("Accept", "application/json")
+	h.Set("Editor-Version", ghEditorVersion)
+	h.Set("Editor-Plugin-Version", ghPluginVersion)
+	h.Set("User-Agent", ghUserAgent)
+	h.Set("X-GitHub-Api-Version", ghAPIVersion)
 }
 
 func (c *githubClient) exchangeToken(ctx context.Context, gh string) (tokenResp, error) {
@@ -165,7 +171,9 @@ func (c *githubClient) pickAPIBase(a *account, got string) string {
 }
 
 // credential returns a usable credential, exchanging (single-flight) when the
-// cached one is missing, due for refresh, or force is set.
+// cached one is missing, due for refresh, or force is set. Another instance's
+// credential in the shared cache is used when still fresh (not with force:
+// that follows a 401 on it).
 func (a *account) credential(ctx context.Context, c *githubClient, force bool) (*upstreamCred, error) {
 	now := c.now()
 	if cr := a.cred.Load(); cr != nil && !force && now.Before(cr.refreshAt) {
@@ -181,48 +189,97 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 		return cr, nil
 	}
 	now = c.now()
-	direct := func() (*upstreamCred, error) {
-		ur, err := c.userInfo(ctx, a.gh)
-		if err != nil {
-			return nil, err
+	if !force {
+		if e, ok := c.shared.load(a.gh); ok && e.Bearer != "" && now.Before(time.Unix(0, e.RefreshAt)) {
+			cr := &upstreamCred{bearer: e.Bearer, apiBase: c.pickAPIBase(a, e.APIBase), refreshAt: time.Unix(0, e.RefreshAt)}
+			if e.Exchanged {
+				a.exchanged.Store(true) // never back to direct from here: reauth decided that
+			}
+			a.cred.Store(cr)
+			return cr, nil
 		}
-		return &upstreamCred{bearer: a.gh, apiBase: c.pickAPIBase(a, ur.Endpoints.API), refreshAt: now.Add(time.Hour)}, nil
 	}
-	var cr *upstreamCred
-	if a.kind == credPAT || a.direct.Load() {
-		var err error
-		if cr, err = direct(); err != nil {
-			return nil, err
-		}
-	} else {
-		tr, err := c.exchangeToken(ctx, a.gh)
+	cr, exchanged, err := a.fetchCredential(ctx, c, now)
+	if err != nil {
 		if errors.Is(err, errCredRejected) {
-			// The exchange only takes tokens of Copilot's own OAuth apps; others
-			// (the GitHub CLI's, for one) work as Bearer when the account has Copilot.
-			if cr, derr := direct(); derr == nil {
-				a.direct.Store(true)
-				logEvent("token exchange refused, using the token directly", "acct", a.id)
-				a.cred.Store(cr)
-				return cr, nil
-			}
-			return nil, err
+			c.shared.remove(a.gh)
 		}
-		if err != nil {
-			return nil, err
-		}
-		refresh := now.Add(25 * time.Minute)
-		if tr.RefreshIn > 0 {
-			refresh = now.Add(time.Duration(tr.RefreshIn) * time.Second)
-		}
-		if tr.ExpiresAt > 0 {
-			if exp := time.Unix(tr.ExpiresAt, 0).Add(-5 * time.Minute); exp.Before(refresh) {
-				refresh = exp
-			}
-		}
-		cr = &upstreamCred{bearer: tr.Token, apiBase: c.pickAPIBase(a, tr.Endpoints.API), refreshAt: refresh}
+		return nil, err
 	}
+	a.exchanged.Store(exchanged)
+	c.shared.update(a.gh, func(e *sharedEntry) {
+		e.Bearer, e.APIBase, e.RefreshAt, e.Exchanged = cr.bearer, cr.apiBase, cr.refreshAt.UnixNano(), exchanged
+	})
 	a.cred.Store(cr)
 	return cr, nil
+}
+
+// fetchCredential asks GitHub for a credential and reports whether it came
+// from the token exchange. Every token is first used as is, as Copilot's own
+// CLI does: copilot_internal/user confirms the subscription and names
+// endpoints.api. An OAuth token Copilot then refuses (401, see reauth) is
+// exchanged for a short-lived Copilot token instead; one the exchange refuses
+// (the GitHub CLI's) goes back to direct use.
+func (a *account) fetchCredential(ctx context.Context, c *githubClient, now time.Time) (*upstreamCred, bool, error) {
+	direct := func() (*upstreamCred, bool, error) {
+		ur, err := c.userInfo(ctx, a.gh)
+		if err != nil {
+			return nil, false, err
+		}
+		return &upstreamCred{bearer: a.gh, apiBase: c.pickAPIBase(a, ur.Endpoints.API), refreshAt: now.Add(time.Hour)}, false, nil
+	}
+	if a.kind == credPAT {
+		return direct()
+	}
+	triedDirect := false
+	if !a.exchanged.Load() {
+		cr, _, err := direct()
+		if err == nil || !errors.Is(err, errCredRejected) {
+			return cr, false, err
+		}
+		triedDirect = true // not taken directly: try the exchange
+	}
+	tr, err := c.exchangeToken(ctx, a.gh)
+	if errors.Is(err, errCredRejected) {
+		if triedDirect {
+			return nil, false, err // refused both ways
+		}
+		return direct()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	refresh := now.Add(25 * time.Minute)
+	if tr.RefreshIn > 0 {
+		refresh = now.Add(time.Duration(tr.RefreshIn) * time.Second)
+	}
+	if tr.ExpiresAt > 0 {
+		if exp := time.Unix(tr.ExpiresAt, 0).Add(-5 * time.Minute); exp.Before(refresh) {
+			refresh = exp
+		}
+	}
+	return &upstreamCred{bearer: tr.Token, apiBase: c.pickAPIBase(a, tr.Endpoints.API), refreshAt: refresh}, true, nil
+}
+
+// reauth handles a 401 from Copilot: it drops the credential, here and in
+// the shared cache, and reports whether one retry may help. An OAuth token
+// used directly switches to the exchange; an exchanged Copilot token may just
+// have expired. Call it once per request: a second 401 only needs dropCred.
+// It waits for a credential fetch in flight, so that fetch cannot store a
+// direct credential after the switch.
+func (a *account) reauth(c *githubClient) bool {
+	a.exch.Lock()
+	defer a.exch.Unlock()
+	a.dropCred()
+	c.shared.remove(a.gh)
+	if a.kind != credOAuth {
+		return false
+	}
+	if !a.exchanged.Load() {
+		logEvent("Copilot refused the token as Bearer, exchanging it", "acct", a.id)
+		a.exchanged.Store(true)
+	}
+	return true
 }
 
 func clip(b []byte, n int) string {

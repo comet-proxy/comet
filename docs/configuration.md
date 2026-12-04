@@ -45,7 +45,8 @@ features that are on.
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_CAPTURE_DIR` | – (off) | save the body of requests Copilot rejects with a 4xx (not 401/402/403/429) as JSON files here, to replay failures. A relative path is resolved against systemd's `$STATE_DIRECTORY`, so `captures` lands in `/var/lib/comet/captures` (`/var/lib/comet/<instance>/captures` for `comet@`) |
+| `COMET_CAPTURE_DIR` | – (off) | save the body of requests Copilot rejects with a 4xx (not 401/402/403/429) as JSON files here, to replay failures. A relative path is resolved against systemd's `$STATE_DIRECTORY`, so `captures` lands in `/var/lib/comet/captures` (`/var/lib/comet-<instance>/captures` for `comet@`; before v0.7.3 it was `/var/lib/comet/<instance>/captures`, which is left in place) |
+| `COMET_SHARED_DIR` | – (off; `/run/comet` in the systemd units) | directory where instances share each token's Copilot credential and model list, so a new or restarted instance does not fetch them again. Each file is named by a hash of the GitHub token and sealed (AES-256-GCM) with a key derived from it; entries no instance has rewritten for 2 h are deleted (refreshes rewrite the ones in use). Put it on tmpfs, readable only by comet's user |
 | `COMET_CAPTURE_PER_HOUR` | `2` | files per hour per kind of failure (upstream model, status, error message with numbers masked) |
 | `COMET_CAPTURE_MAX_FILES` | `200` | the oldest files are deleted beyond this |
 | `COMET_CAPTURE_MAX_SIZE` | `256MiB` | and beyond this total size |

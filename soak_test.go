@@ -36,7 +36,7 @@ func TestSoak(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for time.Now().Before(stop) {
-				for _, tk := range []string{"cop-gho_a", "cop-gho_b", "cop-gho_c"} {
+				for _, tk := range []string{"gho_a", "gho_b", "gho_c"} {
 					h.f.push(tk, reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: chunks, gap: 100 * time.Millisecond})
 				}
 				req, _ := http.NewRequest("POST", h.srv.URL+"/chat/completions", strings.NewReader(`{"model":"chat-m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))

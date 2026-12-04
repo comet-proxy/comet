@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +36,7 @@ func TestChatStreamPassthroughAndHeaders(t *testing.T) {
 	}
 	hd := r.header
 	checks := map[string]string{
-		"Authorization":          "Bearer cop-gho_aaa",
+		"Authorization":          "Bearer gho_aaa",
 		"Copilot-Integration-Id": "copilot-developer-cli",
 		"Openai-Intent":          "conversation-agent",
 		"X-Initiator":            "user",
@@ -114,7 +116,7 @@ func TestProtocolMismatch(t *testing.T) {
 
 func TestUpstream429Forwarded(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":"rl"}`})
+	h.f.push("gho_aaa", reply{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":"rl"}`})
 	body := `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`
 	resp, out := h.do(t, "/chat/completions", body, nil)
 	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "120" || out != `{"error":"rl"}` {
@@ -131,7 +133,7 @@ func TestUpstream429Forwarded(t *testing.T) {
 
 func TestBadRequestNotRetried(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"bad"}}`})
+	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"bad"}}`})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	if resp.StatusCode != 400 || out != `{"error":{"message":"bad"}}` {
 		t.Fatalf("got %d %s", resp.StatusCode, out)
@@ -143,7 +145,7 @@ func TestBadRequestNotRetried(t *testing.T) {
 
 func TestQuota402Forwarded(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 402, body: `{"error":"quota"}`})
+	h.f.push("gho_aaa", reply{status: 402, body: `{"error":"quota"}`})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	if resp.StatusCode != 402 || out != `{"error":"quota"}` {
 		t.Fatalf("got %d %s", resp.StatusCode, out)
@@ -153,15 +155,29 @@ func TestQuota402Forwarded(t *testing.T) {
 	}
 }
 
-func TestOAuth401Reexchanges(t *testing.T) {
+// An OAuth token is used as is first; when Copilot refuses it the token is
+// exchanged, and an exchanged token that gets a 401 is exchanged again.
+func TestOAuth401SwitchesToExchange(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 401, body: `unauthorized`})
-	resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status %d", resp.StatusCode)
+	h.f.push("gho_aaa", reply{status: 401, body: `unauthorized`})
+	auths := func() string {
+		var got []string
+		for _, r := range h.f.requests("/chat/completions") {
+			got = append(got, strings.TrimPrefix(r.header.Get("Authorization"), "Bearer "))
+		}
+		return strings.Join(got, ",")
 	}
-	if n := h.f.exchanges.Load(); n != 2 {
-		t.Fatalf("exchanges = %d, want 2", n)
+	for range 2 {
+		if resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil); resp.StatusCode != 200 {
+			t.Fatalf("status %d %s", resp.StatusCode, out)
+		}
+	}
+	if got := auths(); got != "gho_aaa,cop-gho_aaa,cop-gho_aaa" || h.f.exchanges.Load() != 1 {
+		t.Fatalf("bearers %s, exchanges %d", got, h.f.exchanges.Load())
+	}
+	h.f.push("cop-gho_aaa", reply{status: 401, body: `expired`})
+	if resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil); resp.StatusCode != 200 || h.f.exchanges.Load() != 2 {
+		t.Fatalf("status %d, exchanges %d", resp.StatusCode, h.f.exchanges.Load())
 	}
 }
 
@@ -204,8 +220,9 @@ func TestRejectedTokenIs401(t *testing.T) {
 	}
 }
 
-// The GitHub CLI's gho_ token is refused by the exchange but works as Bearer.
-func TestExchangeRefusedUsesTokenDirectly(t *testing.T) {
+// The GitHub CLI's gho_ token is refused by the exchange but works as Bearer:
+// it is never exchanged.
+func TestGitHubCLITokenUsedDirectly(t *testing.T) {
 	h := newHarness(t, []string{"gho_cli"}, nil)
 	h.f.noExch["gho_cli"] = true
 	for range 2 {
@@ -218,8 +235,8 @@ func TestExchangeRefusedUsesTokenDirectly(t *testing.T) {
 	if len(reqs) != 2 || reqs[1].header.Get("Authorization") != "Bearer gho_cli" {
 		t.Fatalf("upstream requests %d, auth %q", len(reqs), reqs[len(reqs)-1].header.Get("Authorization"))
 	}
-	if n := h.f.exchanges.Load(); n != 1 {
-		t.Fatalf("exchanges = %d, want 1 (then direct)", n)
+	if n, u := h.f.exchanges.Load(), h.f.userCalls.Load(); n != 0 || u != 1 {
+		t.Fatalf("exchanges = %d, user calls = %d; want 0 and 1", n, u)
 	}
 }
 
@@ -236,11 +253,11 @@ func TestEachClientUsesOwnToken(t *testing.T) {
 	for _, r := range reqs {
 		got = append(got, r.header.Get("Authorization"))
 	}
-	if strings.Join(got, ",") != "Bearer cop-gho_aaa,Bearer cop-ghu_bbb,Bearer cop-gho_aaa" {
+	if strings.Join(got, ",") != "Bearer gho_aaa,Bearer ghu_bbb,Bearer gho_aaa" {
 		t.Fatalf("upstream credentials %v", got)
 	}
-	if n := h.f.exchanges.Load(); n != 2 {
-		t.Fatalf("exchanges = %d, want 2 (one per token, then cached)", n)
+	if n, u := h.f.exchanges.Load(), h.f.userCalls.Load(); n != 0 || u != 2 {
+		t.Fatalf("exchanges = %d, user calls = %d; want 0 and 2 (one per token, then cached)", n, u)
 	}
 }
 
@@ -301,7 +318,7 @@ func TestModelsEndpoint(t *testing.T) {
 
 func TestStaleReasoningRetried(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 401, body: `{"error":{"message":"encrypted content does not belong to this connection"}}`})
+	h.f.push("gho_aaa", reply{status: 401, body: `{"error":{"message":"encrypted content does not belong to this connection"}}`})
 	body := `{"model":"gpt-x","prompt_cache_key":"k","input":[{"role":"user","content":"hi"},{"type":"reasoning","id":"r1","encrypted_content":"AAAA","summary":[]}]}`
 	resp, out := h.do(t, "/v1/responses", body, map[string]string{"X-Session-Id": "s"})
 	if resp.StatusCode != 200 {
@@ -332,7 +349,7 @@ func TestResponsesCacheKeyInjected(t *testing.T) {
 func TestResponsesCompactForwarded(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	body := `{"model":"gpt-x","input":[{"role":"user","content":"hi"}]}`
-	h.f.push("cop-gho_aaa", reply{status: 404, body: "404 page not found"})
+	h.f.push("gho_aaa", reply{status: 404, body: "404 page not found"})
 	resp, out := h.do(t, "/v1/responses/compact", body, nil)
 	if resp.StatusCode != 404 || !strings.Contains(out, "404 page not found") {
 		t.Fatalf("upstream 404 must pass through: %d %s", resp.StatusCode, out)
@@ -351,7 +368,7 @@ func TestResponsesCompactForwarded(t *testing.T) {
 
 func TestKeepalivePing(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.Keepalive = 40 * time.Millisecond })
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: 1\n\n", "data: 2\n\n"}, gap: 150 * time.Millisecond})
 	_, out := h.do(t, "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
 	if !strings.HasPrefix(out, "data: 1\n\n: ping\n\n") || !strings.HasSuffix(out, "data: 2\n\n") {
@@ -361,7 +378,7 @@ func TestKeepalivePing(t *testing.T) {
 
 func TestIdleTimeout(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.IdleTimeout = 60 * time.Millisecond })
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: 1\n\n", "data: 2\n\n"}, gap: 400 * time.Millisecond})
 	start := time.Now()
 	_, out := h.do(t, "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
@@ -372,7 +389,7 @@ func TestIdleTimeout(t *testing.T) {
 
 func TestClientCancelStopsUpstream(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: 1\n\n", "data: 2\n\n", "data: 3\n\n"}, gap: 200 * time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "POST", h.srv.URL+"/chat/completions", strings.NewReader(`{"model":"chat-m","stream":true,"messages":[]}`))
@@ -431,7 +448,7 @@ func TestBudgetReleased(t *testing.T) {
 func TestNoTokenLeakInLogsOrStats(t *testing.T) {
 	h := newHarness(t, []string{"gho_secretAAAA", "github_pat_secretBBBB"}, nil)
 	h.f.rejected["github_pat_secretBBBB"] = true
-	h.f.push("cop-gho_secretAAAA", reply{status: 500, body: "boom"})
+	h.f.push("gho_secretAAAA", reply{status: 500, body: "boom"})
 	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"Authorization": "Bearer github_pat_secretBBBB"})
 	resp, _ := http.Get(h.srv.URL + "/stats")
@@ -470,7 +487,7 @@ func TestClientAccountCache(t *testing.T) {
 func TestChatChoicesMerged(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	split := `{"choices":[{"finish_reason":"tool_calls","message":{"content":"ok","role":"assistant"}},{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`
-	h.f.push("cop-gho_aaa", reply{status: 200, body: split}, reply{status: 200, body: split})
+	h.f.push("gho_aaa", reply{status: 200, body: split}, reply{status: 200, body: split})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	if resp.StatusCode != 200 || strings.Count(out, `"message"`) != 1 || !strings.Contains(out, `"tool_calls":[{"id":"t1"`) || resp.ContentLength != int64(len(out)) {
 		t.Fatalf("not merged (%d, length %d): %s", resp.StatusCode, resp.ContentLength, out)
@@ -478,5 +495,116 @@ func TestChatChoicesMerged(t *testing.T) {
 	_, out = h.do(t, "/chat/completions", `{"model":"chat-m","messages":[],"n":2}`, nil)
 	if out != split {
 		t.Fatalf("n=2 answer changed: %s", out)
+	}
+}
+
+// A second instance on the same shared directory starts warm: it neither
+// asks GitHub for a credential nor fetches the model list. Files hold no
+// plaintext token, and a credential Copilot rejects is removed.
+func TestSharedCacheAcrossInstances(t *testing.T) {
+	dir := t.TempDir()
+	shared := func(c *Config) { c.SharedDir = dir }
+	h1 := newHarness(t, []string{"gho_shared"}, shared)
+	if resp, out := h1.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil); resp.StatusCode != 200 {
+		t.Fatalf("first instance: %d %s", resp.StatusCode, out)
+	}
+	h2 := newHarness(t, []string{"gho_shared"}, shared)
+	if resp, out := h2.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil); resp.StatusCode != 200 {
+		t.Fatalf("second instance: %d %s", resp.StatusCode, out)
+	}
+	if u, m, e := h2.f.userCalls.Load(), h2.f.modelGets.Load(), h2.f.exchanges.Load(); u+m+e != 0 {
+		t.Fatalf("second instance asked upstream: user %d, models %d, exchanges %d", u, m, e)
+	}
+	acct := func() []os.DirEntry {
+		var out []os.DirEntry
+		all, _ := os.ReadDir(dir)
+		for _, d := range all {
+			if strings.HasSuffix(d.Name(), ".acct") {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	ents := acct()
+	if len(ents) != 1 {
+		t.Fatalf("%d entries in the shared dir", len(ents))
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, ents[0].Name()))
+	if bytes.Contains(b, []byte("gho_shared")) || bytes.Contains(b, []byte("chat-m")) || strings.Contains(ents[0].Name(), "gho_") {
+		t.Fatal("shared file is not sealed")
+	}
+	// another token cannot open it
+	if _, ok := (&sharedCache{dir: dir}).load("gho_other"); ok {
+		t.Fatal("opened with another token")
+	}
+	h2.s.gh.shared.remove("gho_shared")
+	if len(acct()) != 0 {
+		t.Fatal("not removed")
+	}
+}
+
+func TestCopilotUserPassthrough(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	h.f.rejected["gho_bad"] = true
+	get := func(path, auth string) (int, string) {
+		req, _ := http.NewRequest(http.MethodGet, h.srv.URL+path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	for _, c := range []struct{ path, auth string }{
+		{"/copilot_internal/user", "token gho_aaa"},
+		{"/v1/copilot_internal/user", "Bearer gho_aaa"},
+	} {
+		if st, body := get(c.path, c.auth); st != 200 || !strings.Contains(body, `"copilot_plan":"individual"`) {
+			t.Fatalf("%s %s: %d %s", c.path, c.auth, st, body)
+		}
+	}
+	for range 2 { // the second one is answered without asking GitHub
+		if st, _ := get("/copilot_internal/user", "token gho_bad"); st != 401 {
+			t.Fatalf("GitHub's 401 not passed through: %d", st)
+		}
+	}
+	if st, _ := get("/copilot_internal/user", ""); st != 401 {
+		t.Fatalf("no token: %d", st)
+	}
+	if n := h.f.userCalls.Load(); n != 3 {
+		t.Fatalf("user calls %d, want 3", n)
+	}
+}
+
+// A token Copilot takes only through the exchange still gets its model list,
+// and the refused credential leaves the shared cache.
+func TestModels401SwitchesToExchange(t *testing.T) {
+	dir := t.TempDir()
+	h := newHarness(t, []string{"gho_vsc"}, func(c *Config) { c.SharedDir = dir })
+	h.f.noDirect["gho_vsc"] = true
+	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer gho_vsc")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(b), `"chat-m"`) || h.f.exchanges.Load() != 1 {
+		t.Fatalf("%d, exchanges %d: %s", resp.StatusCode, h.f.exchanges.Load(), b)
+	}
+	e, ok := h.s.gh.shared.load("gho_vsc")
+	if !ok || e.Bearer != "cop-gho_vsc" || !e.Exchanged {
+		t.Fatalf("shared entry %+v", e)
+	}
+	// a later 401 on the exchanged credential drops the shared copy too
+	ca := h.s.clients.get("gho_vsc")
+	ca.a.reauth(h.s.gh)
+	if _, ok := h.s.gh.shared.load("gho_vsc"); ok {
+		t.Fatal("refused credential kept in the shared cache")
 	}
 }

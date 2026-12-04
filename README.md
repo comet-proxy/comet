@@ -41,11 +41,17 @@ GitHub token, and comet uses that token's Copilot subscription.
   API key, and comet uses that account for the request. comet stores no tokens and
   has no authentication of its own: GitHub decides. OAuth (`gho_`, `ghu_`) and
   fine-grained PAT (`github_pat_`) tokens both work.
+- **Two instances that keep each other up.** `install.sh --systemd` runs two
+  instances on one socket. When one crashes or hangs (a systemd watchdog catches
+  a stuck process and dumps its goroutines), the other keeps serving while
+  systemd restarts it. Measured under load with `kill -9` and with `SIGSTOP`:
+  2116 requests, none failed. The instances share each token's Copilot
+  credential and model list through a tmpfs directory, sealed with that token.
 - **Upgrades that drop nothing.** `comet update` downloads and verifies a release,
-  then `comet swap` hands over between two systemd instances: the new one serves
-  new connections at once, the old one finishes its streams. Measured with a 40 s
-  stream and about 20 requests per second: the stream completed, no request failed,
-  the longest wait was 46 ms. A plain restart made new requests wait 12 s.
+  then `comet swap` starts a new pair of instances on it and lets the old pair
+  finish its streams. Measured: the swap took 0.6 s, 1009 requests during it,
+  none failed, and the new instances answered their first request in 3 ms from
+  the shared cache (1 s without it).
 - **Little to configure.** A listen address is enough. Every optional
   feature has its own switch; see [docs/configuration.md](docs/configuration.md).
 
@@ -67,7 +73,7 @@ Run them yourself with `go test -run '^$' -bench . ./...` and `scripts/soak.sh`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# options: sh -s -- --version v0.5.0 --dir ~/.local/bin --systemd [--swap]
+# options: sh -s -- --version v0.7.3 --dir ~/.local/bin --systemd [--single]
 # or from source: go install github.com/comet-proxy/comet@latest
 
 comet                # listens on 127.0.0.1:8787 (COMET_LISTEN=0.0.0.0:8787 for all interfaces)
@@ -97,6 +103,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_AUTH_TOKEN=gho_xxx
 | `POST /v1beta/models/{m}:streamGenerateContent` | `/chat/completions` | `?alt=sse` or the JSON-array stream |
 | `POST /v1beta/models/{m}:countTokens` | — | local estimate |
 | `GET /v1beta/models[/{m}]` | — | Gemini-shaped list of chat-capable models |
+| `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | the token's plan, quotas and endpoints, as GitHub answers; `Authorization: token …` also accepted |
 | `GET /healthz` | — | no token; 200, or 503 while shutting down |
 | `POST /v1/alpha/search` | `/responses` + `web_search` | Codex web search; only with `COMET_WEB_SEARCH=1` |
 | `GET /stats`, `GET /metrics` | — | JSON / Prometheus text; no token, no per-account data |
@@ -133,22 +140,29 @@ that looks like a GitHub token. comet has no keys of its own and checks nothing
 itself:
 
 - no GitHub token in the request: 401;
-- `gho_` / `ghu_` (OAuth tokens of a Copilot client): exchanged for a short-lived
-  Copilot token, which is cached and renewed before it expires. The exchange only
-  takes tokens of Copilot's own apps; others, such as the GitHub CLI's
-  (`gh auth token`), are used directly like a PAT when the account has Copilot;
-- `github_pat_` (fine-grained PAT): cannot be exchanged, so comet uses it directly
-  as the bearer against the account's own `endpoints.api`;
+- every token is first used as is, the way Copilot's own CLI does:
+  `copilot_internal/user` confirms the subscription and names the account's
+  `endpoints.api`, and the token is the bearer. This covers fine-grained PATs
+  (`github_pat_`) and OAuth tokens from any app, the GitHub CLI's
+  (`gh auth token`) included;
+- an OAuth token (`gho_`, `ghu_`) that Copilot refuses as a bearer (401) is
+  exchanged for a short-lived Copilot token instead, which is renewed before it
+  expires;
 - a token GitHub refuses, or an account without Copilot: 401.
 
-The first request with a new token waits for the exchange and the account's model
-list. After that both are cached in memory, and dropped after an hour without
-use. Tokens are never written to disk or to logs.
+The first request with a new token waits for its credential and the account's
+model list. After that both are cached in memory, and dropped after an hour
+without use. Under systemd the instances also share them in `/run/comet`
+(tmpfs; `COMET_SHARED_DIR`), each file named by a hash of the GitHub token and
+sealed with a key derived from it, so it is useless without the token itself.
+When the token is the bearer, it is in there too, sealed with a key derived from
+itself; it is written nowhere else, and never logged.
 
 Each request goes to its own token's account only, so there is no failover.
 Copilot's errors (402 quota, 429 with `Retry-After`, 5xx) go back to the client.
-comet retries on the same account in three cases: an OAuth 401 (it exchanges the
-token again first), a stale encrypted reasoning item, and a 400 caused by an image.
+comet retries on the same account in three cases: an OAuth 401 (it switches to,
+or repeats, the exchange first), a stale encrypted reasoning item, and a 400
+caused by an image.
 comet sends `X-Initiator: agent` when the last turn is a tool result rather than
 user input, matching what Copilot's own clients send.
 
@@ -170,14 +184,15 @@ check and log files are off by default.
 `install.sh` downloads the release binary for your OS and arch (linux or darwin,
 amd64 or arm64) and checks it against the release's `SHA256SUMS`. It installs to
 `/usr/local/bin`, using sudo if needed; change that with `--dir` or
-`COMET_INSTALL_DIR`. On Linux, `--systemd` also installs the units below,
-and `/etc/comet/comet.env`. It works with curl or wget.
+`COMET_INSTALL_DIR`. On Linux, `--systemd` also installs and starts the units
+below, and `/etc/comet/comet.env`. It works with curl or wget.
 
-- **systemd:** `deploy/comet.socket` and `deploy/comet.service` use socket
-  activation, `Type=notify`, DynamicUser and a 512 MB memory cap. Restarts do not refuse connections, because systemd
-  holds the socket in the meantime, but new requests wait until the old process
-  has finished its streams (up to `COMET_DRAIN_TIMEOUT`). For upgrades without
-  that wait, run two instances (below).
+- **systemd:** `deploy/comet.socket` with two instances of `deploy/comet@.service`
+  (below): socket activation, `Type=notify`, a watchdog, DynamicUser and a 512 MB
+  memory cap each, restarted without limit. `--single` installs one instance,
+  `deploy/comet.service`, instead: restarts do not refuse connections, because
+  systemd holds the socket meanwhile, but new requests wait for the old process
+  to finish its streams (up to `COMET_DRAIN_TIMEOUT`).
 - **Docker:** `docker build -f deploy/Dockerfile -t comet .`, then
   `docker run -p 8787:8787 comet`.
 - **Logs:** logfmt, to the journal or a rotated file; tokens never appear. Access
@@ -185,38 +200,44 @@ and `/etc/comet/comet.env`. It works with curl or wget.
   cut-off answer is visible. *(Opt-in:)* `COMET_CAPTURE_DIR` saves the bodies of
   requests Copilot rejects, rate-limited and capped, to replay failures.
 
-### Upgrading without downtime
-
-Two instances, `comet@a` and `comet@b` (`deploy/comet@.service`), share
-`comet.socket`; normally one runs. Set it up once:
+### Two instances, and upgrading without downtime
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd --swap
-sudo systemctl disable --now comet.service 2>/dev/null
-sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd
 ```
 
-Then upgrade with either of:
+starts `comet@a` and `comet@b` on `comet.socket` and enables them for boot. A
+running `comet.service` is moved over without a gap: the instances start first,
+then the single one drains and exits. Both instances accept from the same
+socket; the kernel usually hands new connections to one of them, and the other
+takes over the moment it stops accepting:
+
+- a crash, or an OOM kill: systemd restarts it after 1 s, with no limit on
+  restarts;
+- a hang: comet tells systemd it is alive (`WatchdogSec=30s`) only while a
+  self-check passes, so a stuck process is killed with `SIGABRT`, which writes
+  every goroutine's stack to the journal, and restarted.
+
+Upgrade with either of:
 
 ```sh
-sudo comet update                 # latest release; or: sudo comet update -version v0.6.0
-curl -fsSL .../install.sh | sh    # same thing: install.sh swaps when comet@a/b runs
+sudo comet update                 # latest release; or: sudo comet update -version v0.7.3
+curl -fsSL .../install.sh | sh -s -- --systemd    # the same, and refreshes the units
 ```
 
 Both download the release, check its SHA-256 and replace the binary, then run
 `comet swap`, which you can also run by hand after installing a binary yourself:
 
-1. start the idle instance on the new binary. systemd returns once it reports
-   ready, and if it fails to start, the old instance just keeps serving;
-2. stop the old instance without waiting. It stops accepting, answers requests
-   on its keep-alive connections with `Connection: close` for up to
-   `COMET_DRAIN_IDLE` (15 s), and lets in-flight streams finish for up to
-   `COMET_DRAIN_TIMEOUT` (10 min). New connections go to the new instance
-   meanwhile.
+1. start the other pair, `comet@c` and `comet@d` (or back to `a` and `b`), on the
+   new binary. systemd returns once both report ready; if one fails to start,
+   the old pair just keeps serving;
+2. stop the old pair without waiting. They stop accepting, answer requests on
+   their keep-alive connections with `Connection: close` for up to
+   `COMET_DRAIN_IDLE` (15 s), and let in-flight streams finish for up to
+   `COMET_DRAIN_TIMEOUT` (10 min). New connections go to the new pair meanwhile.
 
-The live instance alternates between `a` and `b`; `systemctl status 'comet@*'`
-shows which. A swap right after another is refused while the previous old
-instance is still draining. Outside systemd (or with one instance),
+`systemctl status 'comet@*'` shows which pair serves; boot starts `a` and `b`. A
+swap is refused while the previous old pair is still draining. Outside systemd,
 `comet update` only replaces the binary and tells you to restart.
 
 comet does not terminate TLS. Put Caddy, nginx or a CDN in front of it. comet

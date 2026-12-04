@@ -28,7 +28,8 @@
 | `COMET_LOG_MAX_SIZE` | `64MiB` | 文件写到这个大小就轮转，最小 1 MiB |
 | `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。双实例（`comet@a`、`comet@b`）时用 journald，或者每个实例一个文件：两个进程不能轮转同一个文件 |
 | **诊断** | | |
-| `COMET_CAPTURE_DIR` | –（关） | Copilot 以 4xx 拒绝的请求（401/402/403/429 除外），把请求体存成 JSON 文件放在这里，用来复现问题。相对路径按 systemd 的 `$STATE_DIRECTORY` 解析，写 `captures` 就落在 `/var/lib/comet/captures`（`comet@` 实例是 `/var/lib/comet/<实例>/captures`） |
+| `COMET_CAPTURE_DIR` | –（关） | Copilot 以 4xx 拒绝的请求（401/402/403/429 除外），把请求体存成 JSON 文件放在这里，用来复现问题。相对路径按 systemd 的 `$STATE_DIRECTORY` 解析，写 `captures` 就落在 `/var/lib/comet/captures`（`comet@` 实例是 `/var/lib/comet-<实例>/captures`；v0.7.3 之前是 `/var/lib/comet/<实例>/captures`，旧文件留在原处） |
+| `COMET_SHARED_DIR` | –（关；systemd 单元里是 `/run/comet`） | 各实例共享每个 token 的 Copilot 凭据和模型目录的目录，新起或重启的实例不用再重新获取。文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密（AES-256-GCM）；2 小时没有实例重写过的条目会被删除（使用中的条目会在刷新时被重写）。应放在 tmpfs 上，只让 comet 的用户可读 |
 | `COMET_CAPTURE_PER_HOUR` | `2` | 每类失败（上游模型、状态码、数字抹掉后的错误信息）每小时最多存几份 |
 | `COMET_CAPTURE_MAX_FILES` | `200` | 文件数超过这个就删最旧的 |
 | `COMET_CAPTURE_MAX_SIZE` | `256MiB` | 总大小超过这个也删最旧的 |

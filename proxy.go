@@ -261,11 +261,11 @@ retry:
 		return
 	case st == 401:
 		s.stats.attempts.add("401")
-		a.dropCred()
-		if a.kind == credOAuth && !reauthed {
-			reauthed = true // the Copilot token may have just expired: exchange again
+		if !reauthed && a.reauth(s.gh) {
+			reauthed = true
 			goto retry
 		}
+		a.dropCred()
 	case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
 		s.stats.attempts.add("model_not_supported")
 	case st == 400 && s.cfg.ImageClean && !cleaned:
