@@ -1123,7 +1123,7 @@ func sniffImageB64(b64 []byte, def string) string {
 // Only real images move: a tool result can also be source code the model read,
 // with literals such as "data:image/png;base64,iVBORw0KGgo=" (a bare PNG
 // signature) or a 1x1 GIF; moving those altered the source the model saw and
-// sent a broken image upstream (gemini-cache-shim, 2026-12-03).
+// sent a broken image upstream (internal proxy, 2026-12-03).
 func extractDataURLImages(text []byte) ([]byte, []cpart) {
 	if !bytes.Contains(text, []byte("data:image")) {
 		return text, nil

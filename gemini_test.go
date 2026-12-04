@@ -346,7 +346,7 @@ func TestSchemaRules(t *testing.T) {
 		// empty properties on a scalar type are accepted and kept
 		{`{"type":"object","properties":{"p":{"type":"string","properties":{}}}}`,
 			`{"type":"object","properties":{"p":{"type":"string","properties":{}}}}`},
-		// 2026-12-03 replay of rejected tool schemas (gemini-cache-shim captures): each output shape returned 200
+		// 2026-12-03 replay of rejected tool schemas (internal proxy captures): each output shape returned 200
 		// properties without a type gain object
 		{`{"type":"OBJECT","properties":{"p":{"type":"ARRAY","items":{"properties":{"color":{"type":"STRING"}}}}}}`,
 			`{"type":"object","properties":{"p":{"type":"array","items":{"properties":{"color":{"type":"string"}},"type":"object"}}}}`},
@@ -808,7 +808,7 @@ func TestGeminiToolResultDataURLImages(t *testing.T) {
 }
 
 // Data URL literals in source code a tool returned stay text: too small, or
-// not an image (gemini-cache-shim, 2026-12-03).
+// not an image (internal proxy, 2026-12-03).
 func TestGeminiToolResultDataURLLiteralsKept(t *testing.T) {
 	pngB := patternPNGB64(t)
 	pngRaw, _ := base64.StdEncoding.DecodeString(pngB)
