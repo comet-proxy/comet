@@ -683,7 +683,7 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 			mime = sniffImageB64(interior(b, data), mime) // an image with no declared type is still an image
 		}
 		switch {
-		case mime == svgMime:
+		case isSVGMime(mime):
 			// upstreams take raster images only; rendered SVGs were replaced
 			// in the media pass (svg.go)
 			if dec, err := decodeB64(strValue(b, data)); err == nil {

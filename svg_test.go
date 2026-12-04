@@ -293,3 +293,24 @@ func TestSVGRenderMemoryBounded(t *testing.T) {
 		t.Fatal("filter bomb rendered")
 	}
 }
+
+// Mime variants (parameters, case, image/svg) are SVG too: never an image_url.
+func TestSVGMimeVariants(t *testing.T) {
+	for _, mt := range []string{"image/svg+xml; charset=utf-8", "image/svg+xml;charset=utf-8", "IMAGE/SVG+XML", "image/svg"} {
+		body := `{"contents":[{"parts":[{"text":"x"},{"inlineData":{"mimeType":"` + mt + `","data":"` + b64(svgSmall) + `"}}]}]}`
+		m, res := tr(t, body, gemOpts{})
+		out, _ := json.Marshal(m)
+		if res.vision || strings.Contains(string(out), "image_url") || !strings.Contains(string(out), `[image/svg+xml]\n`) {
+			t.Fatalf("%s: %s", mt, out)
+		}
+		body = `{"contents":[{"parts":[{"text":"x"},{"inlineData":{"mimeType":"` + mt + `","data":"` + b64(svgPadded("")) + `"}}]}]}`
+		m, _ = tr(t, body, gemOpts{stripParts: true})
+		if out, _ := json.Marshal(m); strings.Contains(string(out), "image_url") {
+			t.Fatalf("%s large: %s", mt, out)
+		}
+	}
+	srv := &server{cfg: &Config{SVGRender: true}}
+	if !srv.needsMedia([]byte(`{"mimeType":"IMAGE/SVG+XML"}`)) {
+		t.Fatal("needsMedia misses an upper-case svg mime")
+	}
+}

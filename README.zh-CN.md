@@ -15,7 +15,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把 Copilot 以 OpenAI�
 - **任何模型都能联网搜索**（需开启）：googleSearch 由 Copilot 自己的 Responses `web_search` 执行，中间几轮对客户端隐藏，结尾附带 `groundingMetadata` 来源。Codex 的 `/v1/alpha/search` 也用同一套搜索。
 - **代理后面的慢推理**：模型思考时 Copilot 可能迟迟不回响应头（实测 30 秒）。超过 20 秒 comet 就先发响应头和保活，Cloudflare 这类代理不会断开，重试照常进行。
 - **处理会失败的图片**：Copilot 的 chat 入口请求体超过 5 MiB 就拒绝，Claude 拒收超过 10 MiB 或 8000 px 的图，一张坏图会让之后每一轮都失败。comet 会缩图、裁掉最早的图、去掉坏图，但只在请求原本会失败时才动，而且每轮结果一致。
-- **处理 Copilot 读不了的附件**：Word `.docx` 在 Gemini、chat、messages 三个入口都会转成文本。需开启的：视频抽帧成宫格图；`fileData` 链接自动下载，带 SSRF 防护。
+- **处理 Copilot 读不了的附件**：Word `.docx` 在 Gemini、chat、messages 三个入口都会转成文本。Gemini 入口的小 SVG 图片转成文本。需开启的：视频抽帧成宫格图；其余 SVG 渲染成 PNG；`fileData` 链接自动下载，带 SSRF 防护。
 - **客户端看得懂的超长报错**：Copilot 的超限错误被改写成各协议自己的格式（`context_length_exceeded`、`prompt is too long`、Gemini 的 token 数报错），Codex、Claude Code、gemini-cli 会自动压缩历史，而不是直接失败。
 - **客户端自带 token**：客户端把自己的 GitHub token 当 API key 发来，comet 就用这个账号处理请求。comet 不保存 token，也没有自己的鉴权，由 GitHub 判断 token 是否有效。支持 OAuth（`gho_`、`ghu_`）和细粒度 PAT（`github_pat_`）。
 - **两个实例互相保活**：`install.sh --systemd` 在同一个 socket 上同时运行两个实例。一个崩溃或卡死时（卡死由 systemd watchdog 发现，并把它的 goroutine 栈写进日志），另一个照常服务，systemd 再把出问题的那个重启。压测时分别用 `kill -9` 和 `SIGSTOP` 实测：2116 个请求，没有失败。两个实例通过一个 tmpfs 目录共享每个 token 的 Copilot 凭据和模型目录，文件用这个 token 加密。

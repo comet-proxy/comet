@@ -86,6 +86,16 @@ func svgText(dec []byte) ([]byte, bool) {
 }
 
 // isSVG reports whether the document's root element is <svg>.
+// isSVGMime: image/svg+xml in any case, with or without parameters
+// ("image/svg+xml; charset=utf-8"), and the non-standard image/svg.
+func isSVGMime(mt string) bool {
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if i := strings.IndexByte(mt, ';'); i >= 0 {
+		mt = strings.TrimSpace(mt[:i])
+	}
+	return mt == svgMime || mt == "image/svg"
+}
+
 func isSVG(data []byte) bool {
 	_, _, ok := svgRoot(data)
 	return ok
@@ -232,15 +242,18 @@ func (s *server) renderSVG(ctx context.Context, data []byte) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, svgRenderTime)
 	defer cancel()
-	// no core dumps, address space capped; exec keeps ffmpeg the process
-	// that the context kills
+	// address space capped; exec keeps ffmpeg the process that the context
+	// kills. One thread each: ffmpeg's per-core threads reserve address space,
+	// and on a many-core host even a trivial render would exceed the cap.
+	// ulimit -c 0 avoids core files, but a piped core_pattern handler (apport)
+	// may still write a crash report when librsvg aborts at the cap.
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `ulimit -c 0; ulimit -v `+strconv.Itoa(svgMemLimitKB)+` && exec "$@"`, "sh",
-		s.cfg.FFmpeg, "-nostdin", "-v", "error",
-		"-c:v", "librsvg", "-width", strconv.Itoa(w), "-height", strconv.Itoa(h), "-keep_ar", "0",
+		s.cfg.FFmpeg, "-nostdin", "-v", "error", "-filter_threads", "1",
+		"-threads", "1", "-c:v", "librsvg", "-width", strconv.Itoa(w), "-height", strconv.Itoa(h), "-keep_ar", "0",
 		"-f", "svg_pipe", "-protocol_whitelist", "file", "-i", f.Name(),
 		// SVGs are mostly dark lines on transparent: composite on white
 		"-vf", "split[a][b];[b]drawbox=c=white:t=fill[bg];[bg][a]overlay=format=auto,format=rgb24",
-		"-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1")
+		"-threads", "1", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1")
 	out := &capWriter{max: svgOutMax}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = out, &stderr

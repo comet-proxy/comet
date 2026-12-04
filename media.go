@@ -64,7 +64,7 @@ func (s *server) needsMedia(b []byte) bool {
 	if s.cfg.FetchURLs && (bytes.Contains(b, []byte(`"fileData"`)) || bytes.Contains(b, []byte(`"file_data"`))) && bytes.Contains(b, []byte(`http`)) {
 		return true
 	}
-	if s.cfg.SVGRender && bytes.Contains(b, []byte(`svg+xml`)) {
+	if s.cfg.SVGRender && (bytes.Contains(b, []byte(`svg`)) || bytes.Contains(b, []byte(`SVG`))) {
 		return true
 	}
 	return s.cfg.VideoFrames && bytes.Contains(b, []byte(`video/`))
@@ -83,7 +83,7 @@ func (s *server) prepareMedia(ctx context.Context, b []byte) map[int][]cpart {
 	videos := 0
 	svgTask := func(p span) bool {
 		if id := field2(b, p, "inlineData", "inline_data"); id.ok() && s.cfg.SVGRender &&
-			strings.EqualFold(strValue(b, field2(b, id, "mimeType", "mime_type")), svgMime) {
+			isSVGMime(strValue(b, field2(b, id, "mimeType", "mime_type"))) {
 			tasks = append(tasks, mediaTask{key: p.start, kind: 's', mime: svgMime, data: interior(b, field(b, id, "data"))})
 			return true
 		}
@@ -202,7 +202,7 @@ func (s *server) downloadedParts(ctx, svgCtx context.Context, data []byte, mt, n
 	// SVG sniffs as text/plain or text/xml: small simple ones go on as text
 	// below, others are rendered (COMET_SVG_RENDER) or noted, not sent as
 	// megabytes of markup
-	if (mt == svgMime || strings.HasPrefix(mt, "text/") || strings.HasSuffix(mt, "/xml")) && isSVG(data) {
+	if (isSVGMime(mt) || strings.HasPrefix(mt, "text/") || strings.HasSuffix(mt, "/xml")) && isSVG(data) {
 		if _, ok := svgText(data); !ok {
 			if s.cfg.SVGRender {
 				if parts := s.svgParts(svgCtx, data); parts != nil {
