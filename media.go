@@ -11,6 +11,9 @@ package main
 //     4x4 grid, at most COMET_VIDEO_MAX_SHEETS sheets. Copilot accepts images
 //     but no video. Needs ffmpeg and ffprobe on the host, so it is off by
 //     default; the comet binary itself stays dependency free.
+//   - COMET_SVG_RENDER (default off): image/svg+xml inline data (also in tool
+//     results) and downloaded SVGs that are not sent as text are rendered
+//     to PNG with ffmpeg (svg.go).
 //
 // Results are keyed by the part's offset in the request body; the translator
 // uses them in place of its own handling of that part.
@@ -61,6 +64,9 @@ func (s *server) needsMedia(b []byte) bool {
 	if s.cfg.FetchURLs && (bytes.Contains(b, []byte(`"fileData"`)) || bytes.Contains(b, []byte(`"file_data"`))) && bytes.Contains(b, []byte(`http`)) {
 		return true
 	}
+	if s.cfg.SVGRender && bytes.Contains(b, []byte(`svg+xml`)) {
+		return true
+	}
 	return s.cfg.VideoFrames && bytes.Contains(b, []byte(`video/`))
 }
 
@@ -75,8 +81,26 @@ func (s *server) prepareMedia(ctx context.Context, b []byte) map[int][]cpart {
 	}
 	var tasks []mediaTask
 	videos := 0
+	svgTask := func(p span) bool {
+		if id := field2(b, p, "inlineData", "inline_data"); id.ok() && s.cfg.SVGRender &&
+			strings.EqualFold(strValue(b, field2(b, id, "mimeType", "mime_type")), svgMime) {
+			tasks = append(tasks, mediaTask{key: p.start, kind: 's', mime: svgMime, data: interior(b, field(b, id, "data"))})
+			return true
+		}
+		return false
+	}
 	forEachElem(b, m[0].value, func(c span) bool {
 		forEachElem(b, field(b, c, "parts"), func(p span) bool {
+			if svgTask(p) {
+				return true
+			}
+			if fr := field2(b, p, "functionResponse", "function_response"); fr.ok() && s.cfg.SVGRender {
+				forEachElem(b, field(b, fr, "parts"), func(q span) bool {
+					svgTask(q)
+					return true
+				})
+				return true
+			}
 			if id := field2(b, p, "inlineData", "inline_data"); id.ok() && s.cfg.VideoFrames {
 				mt := strings.ToLower(strValue(b, field2(b, id, "mimeType", "mime_type")))
 				if strings.HasPrefix(mt, "video/") && videos < videoMaxPerReq {
@@ -100,6 +124,9 @@ func (s *server) prepareMedia(ctx context.Context, b []byte) map[int][]cpart {
 	}
 	ctx, cancel := context.WithTimeout(ctx, mediaTimeout)
 	defer cancel()
+	// one budget for every SVG render of the request, semaphore waits included
+	svgCtx, svgCancel := context.WithTimeout(ctx, svgReqBudget)
+	defer svgCancel()
 	out := make(map[int][]cpart, len(tasks))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -120,8 +147,13 @@ func (s *server) prepareMedia(ctx context.Context, b []byte) map[int][]cpart {
 					break
 				}
 				parts = s.videoParts(ctx, raw, t.mime)
+			case 's':
+				// nil on any failure: the translator falls back to text or a note
+				if raw, err := decodeB64(strings.ReplaceAll(string(t.data), `\/`, "/")); err == nil {
+					parts = s.svgParts(svgCtx, raw)
+				}
 			case 'f':
-				parts = s.fetchParts(ctx, t.uri, t.mime, &mu, &total)
+				parts = s.fetchParts(ctx, svgCtx, t.uri, t.mime, &mu, &total)
 			}
 			if parts != nil {
 				mu.Lock()
@@ -139,7 +171,7 @@ func noteParts(msg string) []cpart {
 }
 
 // fetchParts downloads one fileData URL; nil leaves the part to the translator.
-func (s *server) fetchParts(ctx context.Context, uri, declared string, mu *sync.Mutex, total *int64) []cpart {
+func (s *server) fetchParts(ctx, svgCtx context.Context, uri, declared string, mu *sync.Mutex, total *int64) []cpart {
 	// the download is charged to the body budget while it is held
 	buf, ctype, err := fetchURL(ctx, uri, s.cfg.FetchMaxBytes, s.bud)
 	var data []byte
@@ -162,8 +194,25 @@ func (s *server) fetchParts(ctx context.Context, uri, declared string, mu *sync.
 		return noteParts("[file " + redactURL(uri) + " could not be downloaded: " + err.Error() + "]")
 	}
 	s.stats.urlsFetched.Add(1)
-	mt := sniffMime(data, declared, ctype, uri)
-	name := filepath.Base(redactURL(uri))
+	return s.downloadedParts(ctx, svgCtx, data, sniffMime(data, declared, ctype, uri), filepath.Base(redactURL(uri)))
+}
+
+// downloadedParts converts a downloaded file of type mt.
+func (s *server) downloadedParts(ctx, svgCtx context.Context, data []byte, mt, name string) []cpart {
+	// SVG sniffs as text/plain or text/xml: small simple ones go on as text
+	// below, others are rendered (COMET_SVG_RENDER) or noted, not sent as
+	// megabytes of markup
+	if (mt == svgMime || strings.HasPrefix(mt, "text/") || strings.HasSuffix(mt, "/xml")) && isSVG(data) {
+		if _, ok := svgText(data); !ok {
+			if s.cfg.SVGRender {
+				if parts := s.svgParts(svgCtx, data); parts != nil {
+					return parts
+				}
+			}
+			return noteParts("[file " + name + " (" + svgMime + ") was downloaded but this type is not supported by Copilot]")
+		}
+		mt = "text/xml"
+	}
 	switch {
 	case strings.HasPrefix(mt, "image/"):
 		return []cpart{{img: true, mime: mt, data: []byte(base64.StdEncoding.EncodeToString(data))}}

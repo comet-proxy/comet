@@ -103,7 +103,7 @@ curl -fsSL .../install.sh | sh -s -- --systemd    # 效果相同，还会顺带�
 
 ## 配置
 
-所有配置都用环境变量设置，没有配置文件；有一个监听地址就能运行。完整的变量表和可选功能说明见 **[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)**（[English](docs/configuration.md)）。可选功能里，超长报错改写和 Word 转文本默认开启；联网搜索、视频抽帧、`fileData` 链接下载、本地超限预检和日志文件默认关闭。
+所有配置都用环境变量设置，没有配置文件；有一个监听地址就能运行。完整的变量表和可选功能说明见 **[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)**（[English](docs/configuration.md)）。可选功能里，超长报错改写、Word 转文本和 Gemini 入口的小 SVG 转文本默认开启；联网搜索、视频抽帧、SVG 渲染、`fileData` 链接下载、本地超限预检和日志文件默认关闭。
 
 ## 致谢
 

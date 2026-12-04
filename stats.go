@@ -61,6 +61,8 @@ type stats struct {
 	imageRetries    atomic.Uint64 // requests resent after cleaning
 	videoConverted  atomic.Uint64
 	videoFailed     atomic.Uint64
+	svgRendered     atomic.Uint64
+	svgFailed       atomic.Uint64
 	urlsFetched     atomic.Uint64
 	urlsFailed      atomic.Uint64
 	searchCalls     atomic.Uint64
@@ -122,6 +124,8 @@ func (s *server) featureStats() map[string]uint64 {
 		"image_retries":            st.imageRetries.Load(),
 		"video_converted":          st.videoConverted.Load(),
 		"video_failed":             st.videoFailed.Load(),
+		"svg_rendered":             st.svgRendered.Load(),
+		"svg_failed":               st.svgFailed.Load(),
 		"urls_fetched":             st.urlsFetched.Load(),
 		"urls_failed":              st.urlsFailed.Load(),
 		"search_calls":             st.searchCalls.Load(),

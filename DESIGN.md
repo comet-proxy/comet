@@ -1051,6 +1051,7 @@ func appendUnquoted(dst, lit []byte) ([]byte, bool)                   // JSON �
 | `text` | user | 只有一个文本 part 时 `content` 是字符串；否则是 `[{"type":"text","text":...}, ...]` |
 | `text` | model | 各 part 的字符串内容直接拼接成 `content`。没有文本但有调用时 `content:null` |
 | `text` 且 `thought:true` | model | 文本丢弃，同一 part 上的 `thoughtSignature` 保留 |
+| `inlineData`，`image/svg+xml` | user | 上游只收位图：小 SVG 作为文本 part（`[image/svg+xml]` + 源码），开启 `COMET_SVG_RENDER` 时其余渲染成 PNG，否则按不支持处理，见 14.4 |
 | `inlineData`，`image/*` | user | `{"type":"image_url","image_url":{"url":"data:<mime>;base64,<data>"}}`，置 `vision` |
 | `inlineData`，`text/*`、`application/json` | user | base64 解码后作为文本 part；解码后超过 1MiB 按不支持处理 |
 | `inlineData` 其它类型（pdf、音频、视频） | 任意 | 不支持 |
@@ -1709,6 +1710,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 | `COMET_IMAGE_SHRINK` / `COMET_IMAGE_TRIM` / `COMET_IMAGE_CLEAN` 图片处理 | 开 | 纯 Go 标准库实现，只在请求原本会被拒时才动，见 14.7 |
 | `COMET_CONTEXT_CHECK` 本地预检 | 关 | 估算不精确，目录上限也不严格，见 14.2 |
 | `COMET_VIDEO_FRAMES` 视频抽帧 | 关 | 依赖宿主机的 ffmpeg，耗 CPU |
+| `COMET_SVG_RENDER` SVG 渲染 | 关 | 依赖带 librsvg 的 ffmpeg；小 SVG 转文本不需要开关 |
 | `COMET_FETCH_URLS` 下载链接 | 关 | 会去访问客户端指定的地址 |
 | `COMET_WEB_SEARCH` 联网搜索 | 关 | 每次搜索都额外消耗额度和时间 |
 | `COMET_LOG_FILE` 日志文件 | 不写文件 | stderr 交给 journald 或容器运行时管；指定文件后按大小轮转（64 MiB × 5 份） |
@@ -1743,7 +1745,14 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
   - 用 ffmpeg 一次完成抽帧、缩放（宽 384）和 4x4 拼图，不在 Go 里合成图片。
   - ffmpeg 加了 `-protocol_whitelist file`；输入像播放列表、concat 脚本或纯文本的一律拒绝。
   - 最多同时跑 2 个 ffmpeg，单段视频超时 60 秒。
+  - 宫格图固定为全范围 4:2:0（滤镜链末尾 `scale=…:out_range=full,tile=4x4,format=yuvj420p`），编码加 `-strict unofficial`。帧被标成有限范围时，ffmpeg 8 的 mjpeg 编码器拒绝启动（退出码 234，`Non full-range YUV is non-standard`）。两者缺一不可：只加 `-strict` 会写出有限范围的 JPEG，Go 的解码器和多数看图软件忽略范围标记，画面发灰。
   - 实测：12 秒的 testsrc 视频，模型能描述出画面里的计时器。
+- **SVG**（svg.go）：上游只收位图，`data:image/svg+xml` 会被拒，所以 SVG 从不作为图片发出。
+  - 文本：不超过 32 KiB、UTF-8、含 `<svg`、没有内嵌位图（`data:image/`、`base64,`、`<image`、`<feimage`、`:image`）、超过 4 KiB 时 `d`/`points` 属性合计不超过一半，就以 `[image/svg+xml]` 加源码作为文本 part。始终开启，不需要 ffmpeg。
+  - 渲染（`COMET_SVG_RENDER`）：在媒体预处理里用 ffmpeg 的 librsvg 解码器渲染（`-c:v librsvg -f svg_pipe`，输入写临时文件），叠在白底上输出 PNG。两边都在渲染前定好：长边 1024，宽高比取根元素的 `viewBox`，其次是绝对单位的 `width`/`height`，短边至少 16，未知时 1024x1024，并加 `-keep_ar 0`。只给一边时 librsvg 按声明的比例算另一边，10x1000 的 SVG 会渲染成 1024x102400。
+  - 资源限制：`ulimit -v`（1.2 GB）后 exec ffmpeg；实测 3000 个 `feFlood` 的 140 KB SVG 不加限制几秒内涨到数 GB，加限制后约 1 秒失败。输入最多 4 MiB，最多同时 2 个，单次 10 秒，每个请求合计 15 秒（含排队）。输出尺寸不符即视为失败。失败日志每 5 分钟最多一条。
+  - 外部引用不加载：ffmpeg 把 SVG 从内存交给 librsvg，没有基准路径，`file://`、绝对或相对路径、http 都不读（测试里有对照：同一张图用 data: URL 能渲染出来）。
+  - 失败或未开启时按不支持的内容处理。下载来的 SVG（内容嗅探为 `text/plain` 或 `text/xml`）走同样的判断，小的仍按文本发送。
 - **docx**：只取 `word/document.xml` 的正文；解压后最多读 64 MiB，转出的文本最多 1 MiB。实测：模型能准确读出文档里的代号和预算。
 
 ### 14.6 附件转文本的通用层（attach.go）

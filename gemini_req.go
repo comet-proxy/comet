@@ -65,7 +65,7 @@ func badArg(format string, a ...any) *gemError {
 type cpart struct {
 	img  bool
 	text []byte
-	mime string
+	mime string // images; svgMime on an SVG sent as text
 	data []byte
 }
 
@@ -604,7 +604,14 @@ func (t *gtr) user(parts span, ci int) bool {
 				t.vision = true
 			}
 			forEachElem(b, field(b, fr, "parts"), func(q span) bool {
-				if p, ok := t.inline(q, ci, pi); ok && p.img {
+				if rep, ok := t.o.media[q.start]; ok { // a rendered SVG
+					for _, c := range rep {
+						t.vision = t.vision || c.img
+					}
+					imgs = append(imgs, rep...)
+					return true
+				}
+				if p, ok := t.inline(q, ci, pi); ok && (p.img || p.mime == svgMime) {
 					imgs = append(imgs, p)
 				}
 				return t.err == nil
@@ -676,6 +683,14 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 			mime = sniffImageB64(interior(b, data), mime) // an image with no declared type is still an image
 		}
 		switch {
+		case mime == svgMime:
+			// upstreams take raster images only; rendered SVGs were replaced
+			// in the media pass (svg.go)
+			if dec, err := decodeB64(strValue(b, data)); err == nil {
+				if text, ok := svgText(dec); ok {
+					return cpart{text: text, mime: svgMime}, true
+				}
+			}
 		case strings.HasPrefix(mime, "image/"):
 			raw := interior(b, data)
 			if len(raw) == 0 {

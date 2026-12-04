@@ -61,6 +61,7 @@ type Config struct {
 	VideoSheets   int
 	FetchURLs     bool
 	FetchMaxBytes int64
+	SVGRender     bool // Gemini: render SVGs that are not sent as text to PNG with ffmpeg (svg.go)
 
 	ToolResultImages bool  // Gemini: data URL images in tool results become image parts
 	ImageShrink      bool  // downscale images that do not fit (images.go)
@@ -190,6 +191,7 @@ func loadConfig(args []string) (*Config, error) {
 		VideoSheets:      envInt("COMET_VIDEO_MAX_SHEETS", 4),
 		FetchURLs:        envBool("COMET_FETCH_URLS", false),
 		FetchMaxBytes:    envSize("COMET_FETCH_MAX_BYTES", 20<<20),
+		SVGRender:        envBool("COMET_SVG_RENDER", false),
 		ToolResultImages: envBool("COMET_TOOL_RESULT_IMAGES", true),
 		ImageShrink:      envBool("COMET_IMAGE_SHRINK", true),
 		ImageTrim:        envBool("COMET_IMAGE_TRIM", true),
@@ -253,7 +255,7 @@ func (c *Config) features() string {
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
 		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
-		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
+		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.SVGRender, "svg_render"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
 		if x.on {
 			f = append(f, x.name)
 		}

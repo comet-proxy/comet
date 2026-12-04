@@ -31,8 +31,9 @@ GitHub token, and comet uses that token's Copilot subscription.
   comet downscales, trims the oldest images, or drops broken ones, but only when the
   request would otherwise fail, and the result is the same on every turn.
 - **Attachments Copilot can't read.** Word `.docx` files become text on the Gemini,
-  chat and messages endpoints. *(Opt-in:)* videos become frame contact sheets, and
-  `fileData` URLs are downloaded with an SSRF guard.
+  chat and messages endpoints, and small SVG images become text on the Gemini
+  endpoint. *(Opt-in:)* videos become frame contact sheets, other SVGs are rendered
+  to PNG, and `fileData` URLs are downloaded with an SSRF guard.
 - **Context errors clients understand.** Copilot's over-limit error is rewritten into
   each protocol's own form (`context_length_exceeded`, `prompt is too long`,
   Gemini's token-count error), so Codex, Claude Code and gemini-cli compact their
@@ -176,7 +177,7 @@ Everything is set with environment variables; there is no config file. A listen
 address is enough to run. See **[docs/configuration.md](docs/configuration.md)**
 ([中文](docs/configuration.zh-CN.md)) for every variable and for the optional
 features. Of those, context-length error rewriting and Word-to-text are on by
-default. Web search, video frames, `fileData` URL downloads, the local context
+default. Web search, video frames, SVG rendering, `fileData` URL downloads, the local context
 check and log files are off by default.
 
 ## Deploy

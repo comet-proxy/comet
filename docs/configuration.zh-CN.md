@@ -51,6 +51,7 @@
 | `COMET_VIDEO_MAX_SHEETS` | `4` | 每段视频最多几张宫格图（每张 16 帧） |
 | `COMET_FETCH_URLS` | `0` | Gemini：下载 `fileData` 的 http(s) 链接（只允许公网地址） |
 | `COMET_FETCH_MAX_BYTES` | `20MiB` | 单个下载文件的上限 |
+| `COMET_SVG_RENDER` | `0` | Gemini：不能作为文本发送的 SVG 图片渲染成 PNG（需要带 librsvg 的 ffmpeg） |
 | **联网搜索** | | |
 | `COMET_WEB_SEARCH` | `0` | 在 Gemini 入口模拟 googleSearch，并提供 `/v1/alpha/search` |
 | `COMET_SEARCH_MODEL` | `gpt-6-luna` | 执行搜索的 Copilot 模型，必须支持 `/responses` |
@@ -89,6 +90,7 @@
 | 坏图清洗 | `COMET_IMAGE_CLEAN` | **开** | 所有入口遇到解不开的图片（截断的 PNG、损坏的数据）都返回 400，而这张图会一直留在历史里，之后每一轮都失败。上游对带图的请求返回 400 时，comet 把图片逐张解码，解不开的换成文字说明，JPEG 去掉 ICC 色彩配置，然后重发一次。平时没有任何开销；如果没有需要清洗的图，原样返回这个 400。 |
 | 本地超限预检 | `COMET_CONTEXT_CHECK` | 关 | 按估算 token 数和模型目录里的 `max_prompt_tokens` 在本地拒绝。Copilot 自己 1 秒内就会拒绝真正超限的请求；估算本来不精确；目录里的上限也不是每个模型都严格执行（实测 Claude 接受了 18 万 token，而目录写的是 12.8 万）。收益小，还可能误拒正常请求。 |
 | 视频抽帧 | `COMET_VIDEO_FRAMES` | 关 | Gemini 入口的 `video/*` 均匀抽帧，每 16 帧拼成一张 4x4 宫格 JPEG，最多 `COMET_VIDEO_MAX_SHEETS` 张，并附说明告诉模型没有音轨。需要宿主机装 ffmpeg 和 ffprobe，比较耗 CPU。播放列表和 concat 脚本一律拒绝，ffmpeg 只允许读本地文件。 |
+| SVG 图片 | 始终 / `COMET_SVG_RENDER` | 文本开 / 渲染关 | Copilot 只收位图，所以 Gemini 入口的 `image/svg+xml`（内联、工具结果里、下载的）不会作为图片发出。小 SVG（不超过 32 KiB、UTF-8、不含内嵌位图、不是以路径数据为主）直接以源码作为文本发送，模型读得懂。开启 `COMET_SVG_RENDER` 后，其余 SVG 用 ffmpeg 的 librsvg 渲染成白底 PNG，长边 1024 px，宽高比取自 `viewBox`（或绝对单位的 `width`/`height`）。每次渲染限制 1.2 GB 地址空间、10 秒超时，最多同时 2 个，每个请求合计 15 秒，滤镜链或超大内嵌图片会很快失败而不是吃掉几 GB 内存；外部引用（文件、URL）不会加载。两条路都走不了的 SVG 按不支持的内容处理（开启 `COMET_STRIP_PARTS` 时换成说明）。 |
 | 下载 `fileData` 链接 | `COMET_FETCH_URLS` | 关 | 下载 http(s) 链接的 `fileData`，按内联数据处理：图片、视频（配合抽帧）、docx、文本和 JSON。这会让 comet 去访问客户端指定的地址，所以要手动开启。内网、回环、链路本地和 CGNAT 地址在建立连接时拦截，重定向和 DNS 重绑定也在拦截范围内。限额：单个文件 `COMET_FETCH_MAX_BYTES`，每个请求最多 10 个文件、合计 64 MiB。链接的查询串不会写进日志，也不会出现在发给模型的说明里。 |
 | 联网搜索 | `COMET_WEB_SEARCH` | 关 | 每次搜索都是一次额外的 Copilot 请求，消耗额度和时间。 |
 | 失败请求抽样 | `COMET_CAPTURE_DIR` | 关 | 文件里是完整的提示词，可能涉及隐私，要不要落盘应由你决定。请求头（API key、token）和 URL 查询串从不保存。按失败类型限频，客户端反复重试同一个坏请求也只会留下几份；目录按文件数和总大小封顶。只在失败路径上工作，由后台协程写盘，队列满了就丢弃这份样本。Gemini 请求存的是翻译后的 chat 请求，也就是 Copilot 实际拒绝的那份。 |
