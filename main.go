@@ -77,7 +77,7 @@ func listen(addr string) (net.Listener, bool, error) {
 			os.Unsetenv("LISTEN_PID")
 			os.Unsetenv("LISTEN_FDS")
 			os.Unsetenv("LISTEN_FDNAMES")
-			ln, err := newSDListener(3) // not net.FileListener: see sdlisten.go
+			ln, err := newSDListener(3) // not net.FileListener: see sdlisten_linux.go
 			if err != nil {
 				return nil, true, err
 			}

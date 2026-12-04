@@ -7,7 +7,7 @@ After=network-online.target comet.socket
 [Service]
 # comet reports READY=1 once it serves, and STOPPING=1 when it drains
 Type=notify
-# keep the shared listening socket non-blocking: see sdlisten.go
+# keep the shared listening socket non-blocking: see sdlisten_linux.go
 NonBlocking=yes
 ExecStart=/usr/local/bin/comet serve
 EnvironmentFile=-/etc/comet/comet.env

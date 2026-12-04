@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // The listener for a socket passed by systemd.
