@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -232,5 +234,41 @@ func TestImageHardLimitOnChat(t *testing.T) {
 	parts := upstreamParts(t, h.f.requests("/chat/completions")[0].body)
 	if u := parts[1]["image_url"].(map[string]any)["url"].(string); !strings.HasPrefix(u, "data:image/jpeg;base64,") {
 		t.Fatal("8100 px image not downscaled on chat")
+	}
+}
+
+// palettedPNGWithText: a paletted PNG with a large tEXt chunk between IHDR and
+// PLTE, so the size is in the first bytes but PLTE is not.
+func palettedPNGWithText(t *testing.T, w, h, textLen int) []byte {
+	t.Helper()
+	img := image.NewPaletted(image.Rect(0, 0, w, h), color.Palette{color.Black, color.White})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	chunk := append([]byte("tEXt"), append([]byte("Comment\x00"), bytes.Repeat([]byte("x"), textLen)...)...)
+	var c bytes.Buffer
+	_ = binary.Write(&c, binary.BigEndian, uint32(len(chunk)-4))
+	c.Write(chunk)
+	_ = binary.Write(&c, binary.BigEndian, crc32.ChecksumIEEE(chunk))
+	ihdrEnd := 8 + 25
+	out := append(append(append([]byte{}, raw[:ihdrEnd]...), c.Bytes()...), raw[ihdrEnd:]...)
+	if _, _, err := image.DecodeConfig(bytes.NewReader(out)); err != nil {
+		t.Fatal("test image does not decode:", err)
+	}
+	return out
+}
+
+func TestSidePalettedPNG(t *testing.T) {
+	raw := palettedPNGWithText(t, 9000, 10, 8<<10)
+	body := []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` +
+		base64.StdEncoding.EncodeToString(raw) + `"}}]}]}`)
+	imgs := findImages(body)
+	if len(imgs) != 1 {
+		t.Fatal(len(imgs))
+	}
+	if s := imgs[0].side(body); s != 9000 {
+		t.Fatalf("side %d, want 9000", s)
 	}
 }

@@ -331,6 +331,11 @@ func (r imgRef) side(b []byte) int {
 		if err != nil {
 			return 0
 		}
+		if pngHeaderOK(head) {
+			// from IHDR, which comes first: DecodeConfig reads a paletted PNG on
+			// to PLTE, which metadata (an ICC profile, text) can push past 4 KiB
+			return int(max(binary.BigEndian.Uint32(head[16:20]), binary.BigEndian.Uint32(head[20:24])))
+		}
 		if cfg, _, err := image.DecodeConfig(bytes.NewReader(head)); err == nil {
 			return max(cfg.Width, cfg.Height)
 		}
