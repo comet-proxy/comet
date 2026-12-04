@@ -65,6 +65,7 @@
 | `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | 强制使用指定的 Copilot API 地址，不用各账号自己的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token 交换和账号信息 |
+| `COMET_UPDATE_CHECK` | `1` | 启动时查询最新版本，有更新的版本就输出 `update available`（见下文）；`0` 关闭 |
 | `HTTPS_PROXY`、`GOMEMLIMIT` | | 标准变量（下载 `fileData` 时不走 `HTTPS_PROXY`） |
 | **安装脚本 install.sh** | | |
 | `COMET_VERSION` | 最新版 | 等同 `--version` |
@@ -74,6 +75,8 @@
 | `COMET_NO_SWAP` | `0` | 等同 `--no-swap`：装完不把正在运行的 `comet@a` / `comet@b` 切到新版本 |
 
 `comet update` 同样读取 `COMET_DOWNLOAD_BASE`。
+
+comet 启动时会在日志里输出当前版本，并在后台到 `COMET_DOWNLOAD_BASE` 查询最新版本（设置了 `HTTPS_PROXY` 时走代理）。有更新的版本时输出一条 `update available`，附带升级命令。这个检查不会延迟启动，也不影响请求处理。这意味着每次启动都会向 github.com（或你的镜像）发一个请求，对方能看到本机 IP，除此之外不发送任何信息。设 `COMET_UPDATE_CHECK=0` 可关闭。
 
 ## 可选功能
 

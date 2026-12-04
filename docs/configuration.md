@@ -94,6 +94,7 @@ features that are on.
 | `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | force the Copilot API base instead of each account's `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token exchange and account info |
+| `COMET_UPDATE_CHECK` | `1` | at startup, look up the latest release and log `update available` if it is newer (see below); `0` turns it off |
 | `HTTPS_PROXY`, `GOMEMLIMIT` | | standard (`HTTPS_PROXY` is not used for `fileData` downloads) |
 
 **install.sh**
@@ -107,6 +108,8 @@ features that are on.
 | `COMET_NO_SWAP` | `0` | same as `--no-swap`: do not swap a running `comet@a` / `comet@b` onto the new binary |
 
 `comet update` reads `COMET_DOWNLOAD_BASE` too.
+
+At startup comet logs its version and, in the background, looks up the latest release at `COMET_DOWNLOAD_BASE` (through `HTTPS_PROXY` if set). If a newer one exists it logs `update available` with the command to run; the check never delays or affects serving. This means every start sends one request to github.com (or your mirror), which sees the host's IP address; nothing else is sent. Set `COMET_UPDATE_CHECK=0` to turn it off.
 
 ## Optional features
 
