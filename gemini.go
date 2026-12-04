@@ -159,7 +159,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	le := logEntry{ep: epGemini.String()}
 	defer func() {
 		le.dur = time.Since(start)
-		s.stats.observe(epGemini, le.status, le.tries)
+		s.stats.observe(epGemini, &le)
 		s.logAccess(&le)
 	}()
 	fail := func(status int, msg string) {
@@ -267,7 +267,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	if nb := s.fitImages(ctx, epChat, bb.b); nb != nil {
 		bb.replace(nb)
 	}
-	le.init, le.upIn = ri.initiator, int64(len(bb.b))
+	le.init, le.upIn, le.maxOut = ri.initiator, int64(len(bb.b)), maxOutOf(bb.b)
 	held = false
 	s.dispatch(w, r, ri, bb, &le, start)
 }
@@ -306,9 +306,8 @@ func (s *server) serveGemini(w http.ResponseWriter, resp *http.Response, cancel 
 		err := s.relay(st, resp.Body, true, cancel, f)
 		le.out = st.written
 		s.stats.streamBytes.Add(uint64(st.written))
-		if f.usage.ok {
-			le.inTok, le.outTok = f.usage.prompt, f.usage.completion
-		}
+		le.setGemUsage(f.usage)
+		le.finish = f.finish
 		if err != nil {
 			le.err = err.Error()
 		}
@@ -330,17 +329,17 @@ func (s *server) serveGemini(w http.ResponseWriter, resp *http.Response, cancel 
 		conv = append(conv, f.feed(body)...)
 		conv = append(conv, f.flush(nil)...)
 		u, ok = f.usage, true
+		le.finish = f.finish
 	} else {
 		conv, u, ok = gemConvertJSON(nil, body, g, ri.upModel, ri.requestID)
+		le.finish = mapFinish(lastStrAfter(body[max(0, len(body)-2048):], "finish_reason"))
 	}
 	if !ok {
 		le.status = 502
 		s.writeError(w, epGemini, 502, "", "cannot parse upstream response")
 		return
 	}
-	if u.ok {
-		le.inTok, le.outTok = u.prompt, u.completion
-	}
+	le.setGemUsage(u)
 	var out []byte
 	switch {
 	case upSSE:
@@ -551,7 +550,7 @@ func (s *server) handleGeminiCount(w http.ResponseWriter, r *http.Request) {
 	le := logEntry{ep: epGeminiCount.String(), id: newUUID()}
 	defer func() {
 		le.dur = time.Since(start)
-		s.stats.observe(epGeminiCount, le.status, 0)
+		s.stats.observe(epGeminiCount, &le)
 		s.logAccess(&le)
 	}()
 	bb, err := s.readRequest(r.Context(), w, r)

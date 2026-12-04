@@ -42,6 +42,11 @@ OpenAI-, Anthropic- and Gemini-compatible APIs from a single static binary.
   over to another account only before the first byte reaches the client. OAuth
   and fine-grained PAT tokens are both supported, and the tokens file is
   hot-reloaded.
+- **Upgrades that drop nothing.** `comet update` downloads and verifies a release,
+  then `comet swap` hands over between two systemd instances: the new one serves
+  new connections at once, the old one finishes its streams. Measured with a 40 s
+  stream and about 20 requests per second: the stream completed, no request failed,
+  the longest wait was 46 ms. A plain restart made new requests wait 12 s.
 - **Little to configure.** A token and a listen address are enough. Every optional
   feature has its own switch; see [docs/configuration.md](docs/configuration.md).
 
@@ -63,7 +68,7 @@ Run them yourself with `go test -run '^$' -bench . ./...` and `scripts/soak.sh`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# options: sh -s -- --version v0.2.0 --dir ~/.local/bin --systemd
+# options: sh -s -- --version v0.5.0 --dir ~/.local/bin --systemd [--swap]
 # or from source: go install github.com/comet-proxy/comet@latest
 
 comet login          # GitHub device flow; saves to ~/.config/comet/tokens
@@ -102,7 +107,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-my-key
 | `POST /v1beta/models/{m}:streamGenerateContent` | `/chat/completions` | `?alt=sse` or the JSON-array stream |
 | `POST /v1beta/models/{m}:countTokens` | — | local estimate |
 | `GET /v1beta/models[/{m}]` | — | Gemini-shaped list of chat-capable models |
-| `GET /healthz` | — | no auth; 200 when any account is usable |
+| `GET /healthz` | — | no auth; 200 when any account is usable, 503 while shutting down |
 | `POST /v1/alpha/search` | `/responses` + `web_search` | Codex web search; only with `COMET_WEB_SEARCH=1` |
 | `GET /stats`, `GET /metrics` | — | JSON / Prometheus text; need an API key |
 
@@ -188,11 +193,51 @@ amd64 or arm64) and checks it against the release's `SHA256SUMS`. It installs to
 curl or wget.
 
 - **systemd:** `deploy/comet.socket` and `deploy/comet.service` use socket
-  activation, DynamicUser, a 512 MB memory cap and a tokens file loaded with
-  `LoadCredential`. Restarts do not refuse connections, because systemd holds the
-  socket in the meantime.
+  activation, `Type=notify`, DynamicUser, a 512 MB memory cap and a tokens file
+  loaded with `LoadCredential`. Restarts do not refuse connections, because systemd
+  holds the socket in the meantime, but new requests wait until the old process
+  has finished its streams (up to `COMET_DRAIN_TIMEOUT`). For upgrades without
+  that wait, run two instances (below).
 - **Docker:** `docker build -f deploy/Dockerfile -t comet .`, then mount `/data`
   for the tokens file and set `COMET_API_KEYS`.
+- **Logs:** logfmt, to the journal or a rotated file; tokens never appear. Access
+  lines carry token usage, the finish reason and the request's output limit, so a
+  cut-off answer is visible. *(Opt-in:)* `COMET_CAPTURE_DIR` saves the bodies of
+  requests Copilot rejects, rate-limited and capped, to replay failures.
+
+### Upgrading without downtime
+
+Two instances, `comet@a` and `comet@b` (`deploy/comet@.service`), share
+`comet.socket`; normally one runs. Set it up once:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd --swap
+sudo systemctl disable --now comet.service 2>/dev/null
+sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket
+```
+
+Then upgrade with either of:
+
+```sh
+sudo comet update                 # latest release; or: sudo comet update -version v0.6.0
+curl -fsSL .../install.sh | sh    # same thing: install.sh swaps when comet@a/b runs
+```
+
+Both download the release, check its SHA-256 and replace the binary, then run
+`comet swap`, which you can also run by hand after installing a binary yourself:
+
+1. start the idle instance on the new binary. systemd returns once it reports
+   ready, and if it fails to start, the old instance just keeps serving;
+2. stop the old instance without waiting. It stops accepting, answers requests
+   on its keep-alive connections with `Connection: close` for up to
+   `COMET_DRAIN_IDLE` (15 s), and lets in-flight streams finish for up to
+   `COMET_DRAIN_TIMEOUT` (10 min). New connections go to the new instance
+   meanwhile.
+
+The live instance alternates between `a` and `b`; `systemctl status 'comet@*'`
+shows which. A swap right after another is refused while the previous old
+instance is still draining. Outside systemd (or with one instance),
+`comet update` only replaces the binary and tells you to restart.
 
 comet does not terminate TLS. Put Caddy, nginx or a CDN in front of it. comet
 accepts h2c from such a proxy.

@@ -22,6 +22,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把一个或多个 Copi
   - 按状态码冷却：429 按 `Retry-After`，402 一直冷却到额度重置日。
   - 只在客户端收到第一个字节之前换号。
   - 支持 OAuth 和细粒度 PAT 两种 token，tokens 文件热加载。
+- **升级不丢请求**：`comet update` 下载并校验新版本，再由 `comet swap` 在两个 systemd 实例之间交接：新实例立刻接新连接，旧实例把在途的流跑完再退出。实测带着一路 40 秒的流和每秒约 20 个请求升级：流完整跑完，没有请求失败，最长等待 46 毫秒；普通重启时新请求要等 12 秒。
 - **配置少**：一个 token 加一个监听地址就能跑，每个可选功能都有独立开关。
 
 ## 性能
@@ -42,7 +43,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把一个或多个 Copi
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
-# 可选参数：sh -s -- --version v0.2.0 --dir ~/.local/bin --systemd
+# 可选参数：sh -s -- --version v0.5.0 --dir ~/.local/bin --systemd [--swap]
 # 也可以从源码装：go install github.com/comet-proxy/comet@latest
 
 comet login     # 设备码登录，token 写入 ~/.config/comet/tokens
@@ -73,10 +74,34 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
   - 只走 `/responses` 的模型（GPT-5 系）从 Gemini 入口调用返回 400。
   - 不支持 `cachedContent`、googleSearch 以外的内置工具、`candidateCount` 大于 1。
 - **凭据**：`gho_` 和 `ghu_` 会换成 Copilot 短时 token 并自动刷新；`github_pat_` 直接当 Bearer 用。
-- **可观测**：`/healthz` 免鉴权；`/stats` 和 `/metrics` 需要 key。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。
+- **可观测**：`/healthz` 免鉴权，退出过程中返回 503；`/stats` 和 `/metrics` 需要 key。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
 - **部署**：
   - `install.sh` 从 GitHub Release 下载对应平台的二进制并校验 SHA256；加 `--systemd` 还会装好 systemd 单元。
-  - `deploy/` 下提供 socket 激活单元（重启期间不拒绝连接）和 Dockerfile。
+  - `deploy/` 下提供 socket 激活单元和 Dockerfile。单实例重启时不拒绝连接，但新请求要等旧进程把流跑完（最长 `COMET_DRAIN_TIMEOUT`）；不想等就用下面的双实例。
+
+## 不中断升级
+
+两个实例 `comet@a`、`comet@b`（`deploy/comet@.service`）共用 `comet.socket`，平时只跑一个。先做一次设置：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh -s -- --systemd --swap
+sudo systemctl disable --now comet.service 2>/dev/null
+sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket
+```
+
+之后升级用下面任意一种：
+
+```sh
+sudo comet update                 # 最新版；指定版本：sudo comet update -version v0.6.0
+curl -fsSL .../install.sh | sh    # 效果相同：检测到 comet@a/b 在跑就会自动切换
+```
+
+两种方式都会下载发布包、校验 SHA-256、替换二进制，然后执行 `comet swap`。自己换了二进制的话，也可以手动执行 `comet swap`，它做两件事：
+
+1. 用新二进制启动空闲的那个实例。systemd 要等它报告就绪才返回；启动失败的话旧实例照常服务。
+2. 不等待地停掉旧实例。旧实例停止接新连接，在 `COMET_DRAIN_IDLE`（15 秒）内给已有长连接上的请求回 `Connection: close`，并让在途的流最多跑 `COMET_DRAIN_TIMEOUT`（10 分钟）。这期间新连接都由新实例处理。
+
+在线的实例在 `a` 和 `b` 之间轮换，`systemctl status 'comet@*'` 可以看到当前是哪个。上一次切换的旧实例还在排空时，再次切换会被拒绝。不在 systemd 下（或只有一个实例）时，`comet update` 只替换二进制并提示你重启。
 
 ## 配置
 

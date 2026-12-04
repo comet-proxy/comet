@@ -13,6 +13,7 @@ type reqInfo struct {
 	model     string // as sent by the client
 	upModel   string // as sent upstream
 	stream    bool
+	maxOut    int64  // max_tokens / max_completion_tokens / max_output_tokens
 	initiator string // "user" or "agent"
 	vision    bool
 	sess      uint64
@@ -39,10 +40,13 @@ const (
 	kStop
 	kTools
 	kToolChoice
+	kMaxTokens
+	kMaxCompletion
+	kMaxOutput
 	kCount
 )
 
-var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "instructions", "prompt_cache_key", "metadata", "stop", "tools", "tool_choice"}
+var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "instructions", "prompt_cache_key", "metadata", "stop", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "max_output_tokens"}
 
 var errBadJSON = errors.New("request body is not a JSON object")
 
@@ -56,6 +60,11 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	ri.modelSpan = m[kModel].value
 	ri.model = strValue(b, m[kModel].value)
 	ri.stream = isTrue(b, m[kStream].value)
+	for _, k := range [3]int{kMaxTokens, kMaxCompletion, kMaxOutput} {
+		if v, ok := intValue(b, m[k].value); ok {
+			ri.maxOut = v
+		}
+	}
 	if ri.ep == epCount {
 		return nil
 	}
@@ -128,6 +137,20 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 		ri.cacheKeyMissing = !m[kPromptCacheKey].found()
 	}
 	return nil
+}
+
+// maxOutOf reads the output limit of a chat / responses / messages body.
+func maxOutOf(b []byte) int64 {
+	var m [3]member
+	if !scanTop(b, m[:], "max_tokens", "max_completion_tokens", "max_output_tokens") {
+		return 0
+	}
+	for i := range m {
+		if v, ok := intValue(b, m[i].value); ok {
+			return v
+		}
+	}
+	return 0
 }
 
 func isNullOrEmptyArray(b []byte, sp span) bool {

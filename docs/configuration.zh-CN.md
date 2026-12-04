@@ -27,13 +27,19 @@
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用） |
 | `COMET_KEEPALIVE` | `25s` | 在 SSE 事件边界发 `: ping`；设为 `0` 关闭 |
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | 流式请求等上游响应头超过这个时间，就先发响应头和保活；设为 `0` 关闭 |
-| `COMET_DRAIN_TIMEOUT` | `60s` | 优雅退出时等待在途请求的时间 |
+| `COMET_DRAIN_IDLE` | `5s`（`comet@.service` 里是 `15s`） | 退出时，在这段时间内给已有长连接上的请求回 `Connection: close`，让客户端自己弃用这些连接，避免和服务端关闭空闲连接撞上；没有空闲连接时提前结束。只在 socket 激活时生效（comet 自己占端口时缩到 1 秒，因为这期间新连接会被拒绝） |
+| `COMET_DRAIN_TIMEOUT` | `60s`（`comet@.service` 里是 `10m`） | 退出时等待在途请求的时间，到时强制断开。单实例时新连接要排队等这么久；双实例（`comet swap`）时由另一个实例接新连接，所以可以设得长 |
 | `COMET_COOLDOWN_402` | `6h` | 拿不到额度重置日时，402 的冷却时长 |
 | **日志** | | |
-| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式） |
+| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求 |
 | `COMET_LOG_FILE` | – | 日志写入这个文件而不是 stderr（systemd 下 stderr 由 journald 管理） |
 | `COMET_LOG_MAX_SIZE` | `64MiB` | 文件写到这个大小就轮转，最小 1 MiB |
-| `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate |
+| `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。双实例（`comet@a`、`comet@b`）时用 journald，或者每个实例一个文件：两个进程不能轮转同一个文件 |
+| **诊断** | | |
+| `COMET_CAPTURE_DIR` | –（关） | Copilot 以 4xx 拒绝的请求（401/402/403/429 除外），把请求体存成 JSON 文件放在这里，用来复现问题。相对路径按 systemd 的 `$STATE_DIRECTORY` 解析，写 `captures` 就落在 `/var/lib/comet/captures`（`comet@` 实例是 `/var/lib/comet/<实例>/captures`） |
+| `COMET_CAPTURE_PER_HOUR` | `2` | 每类失败（上游模型、状态码、数字抹掉后的错误信息）每小时最多存几份 |
+| `COMET_CAPTURE_MAX_FILES` | `200` | 文件数超过这个就删最旧的 |
+| `COMET_CAPTURE_MAX_SIZE` | `256MiB` | 总大小超过这个也删最旧的 |
 | **请求处理** | | |
 | `COMET_STRIP_PARTS` | `1` | Copilot 不收的内容（音频、文件）换成占位说明；设为 `0` 则返回 400 |
 | `COMET_STRIP_STALE_REASONING` | `1` | Responses：遇到过期的 `encrypted_content` 时去掉后重试 |
@@ -72,6 +78,9 @@
 | `COMET_INSTALL_DIR` | `/usr/local/bin` | 等同 `--dir` |
 | `COMET_DOWNLOAD_BASE` | GitHub Releases | 发布文件的镜像地址 |
 | `COMET_RAW_BASE` | raw.githubusercontent.com | systemd 单元文件的镜像地址 |
+| `COMET_NO_SWAP` | `0` | 等同 `--no-swap`：装完不把正在运行的 `comet@a` / `comet@b` 切到新版本 |
+
+`comet update` 同样读取 `COMET_DOWNLOAD_BASE`。
 
 ## 可选功能
 
@@ -90,6 +99,7 @@
 | 视频抽帧 | `COMET_VIDEO_FRAMES` | 关 | Gemini 入口的 `video/*` 均匀抽帧，每 16 帧拼成一张 4x4 宫格 JPEG，最多 `COMET_VIDEO_MAX_SHEETS` 张，并附说明告诉模型没有音轨。需要宿主机装 ffmpeg 和 ffprobe，比较耗 CPU。播放列表和 concat 脚本一律拒绝，ffmpeg 只允许读本地文件。 |
 | 下载 `fileData` 链接 | `COMET_FETCH_URLS` | 关 | 下载 http(s) 链接的 `fileData`，按内联数据处理：图片、视频（配合抽帧）、docx、文本和 JSON。这会让 comet 去访问客户端指定的地址，所以要手动开启。内网、回环、链路本地和 CGNAT 地址在建立连接时拦截，重定向和 DNS 重绑定也在拦截范围内。限额：单个文件 `COMET_FETCH_MAX_BYTES`，每个请求最多 10 个文件、合计 64 MiB。链接的查询串不会写进日志，也不会出现在发给模型的说明里。 |
 | 联网搜索 | `COMET_WEB_SEARCH` | 关 | 每次搜索都是一次额外的 Copilot 请求，消耗额度和时间。 |
+| 失败请求抽样 | `COMET_CAPTURE_DIR` | 关 | 文件里是完整的提示词，可能涉及隐私，要不要落盘应由你决定。请求头（API key、token）和 URL 查询串从不保存。按失败类型限频，客户端反复重试同一个坏请求也只会留下几份；目录按文件数和总大小封顶。只在失败路径上工作，由后台协程写盘，队列满了就丢弃这份样本。Gemini 请求存的是翻译后的 chat 请求，也就是 Copilot 实际拒绝的那份。 |
 
 ### 联网搜索
 - Copilot 没有 googleSearch 工具。开启后，Gemini 请求里的 googleSearch 会换成一个 `web_search(query)` 函数。

@@ -80,7 +80,7 @@ func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
 	le := logEntry{ep: epCount.String(), id: newUUID()}
 	defer func() {
 		le.dur = time.Since(start)
-		s.stats.observe(epCount, le.status, 0)
+		s.stats.observe(epCount, &le)
 		s.logAccess(&le)
 	}()
 	bb, err := s.readRequest(r.Context(), w, r)

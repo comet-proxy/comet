@@ -9,6 +9,12 @@
 #   --version <tag>   COMET_VERSION       release tag, default: latest
 #   --dir <path>      COMET_INSTALL_DIR   install directory, default: /usr/local/bin
 #   --systemd                             also install systemd units (Linux, needs root)
+#   --swap                                with --systemd: run two instances (comet@a, comet@b)
+#                                         so upgrades never drop a request
+#   --no-swap             COMET_NO_SWAP=1 do not restart comet@a / comet@b after installing
+#
+# When comet@a or comet@b is running, the new binary is put in service with
+# `comet swap`: the idle instance starts on it, the old one drains and exits.
 set -eu
 
 REPO="comet-proxy/comet"
@@ -16,6 +22,8 @@ BASE="${COMET_DOWNLOAD_BASE:-https://github.com/$REPO/releases}"
 VERSION="${COMET_VERSION:-latest}"
 DIR="${COMET_INSTALL_DIR:-/usr/local/bin}"
 SYSTEMD=0
+SWAP=0
+NOSWAP="${COMET_NO_SWAP:-0}"
 
 say() { printf 'comet-install: %s\n' "$*" >&2; }
 die() { say "error: $*"; exit 1; }
@@ -27,7 +35,9 @@ while [ $# -gt 0 ]; do
 	--dir) DIR="${2:?--dir needs a path}"; shift 2 ;;
 	--dir=*) DIR="${1#*=}"; shift ;;
 	--systemd) SYSTEMD=1; shift ;;
-	-h|--help) sed -n '2,13p' "$0" 2>/dev/null || true; exit 0 ;;
+	--swap) SWAP=1; shift ;;
+	--no-swap) NOSWAP=1; shift ;;
+	-h|--help) sed -n '2,17p' "$0" 2>/dev/null || true; exit 0 ;;
 	*) die "unknown option: $1" ;;
 	esac
 done
@@ -111,25 +121,57 @@ $SUDO cp "$BIN" "$DIR/.comet.new"
 $SUDO mv -f "$DIR/.comet.new" "$DIR/comet"
 say "installed $("$DIR/comet" version 2>/dev/null || echo "$DIR/comet")"
 
+[ "$SWAP" = 0 ] || [ "$SYSTEMD" = 1 ] || die "--swap needs --systemd"
+SUDO_S=""; [ "$(id -u)" -eq 0 ] || SUDO_S=sudo
+
+# instances: comet@a / comet@b running?
+instances_running() {
+	command -v systemctl >/dev/null 2>&1 || return 1
+	systemctl is-active --quiet comet@a.service || systemctl is-active --quiet comet@b.service
+}
+
 if [ "$SYSTEMD" = 1 ]; then
 	[ "$OS" = linux ] || die "--systemd is Linux only"
 	command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
 	RAW="${COMET_RAW_BASE:-https://raw.githubusercontent.com/$REPO/$VERSION}"
-	for f in comet.service comet.socket comet.env.example; do
+	for f in comet.service comet@.service comet.socket comet.env.example; do
 		fetch "$RAW/deploy/$f" "$TMP/$f" || die "download failed: deploy/$f"
 	done
-	SUDO_S=""; [ "$(id -u)" -eq 0 ] || SUDO_S=sudo
-	sed "s#/usr/local/bin/comet#$DIR/comet#" "$TMP/comet.service" > "$TMP/comet.service.out"
-	$SUDO_S install -m 644 "$TMP/comet.service.out" /etc/systemd/system/comet.service
+	for f in comet.service comet@.service; do
+		sed "s#/usr/local/bin/comet#$DIR/comet#" "$TMP/$f" > "$TMP/$f.out"
+		$SUDO_S install -m 644 "$TMP/$f.out" "/etc/systemd/system/$f"
+	done
 	$SUDO_S install -m 644 "$TMP/comet.socket" /etc/systemd/system/comet.socket
 	$SUDO_S install -d -m 755 /etc/comet
 	[ -e /etc/comet/comet.env ] || $SUDO_S install -m 600 "$TMP/comet.env.example" /etc/comet/comet.env
 	[ -e /etc/comet/tokens ] || $SUDO_S install -m 600 /dev/null /etc/comet/tokens
+	if [ "$SWAP" = 1 ]; then
+		$SUDO_S install -d -m 755 /etc/systemd/system/comet.socket.d
+		printf '[Socket]\nService=comet@a.service\n' > "$TMP/instances.conf"
+		$SUDO_S install -m 644 "$TMP/instances.conf" /etc/systemd/system/comet.socket.d/instances.conf
+	fi
 	$SUDO_S systemctl daemon-reload
-	say "systemd units installed. Next:"
-	say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
-	say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
-	say "  3. sudo systemctl enable --now comet.socket"
+	if instances_running; then
+		: # upgrade of a two-instance setup: swapped below
+	elif [ "$SWAP" = 1 ]; then
+		say "systemd units installed for two instances. Next:"
+		say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
+		say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
+		say "  3. sudo systemctl disable --now comet.service 2>/dev/null; sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket"
+		say "  upgrades: rerun this installer, or install the binary and run: sudo comet swap"
+		exit 0
+	else
+		say "systemd units installed. Next:"
+		say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
+		say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
+		say "  3. sudo systemctl enable --now comet.socket"
+		exit 0
+	fi
+fi
+
+if [ "$NOSWAP" != 1 ] && instances_running; then
+	say "swapping the running instance onto the new binary"
+	$SUDO_S "$DIR/comet" swap || die "swap failed; the old instance keeps serving"
 	exit 0
 fi
 

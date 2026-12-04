@@ -25,8 +25,22 @@ type logEntry struct {
 	ttfb, dur                          time.Duration
 	in, out, upIn                      int64
 	searches                           int
-	inTok, outTok                      int64
+	inTok, outTok, cacheTok, reasonTok int64
+	maxOut                             int64  // output limit the request set
+	finish                             string // finish / stop reason
 	err                                string
+}
+
+// setTail records what the end of the response said.
+func (le *logEntry) setTail(u tailUsage) {
+	le.inTok, le.outTok, le.cacheTok, le.reasonTok, le.finish = u.in, u.out, u.cached, u.reasoning, u.finish
+}
+
+// setGemUsage records the usage of a translated (Gemini) response.
+func (le *logEntry) setGemUsage(u gemUsage) {
+	if u.ok {
+		le.inTok, le.outTok, le.cacheTok, le.reasonTok = u.prompt, u.completion, u.cached, u.reasoning
+	}
 }
 
 // handleGenerate serves the chat / responses / messages / embeddings endpoints.
@@ -36,7 +50,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	le := logEntry{ep: ep.String()}
 	defer func() {
 		le.dur = time.Since(start)
-		s.stats.observe(ep, le.status, le.tries)
+		s.stats.observe(ep, &le)
 		s.logAccess(&le)
 	}()
 
@@ -84,7 +98,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		s.writeError(w, ep, 400, "invalid_request_error", err.Error())
 		return
 	}
-	le.model, le.stream = ri.model, ri.stream
+	le.model, le.stream, le.maxOut = ri.model, ri.stream, ri.maxOut
 	if ri.model == "" {
 		le.status = 400
 		s.writeError(w, ep, 400, "invalid_request_error", "missing model")
@@ -290,6 +304,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 			}
 			// the request itself is wrong: another account will not help
 			s.stats.attempts.add("4xx")
+			s.capture.add(ri, r.URL.Path, st, body, bb)
 			le.status = st
 			le.err = clip(bytes.TrimSpace(body), 300)
 			s.writeUpstreamFailure(w, ri, f)
@@ -403,7 +418,7 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 	err := s.relay(st, resp.Body, sse, cancel, pin)
 	le.out = st.written
 	s.stats.streamBytes.Add(uint64(st.written))
-	le.inTok, le.outTok = usageFromTail(st.tail.bytes())
+	le.setTail(readTail(st.tail.bytes(), ri.ep))
 	if err != nil {
 		le.err = err.Error()
 		if errors.Is(err, context.Canceled) {

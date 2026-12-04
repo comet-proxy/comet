@@ -18,6 +18,8 @@ import (
 
 type server struct {
 	cfg      *Config
+	capture  *capturer   // nil unless COMET_CAPTURE_DIR is set
+	draining atomic.Bool // SIGTERM received: answers carry Connection: close
 	pool     *pool
 	gh       *githubClient
 	upstream *http.Client
@@ -67,6 +69,7 @@ func newServer(cfg *Config, p *pool) *server {
 		started:  time.Now(),
 	}
 	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, webBase: cfg.GitHubWeb, cfg: cfg, now: time.Now}
+	s.capture = newCapturer(cfg, s.stats)
 	s.setKeys(cfg.APIKeys)
 	return s
 }
@@ -162,6 +165,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "internal error", 500)
 		}
 	}()
+	if s.draining.Load() {
+		// shutting down: the client should open its next request on a new
+		// connection (another instance, or this one's successor)
+		w.Header().Set("Connection", "close")
+	}
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/v1/") && path != "/v1/messages" && path != "/v1/messages/count_tokens" {
 		path = path[3:]
@@ -169,7 +177,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ep endpoint
 	switch path {
 	case "/healthz":
-		if s.pool.anyAvailable() {
+		if s.draining.Load() {
+			http.Error(w, "draining", 503)
+		} else if s.pool.anyAvailable() {
 			_, _ = w.Write([]byte("ok\n"))
 		} else {
 			http.Error(w, "no available account", 503)

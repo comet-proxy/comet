@@ -36,17 +36,27 @@ features that are on.
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming) |
 | `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries; `0` disables |
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | streaming: send headers and keepalives if upstream headers take longer; `0` disables |
-| `COMET_DRAIN_TIMEOUT` | `60s` | graceful shutdown |
+| `COMET_DRAIN_IDLE` | `5s` (`15s` in `comet@.service`) | shutdown: answer requests on open keep-alive connections with `Connection: close` for up to this long, so clients retire them instead of racing a server-side close; ends early once no connection is idle. Only under socket activation (when comet owns the port it is cut to 1 s, because new connections are refused meanwhile) |
+| `COMET_DRAIN_TIMEOUT` | `60s` (`10m` in `comet@.service`) | shutdown: wait this long for in-flight requests, then close them. With one instance, new connections queue for that time; with two (`comet swap`) the other instance serves them, so the wait can be long |
 | `COMET_COOLDOWN_402` | `6h` | 402 cooldown when the reset date is unknown |
 
 **Logging**
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_LOG` | `access` | `access`, `error` or `off` (logfmt) |
+| `COMET_LOG` | `access` | `access`, `error` or `off` (logfmt). An access line has `status`, `tries`, `ttfb_ms` (upstream headers), `dur_ms`, bytes, and from the response `in_tok`, `out_tok`, `cached_tok`, `reason_tok` and `finish` (the finish / stop reason, e.g. `length`, `max_tokens`, `incomplete`, `MAX_TOKENS`), plus `max_out`, the output limit the request set. `finish` next to `max_out` shows whether an answer was cut at its limit; `/stats` counts those as `truncated_outputs` |
 | `COMET_LOG_FILE` | – | write logs to this file instead of stderr (stderr goes to journald under systemd) |
 | `COMET_LOG_MAX_SIZE` | `64MiB` | rotate when the file would exceed this (minimum 1 MiB) |
-| `COMET_LOG_MAX_FILES` | `5` | rotated files kept (`comet.log.1` … `.5`); older ones are deleted, so the logs never use more than about (files+1) x size. `SIGHUP` reopens the file for an external logrotate. |
+| `COMET_LOG_MAX_FILES` | `5` | rotated files kept (`comet.log.1` … `.5`); older ones are deleted, so the logs never use more than about (files+1) x size. `SIGHUP` reopens the file for an external logrotate. With two instances (`comet@a`, `comet@b`) use the journal or a file per instance: two processes must not rotate the same file. |
+
+**Diagnostics**
+
+| Variable | Default | |
+|---|---|---|
+| `COMET_CAPTURE_DIR` | – (off) | save the body of requests Copilot rejects with a 4xx (not 401/402/403/429) as JSON files here, to replay failures. A relative path is resolved against systemd's `$STATE_DIRECTORY`, so `captures` lands in `/var/lib/comet/captures` (`/var/lib/comet/<instance>/captures` for `comet@`) |
+| `COMET_CAPTURE_PER_HOUR` | `2` | files per hour per kind of failure (upstream model, status, error message with numbers masked) |
+| `COMET_CAPTURE_MAX_FILES` | `200` | the oldest files are deleted beyond this |
+| `COMET_CAPTURE_MAX_SIZE` | `256MiB` | and beyond this total size |
 
 **Request handling**
 
@@ -101,6 +111,9 @@ features that are on.
 | `COMET_INSTALL_DIR` | `/usr/local/bin` | same as `--dir` |
 | `COMET_DOWNLOAD_BASE` | GitHub releases | mirror for the release assets |
 | `COMET_RAW_BASE` | raw.githubusercontent.com | mirror for the systemd unit files |
+| `COMET_NO_SWAP` | `0` | same as `--no-swap`: do not swap a running `comet@a` / `comet@b` onto the new binary |
+
+`comet update` reads `COMET_DOWNLOAD_BASE` too.
 
 ## Optional features
 
@@ -121,6 +134,7 @@ would otherwise fail. The other features are off.
 | Video frames | `COMET_VIDEO_FRAMES` | off | On the Gemini endpoint, `video/*` parts become 4x4 contact sheets of evenly spaced frames, at most `COMET_VIDEO_MAX_SHEETS` JPEGs, with a note saying audio is missing. It needs `ffmpeg` and `ffprobe` on the host and costs CPU. Playlists and concat scripts are refused, and ffmpeg may only read the local file. |
 | Download `fileData` URLs | `COMET_FETCH_URLS` | off | `fileData` parts with an http(s) URL are downloaded and treated as inline data: images, video (with video frames), docx, and text/JSON. This makes comet fetch addresses chosen by clients, so it is opt-in. Private, loopback, link-local and CGNAT addresses are blocked at connect time (this also covers redirects and DNS rebinding). Limits: `COMET_FETCH_MAX_BYTES` per file, 10 files and 64 MiB per request. Query strings never appear in logs or notes. |
 | Web search | `COMET_WEB_SEARCH` | off | See below. Each search is an extra Copilot request, which costs quota and time. |
+| Failed-request capture | `COMET_CAPTURE_DIR` | off | The files hold whole prompts, which may be private, so writing them to disk is your call. Request headers (API keys, tokens) and query strings are never saved. Samples are rate-limited per kind of failure, so a client retrying a broken request in a loop leaves a few files, and the directory is capped by count and size. Work happens only on the failure path, in a background writer; a full queue drops the sample. For Gemini requests the saved body is the translated chat request, which is what Copilot rejected. |
 
 ### Web search
 

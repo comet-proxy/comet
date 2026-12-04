@@ -449,3 +449,42 @@ func forEachElem(b []byte, sp span, fn func(el span) bool) {
 		i = next
 	}
 }
+
+// intValue parses a non-negative JSON integer at sp.
+func intValue(b []byte, sp span) (int64, bool) {
+	if !sp.ok() || sp.end-sp.start > 18 {
+		return 0, false
+	}
+	var v int64
+	for _, c := range b[sp.start:sp.end] {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	return v, true
+}
+
+// lastStrAfter returns the string value of the last `"key":"..."` in b,
+// skipping occurrences whose value is not a string (null). It never decodes
+// escapes: it is meant for short enum-like values.
+func lastStrAfter(b []byte, key string) string {
+	pat := make([]byte, 0, len(key)+3)
+	pat = append(pat, '"')
+	pat = append(pat, key...)
+	pat = append(pat, '"', ':')
+	end := len(b)
+	for {
+		i := bytes.LastIndex(b[:end], pat)
+		if i < 0 {
+			return ""
+		}
+		j := skipWS(b, i+len(pat))
+		if j < len(b) && b[j] == '"' {
+			if k := bytes.IndexByte(b[j+1:], '"'); k >= 0 && k <= 64 {
+				return string(b[j+1 : j+1+k])
+			}
+		}
+		end = i
+	}
+}

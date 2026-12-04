@@ -67,14 +67,20 @@ type stats struct {
 	searchCalls     atomic.Uint64
 	searchErrors    atomic.Uint64
 	alphaSearches   atomic.Uint64
+	truncated       atomic.Uint64 // answers that stopped at the output limit
+	capturesSaved   atomic.Uint64
+	capturesDropped atomic.Uint64 // over the hourly sample or the write queue
 }
 
 func newStats() *stats { return &stats{} }
 
-func (st *stats) observe(ep endpoint, status, tries int) {
-	st.requests.add(ep.String() + " " + strconv.Itoa(status))
-	if tries > 1 {
-		st.retries.Add(uint64(tries - 1))
+func (st *stats) observe(ep endpoint, le *logEntry) {
+	st.requests.add(ep.String() + " " + strconv.Itoa(le.status))
+	if le.tries > 1 {
+		st.retries.Add(uint64(le.tries - 1))
+	}
+	if truncatedFinish(le.finish) {
+		st.truncated.Add(1)
 	}
 }
 
@@ -175,6 +181,9 @@ func (s *server) featureStats() map[string]uint64 {
 		"search_calls":             st.searchCalls.Load(),
 		"search_errors":            st.searchErrors.Load(),
 		"alpha_searches":           st.alphaSearches.Load(),
+		"truncated_outputs":        st.truncated.Load(),
+		"captures_saved":           st.capturesSaved.Load(),
+		"captures_dropped":         st.capturesDropped.Load(),
 	}
 }
 
@@ -352,6 +361,21 @@ func (s *server) logAccess(le *logEntry) {
 	if le.outTok > 0 {
 		b = append(b, " out_tok="...)
 		b = strconv.AppendInt(b, le.outTok, 10)
+	}
+	if le.cacheTok > 0 {
+		b = append(b, " cached_tok="...)
+		b = strconv.AppendInt(b, le.cacheTok, 10)
+	}
+	if le.reasonTok > 0 {
+		b = append(b, " reason_tok="...)
+		b = strconv.AppendInt(b, le.reasonTok, 10)
+	}
+	if le.maxOut > 0 {
+		b = append(b, " max_out="...)
+		b = strconv.AppendInt(b, le.maxOut, 10)
+	}
+	if le.finish != "" {
+		b = appendKV(b, "finish", le.finish)
 	}
 	if le.err != "" {
 		b = appendKV(b, "err", le.err)

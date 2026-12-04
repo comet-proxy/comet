@@ -1,0 +1,50 @@
+[Unit]
+Description=comet - GitHub Copilot reverse proxy (instance %i)
+Documentation=https://github.com/comet-proxy/comet
+Requires=comet.socket
+After=network-online.target comet.socket
+# Two instances, comet@a and comet@b, share comet.socket for zero-downtime
+# upgrades: install the new binary, then run `comet swap` (or rerun
+# install.sh, which does it). The socket needs Service=comet@a.service, which
+# install.sh --swap sets in /etc/systemd/system/comet.socket.d/instances.conf.
+
+[Service]
+# comet reports READY=1 once it serves, and STOPPING=1 when it drains
+Type=notify
+Sockets=comet.socket
+# the socket is shared with the other instance: spawning one must not make it
+# blocking for the one that serves (systemd clears O_NONBLOCK by default)
+NonBlocking=yes
+ExecStart=/usr/local/bin/comet serve
+# The other instance takes new connections while this one drains, so long
+# streams can finish. comet.env may override these.
+Environment=COMET_DRAIN_IDLE=15s
+Environment=COMET_DRAIN_TIMEOUT=10m
+EnvironmentFile=-/etc/comet/comet.env
+Environment=GOMEMLIMIT=384MiB
+Environment=COMET_TOKENS_FILE=%d/tokens
+LoadCredential=tokens:/etc/comet/tokens
+DynamicUser=yes
+# writable /var/lib/comet/<instance>; a relative COMET_CAPTURE_DIR lands here
+StateDirectory=comet/%i
+Restart=always
+RestartSec=1
+TimeoutStopSec=11min
+MemoryMax=512M
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

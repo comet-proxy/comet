@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -22,6 +23,9 @@ Usage:
   comet [serve] [-listen addr] [-tokens file] [-keys k1,k2]
   comet login [label]   sign in with GitHub (device flow) and save the token
   comet check           verify every account in the tokens file
+  comet swap            zero-downtime restart of comet@a / comet@b (systemd)
+  comet update [-version tag] [-no-swap]
+                        install a release from GitHub, then swap it in
   comet version
 
 Configuration is by environment variables (COMET_*); see README.md.
@@ -47,6 +51,10 @@ func main() {
 		if cfg, err = loadConfig(args); err == nil {
 			err = runCheck(cfg)
 		}
+	case "swap":
+		err = runSwap(args)
+	case "update":
+		err = runUpdate(args)
 	case "version", "-v", "--version":
 		fmt.Printf("comet %s %s/%s %s\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "help", "-h", "--help":
@@ -69,10 +77,11 @@ func listen(addr string) (net.Listener, bool, error) {
 			os.Unsetenv("LISTEN_PID")
 			os.Unsetenv("LISTEN_FDS")
 			os.Unsetenv("LISTEN_FDNAMES")
-			f := os.NewFile(3, "systemd-socket")
-			ln, err := net.FileListener(f)
-			f.Close()
-			return ln, true, err
+			ln, err := newSDListener(3) // not net.FileListener: see sdlisten.go
+			if err != nil {
+				return nil, true, err
+			}
+			return ln, true, nil
 		}
 	}
 	ln, err := net.Listen("tcp", addr)
@@ -147,6 +156,8 @@ func runServe(args []string) error {
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          nil,
 	}
+	ct := &connTracker{}
+	hs.ConnState = ct.track
 	var protos http.Protocols
 	protos.SetHTTP1(true)
 	protos.SetUnencryptedHTTP2(true)
@@ -162,6 +173,7 @@ func runServe(args []string) error {
 		}
 	}
 	logEvent("comet listening", "addr", addr, "version", version, "accounts", itoa(len(p.list())), "auth", auth, "features", cfg.features())
+	sdNotify("READY=1")
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -170,12 +182,95 @@ func runServe(args []string) error {
 		return err
 	case <-sig:
 	}
-	logEvent("shutting down", "drain", cfg.Drain.String())
+	drain(s, hs, ln, ct, cfg, activated)
+	stop()
+	return nil
+}
+
+// drain shuts down without losing requests:
+//  1. stop accepting. Under socket activation the listening socket stays with
+//     systemd (and with the other instance of comet@a / comet@b), so new
+//     connections are queued or served elsewhere, never refused;
+//  2. for up to COMET_DRAIN_IDLE, answer requests on open keep-alive
+//     connections with "Connection: close", so clients retire those
+//     connections themselves. Closing an idle connection from the server side
+//     races with a client that is just reusing it ("server closed idle
+//     connection"). The wait ends early once no connection is idle;
+//  3. Shutdown closes what is still idle and waits up to COMET_DRAIN_TIMEOUT
+//     for in-flight requests (long streams) to finish.
+func drain(s *server, hs *http.Server, ln net.Listener, ct *connTracker, cfg *Config, activated bool) {
+	logEvent("shutting down", "drain_idle", cfg.DrainIdle.String(), "drain", cfg.Drain.String(),
+		"inflight", strconv.FormatInt(s.stats.inflight.Load(), 10), "conns", strconv.Itoa(ct.open()))
+	sdNotify("STOPPING=1")
+	s.draining.Store(true)
+	_ = ln.Close()
+	if !activated {
+		// we owned the port: new connections are refused from here on, so
+		// waiting for idle clients only lengthens the outage
+		cfg.DrainIdle = min(cfg.DrainIdle, time.Second)
+	}
+	for end := time.Now().Add(cfg.DrainIdle); time.Now().Before(end) && ct.idle() > 0; {
+		time.Sleep(50 * time.Millisecond)
+	}
 	sctx, cancel := context.WithTimeout(context.Background(), cfg.Drain)
 	defer cancel()
 	if err := hs.Shutdown(sctx); err != nil {
+		logEvent("drain timeout: closing streams still running", "inflight", strconv.FormatInt(s.stats.inflight.Load(), 10))
 		hs.Close()
 	}
-	stop()
-	return nil
+}
+
+// connTracker counts connections by state for the drain.
+type connTracker struct {
+	mu sync.Mutex
+	m  map[net.Conn]http.ConnState
+}
+
+func (t *connTracker) track(c net.Conn, st http.ConnState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m = map[net.Conn]http.ConnState{}
+	}
+	switch st {
+	case http.StateClosed, http.StateHijacked:
+		delete(t.m, c)
+	default:
+		t.m[c] = st
+	}
+}
+
+func (t *connTracker) open() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.m)
+}
+
+// idle counts connections with no request in progress (idle keep-alive, or
+// accepted with no request read yet).
+func (t *connTracker) idle() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, st := range t.m {
+		if st == http.StateIdle || st == http.StateNew {
+			n++
+		}
+	}
+	return n
+}
+
+// sdNotify tells systemd about readiness and shutdown (Type=notify). A no-op
+// outside systemd. Go maps a leading '@' to the abstract namespace itself.
+func sdNotify(state string) {
+	addr := os.Getenv("NOTIFY_SOCKET")
+	if addr == "" {
+		return
+	}
+	c, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: addr, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	_, _ = c.Write([]byte(state))
+	c.Close()
 }

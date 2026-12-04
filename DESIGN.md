@@ -553,10 +553,10 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 每个请求一行 logfmt，写到 stderr：
 
 ```
-ts=2026-12-03T10:00:00Z id=4f1c... ep=chat model=gpt-x up_model=gpt-x acct=ab12cd34 status=200 tries=1 stream=1 init=agent ttfb_ms=412 dur_ms=8731 in=18234 out=40211 in_tok=5120 out_tok=803
+ts=2026-12-03T10:00:00Z id=4f1c... ep=chat model=gpt-x up_model=gpt-x acct=ab12cd34 status=200 tries=1 stream=1 init=agent ttfb_ms=412 dur_ms=8731 in=18234 out=40211 in_tok=5120 out_tok=803 cached_tok=4096 reason_tok=256 max_out=8192 finish=stop
 ```
 
-- `in_tok` 与 `out_tok` 来自流末尾 2KB 窗口的一次扫描，取不到就省略。不为了日志去解析每个事件。
+- `in_tok`、`out_tok`、`cached_tok`、`reason_tok`、`finish` 来自流末尾 2KB 窗口的一次扫描，取不到就省略。不为了日志去解析每个事件。`max_out` 来自请求。见 14.9。
 - `COMET_LOG=access`（默认）、`error`（只记失败和账号事件）、`off`。
 - 账号事件单独成行：加载、冷却及原因、凭据刷新失败。
 
@@ -615,11 +615,13 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限 |
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限 |
-| `COMET_HEADER_TIMEOUT` | `120s` | 流式请求等上游响应头的上限 |
+| `COMET_HEADER_TIMEOUT` | `5m` | 流式请求等上游响应头的上限（14.8 从 120 秒调大） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限 |
 | `COMET_KEEPALIVE` | `25s` | SSE 保活间隔，`0` 关闭 |
+| `COMET_DRAIN_IDLE` | `5s` | 退出时给长连接回 `Connection: close` 的时长，见 9.7 |
 | `COMET_DRAIN_TIMEOUT` | `60s` | 优雅退出等待时间 |
+| `COMET_CAPTURE_DIR` 等 | 关 | 失败请求抽样，见 14.9 |
 | `COMET_RELOAD_INTERVAL` | `5s` | tokens 文件检查间隔 |
 | `COMET_COOLDOWN_402` | `6h` | 额度重置日期未知时的 402 冷却 |
 | `COMET_STRIP_PARTS` | `1` | 剔除 chat 不支持的内容块 |
@@ -652,7 +654,10 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 ```
 comet/
   go.mod                  # module 声明与 go 1.25，没有 require
-  main.go                 # 子命令分发、监听、信号、优雅退出、socket 激活
+  main.go                 # 子命令分发、监听、信号、优雅退出（drain）、socket 激活、sd_notify
+  swap.go update.go       # comet swap（双实例交接）、comet update（自更新），见 9.8
+  sdlisten.go             # systemd 传入 socket 的监听器（共享描述保持非阻塞），见 9.8
+  capture.go              # 失败请求抽样，见 14.9
   config.go               # Config 结构，环境变量与标志解析
   server.go               # 路由、鉴权、并发与预算限制、错误输出
   proxy.go                # handleGenerate、attempt、重试与换号
@@ -674,6 +679,7 @@ comet/
   bench_test.go
   deploy/
     comet.service
+    comet@.service        # 双实例模板，见 9.8
     comet.socket
     comet.env.example
     Dockerfile
@@ -749,12 +755,30 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 ### 9.7 systemd 与 socket 激活
 
-- `main.go` 的 `listen` 函数：`LISTEN_PID` 等于自身 pid 且 `LISTEN_FDS` 大于等于 1 时，从 fd 3 起用 `net.FileListener` 接管；否则自己绑定 `COMET_LISTEN`。约二十行，不需要任何 systemd 库。
+- `main.go` 的 `listen` 函数：`LISTEN_PID` 等于自身 pid 且 `LISTEN_FDS` 大于等于 1 时，接管 fd 3；否则自己绑定 `COMET_LISTEN`。不需要任何 systemd 库。接管 fd 3 不用 `net.FileListener`，而用 `sdlisten.go` 里的监听器，原因见 9.8 的「共享 socket 的非阻塞标志」。
 - `comet.socket`：`ListenStream=127.0.0.1:8787`，`Backlog=4096`。
 - `comet.service`：`DynamicUser=yes`、`EnvironmentFile=/etc/comet/comet.env`、`Environment=GOMEMLIMIT=384MiB`、`MemoryMax=512M`、`LimitNOFILE=65536`、`Restart=always`、`TimeoutStopSec=75`，外加 `ProtectSystem=strict`、`NoNewPrivileges=yes` 等加固项。tokens 文件用 `LoadCredential=` 或只读路径提供。
 - socket 激活的好处是重启期间监听 socket 由 systemd 持有，新连接排队而不是被拒绝。
-- 优雅退出：收到 `SIGTERM` 后先关闭监听，再 `Shutdown` 等在途请求最多 `COMET_DRAIN_TIMEOUT`，然后强制关闭。
-- 不提供双实例轮换的模板单元。内部的旧代理用了它，但对一个小型代理来说，socket 激活加优雅退出已经够用，双实例只增加部署复杂度。
+- `Type=notify`：开始服务后发 `READY=1`，开始排空时发 `STOPPING=1`（`sdNotify`，往 `$NOTIFY_SOCKET` 写一个 unixgram 报文，十几行）。`systemctl start` 因此会等到真正能服务才返回，启动失败也能被发现。
+- 优雅退出（`drain`）分三步：
+  1. 关闭自己这份监听 fd。socket 还在 systemd（和另一个实例）手里，新连接排队或由别的实例处理，不会被拒绝。
+  2. 最多 `COMET_DRAIN_IDLE`：每个响应都带 `Connection: close`（HTTP/2 下 Go 会改发 GOAWAY），让客户端自己弃用长连接。服务端直接关空闲连接会和正在复用它的客户端撞上，客户端报 "server closed idle connection"。用 `ConnState` 记录每个连接的状态，没有空闲连接时提前结束。comet 自己占端口（非 socket 激活）时这一步缩到 1 秒，因为这期间新连接会被拒绝。
+  3. `Shutdown` 关掉剩下的空闲连接，等在途请求最多 `COMET_DRAIN_TIMEOUT`，然后强制关闭。
+  - 这期间 `/healthz` 返回 503。
+
+### 9.8 双实例与不中断升级（2026-12-04 加入）
+
+最初的设计不提供双实例，理由是单实例的 socket 激活加优雅退出已经够用。这个判断低估了长请求：单实例重启时，新进程要等旧进程退出才启动。在途的推理流动辄几分钟，`COMET_DRAIN_TIMEOUT` 设短了会切断它们，设长了新请求就要排队那么久。实测单实例重启时，一路 15 秒的流让新请求等了 12.4 秒。
+
+- `deploy/comet@.service`：模板单元，`Sockets=comet.socket`，两个实例共用同一个监听 socket。`COMET_DRAIN_IDLE=15s`、`COMET_DRAIN_TIMEOUT=10m`、`TimeoutStopSec=11min`，因为排空期间有另一个实例服务，等多久都不影响新请求。`StateDirectory=comet/%i` 给每个实例一个可写目录。
+- `comet.socket` 需要 `Service=comet@a.service`（`install.sh --swap` 写在 drop-in 里）。它只在两个实例都没运行、又有连接进来时才用到。
+- `comet swap`（swap.go）：找出正在运行的实例，`systemctl start` 另一个（Type=notify，就绪才返回；失败则旧实例继续服务），再 `systemctl stop --no-block` 旧的。命令几秒内返回，旧实例在后台排空。在线实例因此在 a、b 之间轮换，不像内部代理那样每次切回 a：切回 a 要等 a 排空，命令会阻塞到最长的流结束。旧实例还在排空时拒绝再次切换，因为 `systemctl start` 一个正在停止的单元会排队等它停完。
+- `comet update`（update.go）：解析 `/releases/latest` 的跳转得到版本号，下载安装包和 `SHA256SUMS` 并校验，解压出二进制，先在原目录写临时文件并执行一次 `version` 确认能跑，再 rename 覆盖正在运行的文件（运行中的进程持有旧 inode，不受影响）。如果有 `comet@a`/`comet@b` 在运行，接着执行 swap。`install.sh` 也在检测到实例运行时调用 `comet swap`。
+- **共享 socket 的非阻塞标志**（实测踩到的坑）：两个实例和 systemd 共享同一个打开文件描述，`O_NONBLOCK` 属于这个描述，不属于某个进程。有两处会把它清掉：systemd 拉起实例时按单元的 `NonBlocking=` 设置标志，默认是清除，实例随后启动失败也一样清了；Go 的 `net.FileListener` 会调 `(*os.File).Fd()`，先把文件切成阻塞模式再 dup。描述变成阻塞后，正在服务的实例下一次 `accept4` 会阻塞在内核里，而不是停在 netpoller 上；排空时关闭监听要等这次 accept 返回，于是一直卡到下一个连接进来。实测：一次 comet@b 启动失败，就让 comet@a 的监听变成阻塞，之后切换时 comet@a 卡在退出阶段。修法：
+  - 两个单元都设 `NonBlocking=yes`，systemd 拉起实例时改为设置标志；
+  - `sdListener` 不调 `Fd()`：通过文件的 `RawConn` 等待可读（netpoller），每次 `accept4` 前再设一次 `O_NONBLOCK`，旧单元没有 `NonBlocking=yes` 时也不会卡住。每个连接多一次 dup（`net.FileConn`），相对建连成本可以忽略。
+  - 单元测试 `TestSDListener` 模拟别的进程把描述切成阻塞；同样的场景下旧的 `net.FileListener` 关闭时会卡住。
+- 实测（假上游，40 秒的流加每秒约 20 个新连接请求和一个长连接客户端）：流完整跑完，735 个短请求和 206 个长连接请求全部成功，长连接客户端收到一次 `Connection: close` 后重连；对比单实例重启，新请求最长等待从 12.4 秒降到 46 毫秒。
 
 ---
 
@@ -1783,6 +1807,21 @@ Copilot 实测的限制（2026-12）：
   - type 写成列表、items 为空时补带类型的 items；
   - 合并 anyOf 后补 `type: object`；
   - 元组补 `type: array`。
+
+### 14.9 诊断：结束原因与失败请求抽样（2026-12-04 加入）
+
+- **访问日志补字段**：`finish`（结束原因）、`max_out`（请求设定的输出上限）、`cached_tok`、`reason_tok`。`finish` 加 `max_out` 用来判断回答是否写满上限被截断；`truncated_outputs` 计数器统计这类请求。
+  - 不改转发热路径，仍然只看已有的 2 KiB 尾窗口（`readTail`）。实测 Copilot 输出的 JSON 键按字母序排列，所以 Responses 的事件 `type`（`response.incomplete`）、顶层 `status` 和 `usage` 都在末尾，回答再长也在窗口里。chat 取最后一个非 null 的 `finish_reason`，messages 取 `stop_reason`。
+  - `max_out` 来自请求的 `max_tokens`、`max_completion_tokens` 或 `max_output_tokens`，在 `scanRequest` 那一遍顶层扫描里顺带读出；Gemini 读翻译后的 chat 请求。
+  - Responses 的 `incomplete` 也可能是内容过滤导致的，原因字段 `incomplete_details` 在对象开头、窗口之外，所以计数器把它一并算作截断。
+  - 内部代理的按模型首字时间分布没有移植：comet 的 `ttfb_ms` 本来就是上游响应头的真实时间，不受提前提交影响，从日志统计即可。
+- **失败请求抽样（capture.go，`COMET_CAPTURE_DIR`，默认关）**：
+  - 触发：上游 4xx 且属于请求本身的问题，也就是 dispatch 里「换号也没用」的那个分支。401/402/403/429 是账号问题，不抽样。
+  - 分桶：上游模型 + 状态码 + 错误信息（数字串换成 `#`），每桶每小时 `COMET_CAPTURE_PER_HOUR` 份。目录按 `COMET_CAPTURE_MAX_FILES` 和 `COMET_CAPTURE_MAX_SIZE` 封顶，文件名以 UTC 时间开头，按名字排序删最旧的。
+  - 内存：不复制请求体，`bodyBuf.retain()` 多持有一份引用，写完再释放，预算照常计入。队列只有 4 个槽位，满了丢弃并计入 `captures_dropped`。
+  - 文件格式：一个 JSON 对象，元数据加上游原始错误体（字符串）加 `body`（原样嵌入；不是合法 JSON 时存成字符串）。先写临时文件再 rename，权限 0600，目录 0700。不保存请求头和查询串。
+  - 默认关的理由：文件里是完整的提示词。相对路径按 `$STATE_DIRECTORY` 解析，配合单元里的 `StateDirectory=` 使用。
+  - 内部代理的 413 体积构成日志没有移植：comet 的缩图和裁旧图已经处理了绝大多数超限，剩下的情况用抽样就能看到完整请求体。
 
 ### 14.5 日志轮转
 

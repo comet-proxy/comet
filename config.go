@@ -50,6 +50,12 @@ type Config struct {
 	StripStale    bool
 	PinItemIDs    bool
 
+	CaptureDir      string // failed-request samples (capture.go); "" = off
+	CapturePerHour  int
+	CaptureMaxFiles int
+	CaptureMaxSize  int64
+	DrainIdle       time.Duration // shutdown: keep answering with Connection: close this long
+
 	LogFile     string
 	LogMaxSize  int64
 	LogMaxFiles int
@@ -206,6 +212,11 @@ func loadConfig(args []string) (*Config, error) {
 		StripParts:       envBool("COMET_STRIP_PARTS", true),
 		StripStale:       envBool("COMET_STRIP_STALE_REASONING", true),
 		PinItemIDs:       envBool("COMET_PIN_ITEM_IDS", true),
+		CaptureDir:       env("COMET_CAPTURE_DIR", ""),
+		CapturePerHour:   envInt("COMET_CAPTURE_PER_HOUR", 2),
+		CaptureMaxFiles:  envInt("COMET_CAPTURE_MAX_FILES", 200),
+		CaptureMaxSize:   envSize("COMET_CAPTURE_MAX_SIZE", 256<<20),
+		DrainIdle:        envDur("COMET_DRAIN_IDLE", 5*time.Second),
 		LogFile:          env("COMET_LOG_FILE", ""),
 		LogMaxSize:       envSize("COMET_LOG_MAX_SIZE", 64<<20),
 		LogMaxFiles:      envInt("COMET_LOG_MAX_FILES", 5),
@@ -290,7 +301,7 @@ func (c *Config) features() string {
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
 		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
-		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}} {
+		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}} {
 		if x.on {
 			f = append(f, x.name)
 		}

@@ -189,6 +189,52 @@ var errIdle = errors.New("upstream stream idle timeout")
 
 var pingComment = []byte(": ping\n\n")
 
+// tailUsage is what the end of a response says about the generation.
+type tailUsage struct {
+	in, out, cached, reasoning int64
+	finish                     string // as the entry protocol names it
+}
+
+// readTail reads token counts and the finish reason from the end of a
+// response (stream or JSON body). Copilot writes JSON keys in alphabetical
+// order, so "usage", the event "type" and a top-level "status" all sit at the
+// end, inside the 2 KiB window, however long the answer was.
+func readTail(b []byte, ep endpoint) tailUsage {
+	var u tailUsage
+	u.in, u.out = usageFromTail(b)
+	if v, ok := lastIntAfter(b, "cached_tokens"); ok {
+		u.cached = v
+	} else if v, ok := lastIntAfter(b, "cache_read_input_tokens"); ok {
+		u.cached = v
+	}
+	u.reasoning, _ = lastIntAfter(b, "reasoning_tokens")
+	switch ep {
+	case epChat:
+		u.finish = lastStrAfter(b, "finish_reason")
+	case epMessages:
+		u.finish = lastStrAfter(b, "stop_reason")
+	case epResponses:
+		// stream: the last event's type; JSON body: the response's status
+		if t := lastStrAfter(b, "type"); len(t) > 9 && t[:9] == "response." {
+			u.finish = t[9:]
+		} else {
+			u.finish = lastStrAfter(b, "status")
+		}
+	}
+	return u
+}
+
+// truncatedFinish reports a finish reason that means the output limit was hit.
+// Responses' "incomplete" also covers a content filter stop: its reason sits
+// at the start of the object, outside the window.
+func truncatedFinish(f string) bool {
+	switch f {
+	case "length", "max_tokens", "incomplete", "MAX_TOKENS":
+		return true
+	}
+	return false
+}
+
 // usageFromTail extracts token counts from the end of a response.
 func usageFromTail(b []byte) (in, out int64) {
 	if v, ok := lastIntAfter(b, "prompt_tokens"); ok {
