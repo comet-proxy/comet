@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -250,20 +252,36 @@ func usageFromTail(b []byte) (in, out int64) {
 	return
 }
 
-// idPinner fixes Copilot's Responses streams, where one output item's id
-// differs between events (Codex then renders the text twice). It remembers
-// the id announced by response.output_item.added per output_index and
-// rewrites later item_id / item.id values to it. Only complete lines that
-// mention "output_index" are inspected; everything else passes untouched.
+// idPinner fixes Copilot's Responses streams, where ids change from event
+// to event: one output item arrives under one id on response.output_item.added,
+// others on its deltas, another on output_item.done and yet another in the
+// response.completed snapshot, and each response event carries a different
+// response id. Codex then renders the text twice, and clients that merge the
+// final snapshot by item id (the AI SDK, OpenCode) add every item again. The
+// pinner keeps the first response id and, per output_index, the id
+// output_item.added announced (made up when it had none) and writes them into
+// every later event. A compaction item keeps the ciphertext output_item.done
+// carried, which Copilot may rewrap in the snapshot. Only complete lines that
+// mention "output_index" or "response" are inspected.
 type idPinner struct {
 	ids     map[int64]string
+	ckpt    map[int64][]byte // compaction encrypted_content from output_item.done
+	respID  string
 	partial []byte
 	out     []byte
+	edits   []edit
 }
 
 func newIDPinner() *idPinner { return &idPinner{ids: map[int64]string{}} }
 
-var outputIndexKey = []byte(`"output_index"`)
+var (
+	outputIndexKey = []byte(`"output_index"`)
+	responseKey    = []byte(`"response"`)
+)
+
+func pinnable(b []byte) bool {
+	return bytes.Contains(b, outputIndexKey) || bytes.Contains(b, responseKey)
+}
 
 func (p *idPinner) feed(chunk []byte) []byte {
 	p.out = p.out[:0]
@@ -280,7 +298,7 @@ func (p *idPinner) feed(chunk []byte) []byte {
 		return nil
 	}
 	complete, rest := data[:last+1], data[last+1:]
-	if !bytes.Contains(complete, outputIndexKey) {
+	if !pinnable(complete) {
 		p.out = append(p.out, complete...)
 	} else {
 		for len(complete) > 0 {
@@ -301,7 +319,7 @@ func (p *idPinner) flush(error) []byte {
 }
 
 func (p *idPinner) fixLine(line []byte) []byte {
-	if !bytes.HasPrefix(line, []byte("data:")) || !bytes.Contains(line, outputIndexKey) {
+	if !bytes.HasPrefix(line, []byte("data:")) || !pinnable(line) {
 		return line
 	}
 	js := bytes.TrimSpace(line[5:])
@@ -309,41 +327,97 @@ func (p *idPinner) fixLine(line []byte) []byte {
 	if start < 0 {
 		return line
 	}
-	var m [4]member
-	if !scanTop(js, m[:], "type", "output_index", "item_id", "item") {
+	var m [5]member
+	if !scanTop(js, m[:], "type", "output_index", "item_id", "item", "response") {
 		return line
 	}
-	idxSp := m[1].value
-	if !idxSp.ok() {
-		return line
+	p.edits = p.edits[:0]
+	if resp := m[4].value; isObject(js, resp) {
+		p.pinResponse(js, resp)
 	}
-	idx, ok := parseInt(js[idxSp.start:idxSp.end])
-	if !ok {
-		return line
-	}
-	typ := strValue(js, m[0].value)
-	var target span
-	switch {
-	case typ == "response.output_item.added":
-		if id := field(js, m[3].value, "id"); id.ok() {
-			p.ids[idx] = strValue(js, id)
+	if idx, ok := intValue(js, m[1].value); ok {
+		typ := strValue(js, m[0].value)
+		switch {
+		case typ == "response.output_item.added" || typ == "response.output_item.done":
+			if isObject(js, m[3].value) {
+				p.pinItem(js, m[3].value, idx, typ == "response.output_item.done")
+			}
+		case m[2].found():
+			if want, known := p.ids[idx]; known && isString(js, m[2].value) && !strEquals(js, m[2].value, want) {
+				p.edits = append(p.edits, edit{span: m[2].value, rep: quoteJSON(want)})
+			}
 		}
-		return line
-	case m[2].found():
-		target = m[2].value
-	case m[3].found():
-		target = field(js, m[3].value, "id")
 	}
-	want, known := p.ids[idx]
-	if !known || !target.ok() || strEquals(js, target, want) {
+	if len(p.edits) == 0 {
 		return line
 	}
-	fixed := applyEdits(js, []edit{{span: target, rep: quoteJSON(want)}}, nil)
-	out := make([]byte, 0, len(line)+len(want))
+	fixed := applyEdits(js, p.edits, nil)
+	out := make([]byte, 0, len(line)-len(js)+len(fixed))
 	out = append(out, line[:start]...)
 	out = append(out, fixed...)
-	out = append(out, line[start+len(js):]...)
-	return out
+	return append(out, line[start+len(js):]...)
+}
+
+// pinResponse keeps the first response id and pins the snapshot's output items.
+func (p *idPinner) pinResponse(js []byte, resp span) {
+	if id := field(js, resp, "id"); isString(js, id) {
+		switch {
+		case p.respID == "":
+			p.respID = strValue(js, id)
+		case !strEquals(js, id, p.respID):
+			p.edits = append(p.edits, edit{span: id, rep: quoteJSON(p.respID)})
+		}
+	}
+	var i int64
+	forEachElem(js, field(js, resp, "output"), func(el span) bool {
+		if isObject(js, el) {
+			p.pinItem(js, el, i, false)
+		}
+		i++
+		return true
+	})
+}
+
+// pinItem gives the item at output_index idx its pinned id, recording one on
+// first sight, and keeps a compaction item's first completed ciphertext.
+func (p *idPinner) pinItem(js []byte, item span, idx int64, done bool) {
+	id := field(js, item, "id")
+	want, known := p.ids[idx]
+	if !known {
+		if want = strValue(js, id); want == "" {
+			want = "oi_" + strconv.FormatInt(idx, 10) + "_" + strings.ReplaceAll(newUUID(), "-", "")[:16]
+		}
+		p.ids[idx] = want
+	}
+	switch {
+	case id.ok():
+		if !strEquals(js, id, want) {
+			p.edits = append(p.edits, edit{span: id, rep: quoteJSON(want)})
+		}
+	default:
+		rep := append([]byte(`"id":`), quoteJSON(want)...)
+		if j := skipWS(js, item.start+1); j < item.end && js[j] != '}' {
+			rep = append(rep, ',')
+		}
+		p.edits = append(p.edits, edit{span: span{item.start + 1, item.start + 1}, rep: rep})
+	}
+	if !strEquals(js, field(js, item, "type"), "compaction") {
+		return
+	}
+	enc := field(js, item, "encrypted_content")
+	if !isString(js, enc) {
+		return
+	}
+	if kept, ok := p.ckpt[idx]; ok {
+		if !bytes.Equal(js[enc.start:enc.end], kept) {
+			p.edits = append(p.edits, edit{span: enc, rep: kept})
+		}
+	} else if done {
+		if p.ckpt == nil {
+			p.ckpt = map[int64][]byte{}
+		}
+		p.ckpt[idx] = bytes.Clone(js[enc.start:enc.end])
+	}
 }
 
 func parseInt(b []byte) (int64, bool) {

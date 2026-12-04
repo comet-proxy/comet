@@ -209,6 +209,41 @@ func TestIDPinner(t *testing.T) {
 	}
 }
 
+// Copilot's response ids, snapshot item ids and compaction ciphertext change
+// between events; a missing item id gets one made up.
+func TestIDPinnerSnapshot(t *testing.T) {
+	p := newIDPinner()
+	ev := func(js string) string { return "data: " + js + "\n\n" }
+	stream := ev(`{"type":"response.created","response":{"id":"resp_1","output":[]}}`) +
+		ev(`{"type":"response.in_progress","response":{"id":"resp_2","output":[]}}`) +
+		ev(`{"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}`) +
+		ev(`{"type":"response.output_text.delta","output_index":0,"item_id":"msg_B","delta":"hi"}`) +
+		ev(`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_C","type":"message"}}`) +
+		ev(`{"type":"response.output_item.added","output_index":1,"item":{"id":"cmp_A","type":"compaction"}}`) +
+		ev(`{"type":"response.output_item.done","output_index":1,"item":{"id":"cmp_B","type":"compaction","encrypted_content":"one"}}`) +
+		ev(`{"type":"response.completed","response":{"id":"resp_3","output":[{"id":"msg_D","type":"message"},{"id":"cmp_C","type":"compaction","encrypted_content":"two"}]}}`)
+	var out []byte
+	for i := 0; i < len(stream); i += 5 {
+		out = append(out, p.feed([]byte(stream[i:min(i+5, len(stream))]))...)
+	}
+	out = append(out, p.flush(nil)...)
+	got := string(out)
+	for _, gone := range []string{"resp_2", "resp_3", "msg_B", "msg_C", "msg_D", "cmp_B", "cmp_C", `"two"`} {
+		if strings.Contains(got, gone) {
+			t.Fatalf("%s survived:\n%s", gone, got)
+		}
+	}
+	made := p.ids[0]
+	if !strings.HasPrefix(made, "oi_0_") || strings.Count(got, made) != 4 || strings.Count(got, "cmp_A") != 3 || strings.Count(got, "resp_1") != 3 {
+		t.Fatalf("ids not pinned (%s):\n%s", made, got)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(got), "\n\n") {
+		if !json.Valid([]byte(strings.TrimPrefix(line, "data: "))) {
+			t.Fatalf("bad JSON: %s", line)
+		}
+	}
+}
+
 func TestValidAPIBase(t *testing.T) {
 	for s, want := range map[string]bool{
 		"https://api.githubcopilot.com":          true,

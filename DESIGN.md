@@ -357,7 +357,13 @@ func normalizeClaudeID(id string) string
 ### 5.4 Responses 的两个特殊处理（阶段 3）
 
 1. **旧 reasoning 被拒**：上游回 401 且响应体含 `does not belong to this connection` 时，不重换 token。把 `input` 里 reasoning 项的 `encrypted_content` 字段删掉，在同一账号上重发一次。再被拒则回客户端 400 并说明原因。`COMET_STRIP_STALE_REASONING=0` 可关闭，关闭后直接回 400。请求不会被预先剥离，正常轮次保留 reasoning 连续性与缓存。
-2. **item id 固定**：只对 `/v1/responses` 的流生效。按 `output_index` 记住 `response.output_item.added` 里的 id，把后续事件的 `item_id` 和 `output_item.done` 的 `item.id` 改写成它。实现为逐行扫描加原地拼接，只处理含 `"output_index"` 的行。它使这一条路径不再是纯零拷贝，所以提供 `COMET_PIN_ITEM_IDS=0` 关闭；默认开启，因为不开时 Codex 会把回答显示两遍。
+2. **id 固定**：只对 `/v1/responses` 的流生效。Copilot 每个事件都会换一套 id，comet 按下面的规则统一：
+   - 按 `output_index` 记住 `response.output_item.added` 里的 item id；added 没带 id 时，comet 生成一个 `oi_<index>_<随机串>`。
+   - 后续事件的 `item_id`、`output_item.done` 的 `item.id`，以及 `response.completed` 等终态快照里 `response.output[i].id`，都改写成记住的 id。
+   - `response.id` 统一成第一次出现的那个。Copilot 只在 WebSocket 上支持 `previous_response_id`，HTTP 客户端不会拿这个 id 去续接，所以改写不影响续接。
+   - compaction 条目在快照里沿用 `output_item.done` 给出的 `encrypted_content`，因为 Copilot 会在快照里重新包装一次。
+
+   不做这些，Codex 会把同一段回答显示两遍，按 id 合并终态快照的客户端（AI SDK、OpenCode）会把每个条目再加一遍。实现为逐行扫描加原地拼接，只处理含 `"output_index"` 或 `"response"` 的行。它使这一条路径不再是纯零拷贝，所以提供 `COMET_PIN_ITEM_IDS=0` 关闭，默认开启。
 
 ### 5.5 响应透传（`stream.go`）
 

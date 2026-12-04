@@ -56,7 +56,7 @@ features that are on.
 |---|---|---|
 | `COMET_STRIP_PARTS` | `1` | replace content parts Copilot rejects (audio, files) with a placeholder; `0` returns a 400 |
 | `COMET_STRIP_STALE_REASONING` | `1` | Responses: retry without stale `encrypted_content` |
-| `COMET_PIN_ITEM_IDS` | `1` | Responses: keep output item ids consistent in streams |
+| `COMET_PIN_ITEM_IDS` | `1` | Responses: keep response and output item ids consistent in streams, including the final snapshot |
 | `COMET_CONTEXT_ERRORS` | `1` | rewrite Copilot's over-limit error per protocol |
 | `COMET_CONTEXT_CHECK` | `0` | reject locally when the estimated prompt exceeds the catalog limit |
 | `COMET_DOCX_TEXT` | `1` | Word attachments to plain text (Gemini, chat and messages) |

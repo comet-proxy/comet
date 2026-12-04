@@ -182,11 +182,22 @@ func TestPATUsedDirectly(t *testing.T) {
 func TestRejectedTokenIs401(t *testing.T) {
 	h := newHarness(t, []string{"gho_bad"}, nil)
 	h.f.rejected["gho_bad"] = true
-	for _, path := range []string{"/chat/completions", "/v1/messages"} {
+	// the second and third requests come within catalogRetry of the first
+	for _, path := range []string{"/chat/completions", "/v1/messages", "/v1/responses"} {
 		resp, out := h.do(t, path, `{"model":"chat-m","messages":[]}`, nil)
 		if resp.StatusCode != 401 || !strings.Contains(out, "GitHub rejected the token") {
 			t.Fatalf("%s: %d %s", path, resp.StatusCode, out)
 		}
+	}
+	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer gho_bad")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("/v1/models right after a rejection: %d", resp.StatusCode)
 	}
 	if n := len(h.f.requests("/chat/completions")); n != 0 {
 		t.Fatalf("a rejected token reached Copilot: %d requests", n)

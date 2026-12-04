@@ -35,7 +35,7 @@
 | **请求处理** | | |
 | `COMET_STRIP_PARTS` | `1` | Copilot 不收的内容（音频、文件）换成占位说明；设为 `0` 则返回 400 |
 | `COMET_STRIP_STALE_REASONING` | `1` | Responses：遇到过期的 `encrypted_content` 时去掉后重试 |
-| `COMET_PIN_ITEM_IDS` | `1` | Responses：保持流里输出条目的 id 一致 |
+| `COMET_PIN_ITEM_IDS` | `1` | Responses：让流里的 response id 和各输出项 id 在所有事件（包括结尾快照）里保持一致 |
 | `COMET_CONTEXT_ERRORS` | `1` | 按各协议格式改写 Copilot 的超长上下文报错 |
 | `COMET_CONTEXT_CHECK` | `0` | 估算超出目录上限时在本地拒绝 |
 | `COMET_DOCX_TEXT` | `1` | Word 附件转纯文本（Gemini、chat、messages 三个入口） |

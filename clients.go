@@ -31,6 +31,7 @@ type clientAcct struct {
 	catMu   sync.Mutex   // one fetch at a time
 	catAt   atomic.Int64 // unix nanos of the last fetch attempt
 	catGood atomic.Int64 // unix nanos of the last successful fetch
+	reject  atomic.Bool  // the last fetch found the token rejected
 }
 
 // clientAccounts caches one account per token, so the exchanged Copilot
@@ -190,8 +191,14 @@ func (s *server) ensureCatalog(ctx context.Context, ca *clientAcct) error {
 	defer cancel()
 	ca.catMu.Lock()
 	defer ca.catMu.Unlock()
-	if ca.catGood.Load() != 0 || time.Now().UnixNano()-ca.catAt.Load() < int64(catalogRetry) {
-		return nil // loaded meanwhile, or failed a moment ago: let the request go on
+	if ca.catGood.Load() != 0 {
+		return nil // loaded meanwhile
+	}
+	if time.Now().UnixNano()-ca.catAt.Load() < int64(catalogRetry) {
+		if ca.reject.Load() {
+			return errCredRejected // rejected a moment ago: do not ask GitHub again yet
+		}
+		return nil // failed a moment ago for another reason: let the request go on
 	}
 	return s.loadCatalog(ctx, ca)
 }
@@ -203,11 +210,14 @@ func (s *server) loadCatalog(ctx context.Context, ca *clientAcct) error {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errCredRejected) {
 			logEvent("model catalog fetch failed", "acct", ca.a.id, "err", err.Error())
 		}
-		if errors.Is(err, errCredRejected) {
+		rejected := errors.Is(err, errCredRejected)
+		ca.reject.Store(rejected)
+		if rejected {
 			ca.a.dropCred()
 		}
 		return err
 	}
+	ca.reject.Store(false)
 	ca.cat.set(rows)
 	ca.catGood.Store(time.Now().UnixNano())
 	return nil
