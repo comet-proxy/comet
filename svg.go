@@ -243,8 +243,9 @@ func (s *server) renderSVG(ctx context.Context, data []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, svgRenderTime)
 	defer cancel()
 	// address space capped; exec keeps ffmpeg the process that the context
-	// kills. One thread each: ffmpeg's per-core threads reserve address space,
-	// and on a many-core host even a trivial render would exceed the cap.
+	// kills. One thread each (the output-side -threads matters most): ffmpeg's
+	// per-core threads reserve address space, and on a many-core host even a
+	// trivial render would exceed the cap.
 	// ulimit -c 0 avoids core files, but a piped core_pattern handler (apport)
 	// may still write a crash report when librsvg aborts at the cap.
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `ulimit -c 0; ulimit -v `+strconv.Itoa(svgMemLimitKB)+` && exec "$@"`, "sh",
@@ -256,6 +257,10 @@ func (s *server) renderSVG(ctx context.Context, data []byte) ([]byte, error) {
 		"-threads", "1", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1")
 	out := &capWriter{max: svgOutMax}
 	var stderr bytes.Buffer
+	// librsvg runs filters on a rayon pool sized to the core count, which
+	// -threads does not reach, each thread with its own malloc arena: without
+	// this, filtered SVGs exceed the cap on hosts with ~32+ cores.
+	cmd.Env = append(os.Environ(), "RAYON_NUM_THREADS=1", "MALLOC_ARENA_MAX=2")
 	cmd.Stdout, cmd.Stderr = out, &stderr
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {

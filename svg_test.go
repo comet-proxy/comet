@@ -314,3 +314,17 @@ func TestSVGMimeVariants(t *testing.T) {
 		t.Fatal("needsMedia misses an upper-case svg mime")
 	}
 }
+
+// Filters make librsvg start one rayon thread per core; the render must pin it
+// to one itself or a many-core host exceeds the memory cap. Simulates 64 cores.
+func TestSVGRenderFilterManyCores(t *testing.T) {
+	needRSVG(t)
+	t.Setenv("RAYON_NUM_THREADS", "64")
+	t.Setenv("MALLOC_ARENA_MAX", "")
+	h := newHarness(t, nil, nil)
+	raw, err := h.s.renderSVG(context.Background(), []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900"><filter id="s"><feDropShadow dx="4" dy="4" stdDeviation="6"/></filter><rect x="100" y="100" width="900" height="600" fill="#39c" filter="url(#s)"/></svg>`))
+	if err != nil {
+		t.Fatalf("filter SVG with RAYON_NUM_THREADS=64 inherited: %v", err)
+	}
+	decodePNG(t, raw)
+}
