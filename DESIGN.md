@@ -108,7 +108,7 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 
 | 前缀 | 类型 | 用法 |
 |---|---|---|
-| `gho_`、`ghu_` | OAuth | 用它调 `copilot_internal/v2/token` 换短时 Copilot token，拿 `token` 与 `endpoints.api` |
+| `gho_`、`ghu_` | OAuth | 用它调 `copilot_internal/v2/token` 换短时 Copilot token，拿 `token` 与 `endpoints.api`。换 token 只接受 Copilot 自家 OAuth 应用签发的 token；其他应用的（比如 GitHub CLI 的）回 403。被拒时 comet 按 PAT 的方式再试一次：`copilot_internal/user` 成功就把 token 直接当 Bearer 用，并记在账号上（`direct`），以后不再尝试换 token（2026-12-04 实测：`gh` 的 token 换 token 回 403，直接当 Bearer 调 `/models`、`/chat/completions` 都回 200） |
 | `github_pat_` | 细粒度 PAT | 不换 token。调 `copilot_internal/user` 确认订阅并取 `endpoints.api`，之后 PAT 本身当 Bearer |
 | 其它 | 不是 GitHub token | 忽略，继续看请求里的下一个值；都不是则按 2.4 回 401 |
 
@@ -384,6 +384,9 @@ type streamState struct {
 - 响应头：转发 `Content-Type`、`Content-Length`（非流式）、`x-request-id`、`x-github-request-id`、限流相关头；其余丢弃。SSE 时补 `Cache-Control: no-cache` 和 `X-Accel-Buffering: no`。
 - 事件边界只看每次写出的数据是否以 `\n\n` 结尾，这是一次两字节比较。
 - 每次写之前用 `ResponseController.SetWriteDeadline` 设 60 秒期限，清理读不动的客户端。
+- chat 的 Claude 响应修正（`chatfix.go`，客户端要求 `n>1` 时不做）：
+  - 非流式：把整个响应读进内存（上限 32 MiB，超过则原样透传）。如果有多个 choice，就合并成一个：`index` 为 0，文字用空行连接，工具调用依次拼接，有工具调用时 `finish_reason` 取 `tool_calls`，并重算 `Content-Length`。否则 SDK 只读 `choices[0]`，会丢掉工具调用；显示所有 choice 的客户端会把这一轮显示好几遍。
+  - 流式：`toolIndexer` 只处理含 `"tool_calls"` 的行，按出现顺序把工具调用的 `index` 重新编成 0、1、2…。否则按 index 收集工具调用的客户端会在数组 0 号位留一个空洞。
 
 ### 5.6 保活
 
@@ -629,6 +632,7 @@ comet/
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
+  chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
   account.go              # account、凭据交换与刷新、githubClient
   clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
   models.go               # 单个账号的模型目录与 /v1/models
@@ -817,7 +821,8 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 | `/embeddings` | **新发现**：上游只收数组形式的 `input`，字符串回裸 400。comet 现在把字符串包成数组 |
 | Gemini 模型经 chat | 回 200，响应带 `reasoning_opaque`（见第 13 节） |
 | 402 | 未能复现：高级额度已为负，高级模型仍回  200（账号允许超额），402 路径只有测试覆盖 |
-| OAuth（`gho_`）交换 | 未实测：手上没有 OAuth token |
+| OAuth（`gho_`）交换 | GitHub CLI 的 `gho_` 回 403，直接当 Bearer 可用（见 3.1）；Copilot 自家应用的 token 未实测 |
+| chat 的 Claude 响应形状 | 非流式时每个内容块单独一个 choice（文字一个，每个工具调用各一个），都不带 `index`；流式只有一个 choice，但工具调用的 `index` 按块编号，前面有文字时从 1 开始。见 5.5 |
 | `MaxReceiveBufferPerStream` 在客户端侧是否生效 | 未实测 |
 
 ---

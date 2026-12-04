@@ -134,7 +134,9 @@ itself:
 
 - no GitHub token in the request: 401;
 - `gho_` / `ghu_` (OAuth tokens of a Copilot client): exchanged for a short-lived
-  Copilot token, which is cached and renewed before it expires;
+  Copilot token, which is cached and renewed before it expires. The exchange only
+  takes tokens of Copilot's own apps; others, such as the GitHub CLI's
+  (`gh auth token`), are used directly like a PAT when the account has Copilot;
 - `github_pat_` (fine-grained PAT): cannot be exchanged, so comet uses it directly
   as the bearer against the account's own `endpoints.api`;
 - a token GitHub refuses, or an account without Copilot: 401.

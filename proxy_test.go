@@ -204,6 +204,25 @@ func TestRejectedTokenIs401(t *testing.T) {
 	}
 }
 
+// The GitHub CLI's gho_ token is refused by the exchange but works as Bearer.
+func TestExchangeRefusedUsesTokenDirectly(t *testing.T) {
+	h := newHarness(t, []string{"gho_cli"}, nil)
+	h.f.noExch["gho_cli"] = true
+	for range 2 {
+		resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("status %d %s", resp.StatusCode, out)
+		}
+	}
+	reqs := h.f.requests("/chat/completions")
+	if len(reqs) != 2 || reqs[1].header.Get("Authorization") != "Bearer gho_cli" {
+		t.Fatalf("upstream requests %d, auth %q", len(reqs), reqs[len(reqs)-1].header.Get("Authorization"))
+	}
+	if n := h.f.exchanges.Load(); n != 1 {
+		t.Fatalf("exchanges = %d, want 1 (then direct)", n)
+	}
+}
+
 func TestEachClientUsesOwnToken(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	for _, tk := range []string{"gho_aaa", "ghu_bbb", "gho_aaa"} {
@@ -445,5 +464,19 @@ func TestClientAccountCache(t *testing.T) {
 	c.sweep(time.Now().Add(2 * clientIdle))
 	if c.count() != 1 || c.get("gho_busy") != busy {
 		t.Fatalf("sweep left %d accounts, or dropped one in use", c.count())
+	}
+}
+
+func TestChatChoicesMerged(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	split := `{"choices":[{"finish_reason":"tool_calls","message":{"content":"ok","role":"assistant"}},{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`
+	h.f.push("cop-gho_aaa", reply{status: 200, body: split}, reply{status: 200, body: split})
+	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
+	if resp.StatusCode != 200 || strings.Count(out, `"message"`) != 1 || !strings.Contains(out, `"tool_calls":[{"id":"t1"`) || resp.ContentLength != int64(len(out)) {
+		t.Fatalf("not merged (%d, length %d): %s", resp.StatusCode, resp.ContentLength, out)
+	}
+	_, out = h.do(t, "/chat/completions", `{"model":"chat-m","messages":[],"n":2}`, nil)
+	if out != split {
+		t.Fatalf("n=2 answer changed: %s", out)
 	}
 }

@@ -63,7 +63,7 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
 - **凭据**：
   - 客户端把 GitHub token 放在 SDK 放 API key 的位置：`Authorization: Bearer`、`x-api-key` 或 `api-key`，Gemini 路径也可以用 `x-goog-api-key` 或 `?key=`。同时带了几个时，用第一个像 GitHub token 的。
   - 请求里没有 GitHub token 返回 401；GitHub 拒绝 token 或账号没有 Copilot 也返回 401。
-  - `gho_` 和 `ghu_` 会换成 Copilot 短时 token，缓存并在过期前刷新；`github_pat_` 直接当 Bearer 用。
+  - `gho_` 和 `ghu_` 会换成 Copilot 短时 token，缓存并在过期前刷新。只有 Copilot 自家应用签发的 token 能换；其他应用的，比如 GitHub CLI 的（`gh auth token`），只要账号有 Copilot，就像 PAT 一样直接当 Bearer 用。`github_pat_` 直接当 Bearer 用。
   - 新 token 的第一个请求会等 token 交换和模型目录；之后都缓存在内存里，一小时不用就丢弃。token 不落盘，也不进日志。
   - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。只在同一账号上重试三种情况：OAuth 的 401（先重新换 token）、过期的加密推理内容、图片导致的 400。
   - 能连上 comet 的人都能用自己的 token 使用它，开了 `COMET_FETCH_URLS` 之类的功能还能让 comet 代为下载链接。只对信任的客户端开放，或者在前面放一个做鉴权的代理。

@@ -285,3 +285,59 @@ func TestEmbeddingsStringInputWrapped(t *testing.T) {
 		t.Fatal("array input must pass unchanged")
 	}
 }
+
+// Shapes as Copilot sent them for claude-sonnet-5.5 with two tool calls.
+func TestMergeChoices(t *testing.T) {
+	in := `{"choices":[{"finish_reason":"tool_calls","content_filter_results":{"x":1},"message":{"content":"I'll check.","role":"assistant","padding":"abc"}},` +
+		`{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},"id":"toolu_1","type":"function"}]}},` +
+		`{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"city\":\"Tokyo\"}","name":"get_weather"},"id":"toolu_2","type":"function"}]}}],"id":"c1","usage":{"prompt_tokens":1}}`
+	out, ok := mergeChoices([]byte(in))
+	if !ok {
+		t.Fatal("not merged")
+	}
+	var r struct {
+		ID      string
+		Usage   map[string]int
+		Choices []struct {
+			Index                *int
+			FinishReason         string         `json:"finish_reason"`
+			ContentFilterResults map[string]int `json:"content_filter_results"`
+			Message              struct {
+				Role      string
+				Content   *string
+				ToolCalls []struct{ ID string } `json:"tool_calls"`
+			}
+		}
+	}
+	if err := json.Unmarshal(out, &r); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	c := r.Choices
+	if len(c) != 1 || c[0].Index == nil || *c[0].Index != 0 || c[0].FinishReason != "tool_calls" || c[0].ContentFilterResults["x"] != 1 ||
+		c[0].Message.Role != "assistant" || c[0].Message.Content == nil || *c[0].Message.Content != "I'll check." ||
+		len(c[0].Message.ToolCalls) != 2 || c[0].Message.ToolCalls[1].ID != "toolu_2" || r.ID != "c1" || r.Usage["prompt_tokens"] != 1 {
+		t.Fatalf("merged wrong: %s", out)
+	}
+	if _, ok := mergeChoices([]byte(`{"choices":[{"index":0,"message":{"content":"hi"}}]}`)); ok {
+		t.Fatal("a single choice was rewritten")
+	}
+}
+
+func TestToolIndexer(t *testing.T) {
+	ti := newToolIndexer()
+	ev := func(js string) string { return "data: " + js + "\n\n" }
+	stream := ev(`{"choices":[{"index":0,"delta":{"content":"I'll check."}}]}`) +
+		ev(`{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"get_weather"},"id":"toolu_1","index":1,"type":"function"}]}}]}`) +
+		ev(`{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{}"},"index":1}]}}]}`) +
+		ev(`{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"get_weather"},"id":"toolu_2","index":2,"type":"function"}]}}]}`) +
+		ev(`{"choices":[{"finish_reason":"tool_calls","index":0,"delta":{"content":null}}]}`) + "data: [DONE]\n\n"
+	var out []byte
+	for i := 0; i < len(stream); i += 9 {
+		out = append(out, ti.feed([]byte(stream[i:min(i+9, len(stream))]))...)
+	}
+	out = append(out, ti.flush(nil)...)
+	want := strings.NewReplacer(`"index":1,"type"`, `"index":0,"type"`, `"arguments":"{}"},"index":1`, `"arguments":"{}"},"index":0`, `"index":2,"type"`, `"index":1,"type"`).Replace(stream)
+	if string(out) != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
+	}
+}

@@ -264,15 +264,18 @@ func usageFromTail(b []byte) (in, out int64) {
 // carried, which Copilot may rewrap in the snapshot. Only complete lines that
 // mention "output_index" or "response" are inspected.
 type idPinner struct {
-	ids     map[int64]string
-	ckpt    map[int64][]byte // compaction encrypted_content from output_item.done
-	respID  string
-	partial []byte
-	out     []byte
-	edits   []edit
+	lineFilter
+	ids    map[int64]string
+	ckpt   map[int64][]byte // compaction encrypted_content from output_item.done
+	respID string
+	edits  []edit
 }
 
-func newIDPinner() *idPinner { return &idPinner{ids: map[int64]string{}} }
+func newIDPinner() *idPinner {
+	p := &idPinner{ids: map[int64]string{}}
+	p.lineFilter = lineFilter{want: pinnable, fix: p.fixLine}
+	return p
+}
 
 var (
 	outputIndexKey = []byte(`"output_index"`)
@@ -283,7 +286,16 @@ func pinnable(b []byte) bool {
 	return bytes.Contains(b, outputIndexKey) || bytes.Contains(b, responseKey)
 }
 
-func (p *idPinner) feed(chunk []byte) []byte {
+// lineFilter passes an SSE stream through by complete lines, handing to fix
+// only the lines want accepts; chunks with no such line are copied whole.
+type lineFilter struct {
+	want    func([]byte) bool
+	fix     func(line []byte) []byte
+	partial []byte
+	out     []byte
+}
+
+func (p *lineFilter) feed(chunk []byte) []byte {
 	p.out = p.out[:0]
 	data := chunk
 	if len(p.partial) > 0 {
@@ -298,30 +310,38 @@ func (p *idPinner) feed(chunk []byte) []byte {
 		return nil
 	}
 	complete, rest := data[:last+1], data[last+1:]
-	if !pinnable(complete) {
+	if !p.want(complete) {
 		p.out = append(p.out, complete...)
 	} else {
 		for len(complete) > 0 {
 			i := bytes.IndexByte(complete, '\n')
 			line := complete[:i+1]
 			complete = complete[i+1:]
-			p.out = append(p.out, p.fixLine(line)...)
+			if bytes.HasPrefix(line, []byte("data:")) && p.want(line) {
+				line = p.fix(line)
+			}
+			p.out = append(p.out, line...)
 		}
 	}
 	p.partial = append(p.partial[:0], rest...)
 	return p.out
 }
 
-func (p *idPinner) flush(error) []byte {
+func (p *lineFilter) flush(error) []byte {
 	out := p.partial
 	p.partial = nil
 	return out
 }
 
+// spliceLine puts a rewritten JSON payload back into its SSE line.
+func spliceLine(line, js, fixed []byte, start int) []byte {
+	out := make([]byte, 0, len(line)-len(js)+len(fixed))
+	out = append(out, line[:start]...)
+	out = append(out, fixed...)
+	return append(out, line[start+len(js):]...)
+}
+
 func (p *idPinner) fixLine(line []byte) []byte {
-	if !bytes.HasPrefix(line, []byte("data:")) || !pinnable(line) {
-		return line
-	}
 	js := bytes.TrimSpace(line[5:])
 	start := bytes.Index(line, js)
 	if start < 0 {
@@ -351,11 +371,7 @@ func (p *idPinner) fixLine(line []byte) []byte {
 	if len(p.edits) == 0 {
 		return line
 	}
-	fixed := applyEdits(js, p.edits, nil)
-	out := make([]byte, 0, len(line)-len(js)+len(fixed))
-	out = append(out, line[:start]...)
-	out = append(out, fixed...)
-	return append(out, line[start+len(js):]...)
+	return spliceLine(line, js, applyEdits(js, p.edits, nil), start)
 }
 
 // pinResponse keeps the first response id and pins the snapshot's output items.

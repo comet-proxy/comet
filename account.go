@@ -45,8 +45,9 @@ type account struct {
 	kind credKind
 	gh   string // never logged
 
-	exch sync.Mutex
-	cred atomic.Pointer[upstreamCred]
+	exch   sync.Mutex
+	cred   atomic.Pointer[upstreamCred]
+	direct atomic.Bool // OAuth token the exchange refuses (e.g. GitHub CLI's): used as Bearer like a PAT
 
 	lastUsed atomic.Int64
 	inflight atomic.Int32
@@ -180,15 +181,32 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 		return cr, nil
 	}
 	now = c.now()
-	var cr *upstreamCred
-	if a.kind == credPAT {
+	direct := func() (*upstreamCred, error) {
 		ur, err := c.userInfo(ctx, a.gh)
 		if err != nil {
 			return nil, err
 		}
-		cr = &upstreamCred{bearer: a.gh, apiBase: c.pickAPIBase(a, ur.Endpoints.API), refreshAt: now.Add(time.Hour)}
+		return &upstreamCred{bearer: a.gh, apiBase: c.pickAPIBase(a, ur.Endpoints.API), refreshAt: now.Add(time.Hour)}, nil
+	}
+	var cr *upstreamCred
+	if a.kind == credPAT || a.direct.Load() {
+		var err error
+		if cr, err = direct(); err != nil {
+			return nil, err
+		}
 	} else {
 		tr, err := c.exchangeToken(ctx, a.gh)
+		if errors.Is(err, errCredRejected) {
+			// The exchange only takes tokens of Copilot's own OAuth apps; others
+			// (the GitHub CLI's, for one) work as Bearer when the account has Copilot.
+			if cr, derr := direct(); derr == nil {
+				a.direct.Store(true)
+				logEvent("token exchange refused, using the token directly", "acct", a.id)
+				a.cred.Store(cr)
+				return cr, nil
+			}
+			return nil, err
+		}
 		if err != nil {
 			return nil, err
 		}

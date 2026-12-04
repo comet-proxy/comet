@@ -37,6 +37,7 @@ type fake struct {
 	reqs      []recorded
 	script    map[string][]reply // bearer -> queued replies
 	rejected  map[string]bool    // GitHub tokens the exchange rejects
+	noExch    map[string]bool    // valid tokens the exchange refuses (GitHub CLI's)
 	exchanges atomic.Int32
 	userCalls atomic.Int32
 	models    string
@@ -50,7 +51,7 @@ const testModels = `{"data":[
  {"id":"gemini-x","supported_endpoints":["/chat/completions"],"capabilities":{"limits":{"max_prompt_tokens":1000}}}]}`
 
 func newFake(t *testing.T) *fake {
-	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, models: testModels}
+	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, noExch: map[string]bool{}, models: testModels}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -83,6 +84,10 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		f.exchanges.Add(1)
 		if f.rejected[gh] || strings.HasPrefix(gh, "github_pat_") {
 			http.Error(w, "Not Found", 404)
+			return
+		}
+		if f.noExch[gh] {
+			http.Error(w, "403 Forbidden", 403)
 			return
 		}
 		fmt.Fprintf(w, `{"token":"cop-%s","refresh_in":1500,"expires_at":%d,"endpoints":{"api":"https://api.individual.githubcopilot.com"},"sku":"pro"}`,

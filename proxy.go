@@ -365,6 +365,21 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 	a.inflight.Add(1)
 	defer a.inflight.Add(-1)
 	sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	var body io.Reader = resp.Body
+	if !sse && ri.ep == epChat && !ri.multi {
+		// read a complete answer to fold Claude's per-block choices (chatfix.go)
+		b, err := io.ReadAll(io.LimitReader(resp.Body, chatMergeMax+1))
+		switch {
+		case err != nil || len(b) > chatMergeMax:
+			body = io.MultiReader(bytes.NewReader(b), resp.Body)
+		default:
+			if merged, ok := mergeChoices(b); ok {
+				b = merged
+				resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
+			}
+			body = bytes.NewReader(b)
+		}
+	}
 	copyResponseHeaders(w.Header(), resp.Header, sse)
 	w.WriteHeader(resp.StatusCode)
 	le.status = resp.StatusCode
@@ -374,10 +389,13 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 		_ = st.rc.Flush()
 	}
 	var pin streamFilter
-	if sse && ri.ep == epResponses && s.cfg.PinItemIDs {
+	switch {
+	case sse && ri.ep == epResponses && s.cfg.PinItemIDs:
 		pin = newIDPinner()
+	case sse && ri.ep == epChat && !ri.multi:
+		pin = newToolIndexer()
 	}
-	err := s.relay(st, resp.Body, sse, cancel, pin)
+	err := s.relay(st, body, sse, cancel, pin)
 	le.out = st.written
 	s.stats.streamBytes.Add(uint64(st.written))
 	le.setTail(readTail(st.tail.bytes(), ri.ep))

@@ -13,6 +13,7 @@ type reqInfo struct {
 	model     string // as sent by the client
 	upModel   string // as sent upstream
 	stream    bool
+	multi     bool   // chat: the client asked for n > 1 choices
 	maxOut    int64  // max_tokens / max_completion_tokens / max_output_tokens
 	initiator string // "user" or "agent"
 	vision    bool
@@ -44,10 +45,11 @@ const (
 	kMaxTokens
 	kMaxCompletion
 	kMaxOutput
+	kN
 	kCount
 )
 
-var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "instructions", "prompt_cache_key", "metadata", "stop", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "max_output_tokens"}
+var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "instructions", "prompt_cache_key", "metadata", "stop", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "max_output_tokens", "n"}
 
 var errBadJSON = errors.New("request body is not a JSON object")
 
@@ -61,6 +63,9 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	ri.modelSpan = m[kModel].value
 	ri.model = strValue(b, m[kModel].value)
 	ri.stream = isTrue(b, m[kStream].value)
+	if n, ok := intValue(b, m[kN].value); ok && n > 1 {
+		ri.multi = true
+	}
 	for _, k := range [3]int{kMaxTokens, kMaxCompletion, kMaxOutput} {
 		if v, ok := intValue(b, m[k].value); ok {
 			ri.maxOut = v
