@@ -7,6 +7,8 @@ package main
 
 import (
 	"bytes"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -356,6 +358,26 @@ func layerB(n *onode, root, inUnion bool) bool {
 			}
 		}
 	}
+	// properties_no_type: properties without a type are rejected (top level,
+	// under items, in a union branch alike; 2026-12-03 replay). Add object, the
+	// author's intent; with items as well, split into object | array | any so
+	// nothing that passed before is refused. A sibling anyOf is merged below
+	// (root_union, any_of_beside_properties); a sibling oneOf / allOf may stay
+	// beside a type.
+	if n.get("properties") != nil && n.get("type") == nil && n.get("anyOf") == nil {
+		if n.get("items") == nil || n.get("oneOf") != nil || n.get("allOf") != nil {
+			n.set("type", strNode("object"))
+		} else {
+			obj := objNode()
+			obj.set("type", strNode("object"))
+			moveTypeKeys(n, obj, "object")
+			arr := objNode()
+			arr.set("type", strNode("array"))
+			moveTypeKeys(n, arr, "array")
+			n.set("anyOf", &onode{kind: 'a', vals: []*onode{obj, arr, objNode()}})
+		}
+		changed = true
+	}
 	// nested_union: a branch that is only {anyOf:[...]} is flattened
 	for _, k := range []string{"anyOf", "oneOf"} {
 		if l := n.get(k); l != nil && l.kind == 'a' {
@@ -419,6 +441,70 @@ func layerB(n *onode, root, inUnion bool) bool {
 		if n.get("type") == nil {
 			n.set("type", strNode("array"))
 		}
+		changed = true
+	}
+	// items_no_type: items without a type are rejected (2026-12-03 replay; it
+	// passed on 2026-11-23). JSON Schema reads it as "if an array, items apply;
+	// otherwise anything", so rewrite it as exactly that: anyOf [array, rest].
+	// Constraints for non-array values go to the second branch.
+	// A sibling oneOf / allOf may stay beside the added anyOf (accepted, replay).
+	if isObjNode(n.get("items")) && n.get("type") == nil && n.get("properties") == nil && n.get("anyOf") == nil {
+		arr := objNode()
+		arr.set("type", strNode("array"))
+		moveTypeKeys(n, arr, "array")
+		rest := objNode()
+		for _, t := range []string{"string", "number", "object", "format", "value"} {
+			moveTypeKeys(n, rest, t)
+		}
+		n.set("anyOf", &onode{kind: 'a', vals: []*onode{arr, rest}})
+		changed = true
+	}
+	// items_beside_any_of: items without a type beside an anyOf (left, for one,
+	// by any_of_beside_type below) is rejected. "If an array, items apply" holds
+	// in every branch, so give each branch that is an array or untyped the array
+	// constraints it lacks (accepted, replay) and drop them here.
+	if isObjNode(n.get("items")) && n.get("type") == nil && n.get("properties") == nil {
+		if a := n.get("anyOf"); a != nil && a.kind == 'a' {
+			for _, br := range a.vals {
+				if !isObjNode(br) || (br.get("type") != nil && !br.hasType("array")) {
+					continue
+				}
+				for _, k := range schemaTypeKeys["array"] {
+					if v := n.get(k); v != nil && br.get(k) == nil {
+						br.set(k, v)
+					}
+				}
+			}
+			for _, k := range schemaTypeKeys["array"] {
+				n.del(k)
+			}
+			changed = true
+		}
+	}
+	// type_union_split: a type list with two or more non-null types including
+	// array or object, or a non-object type carrying properties, is rejected;
+	// the equivalent anyOf (one branch per type, each with its own constraints
+	// and enum values) is accepted (2026-12-03 replay), also beside a oneOf /
+	// allOf. A list of scalar types alone, or empty properties on a scalar
+	// type, passes and is left as is. Before enum_on_array, so an enum on
+	// ["string","array"] stays with the string branch.
+	if types, split := typeUnionSplit(n); split && n.get("anyOf") == nil {
+		alts := make([]*onode, 0, len(types))
+		for _, t := range types {
+			b := objNode()
+			b.set("type", strNode(t))
+			copyTypeKeys(n, b, t)
+			copyValueKeys(n, b, t)
+			alts = append(alts, b)
+		}
+		n.del("type")
+		n.del("default")
+		for _, ks := range schemaTypeKeys {
+			for _, k := range ks {
+				n.del(k)
+			}
+		}
+		n.set("anyOf", &onode{kind: 'a', vals: alts})
 		changed = true
 	}
 	// enum_on_array: string values move to items (created if missing) when
@@ -544,6 +630,127 @@ func layerB(n *onode, root, inUnion bool) bool {
 		}
 	}
 	return changed
+}
+
+// schemaTypeKeys: keywords that only mean something for one type
+// (type_union_split / items_no_type sort them into branches). Number
+// constraints also go to integer; format follows string, else number.
+var schemaTypeKeys = map[string][]string{
+	"array":  {"items", "prefixItems", "minItems", "maxItems", "uniqueItems", "contains"},
+	"object": {"properties", "required", "additionalProperties", "minProperties", "maxProperties", "propertyNames", "patternProperties"},
+	"string": {"minLength", "maxLength", "pattern"},
+	"number": {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"},
+	"format": {"format"},
+	"value":  {"enum", "const"}, // moved whole by items_no_type; split by value in copyValueKeys
+}
+
+var knownSchemaTypes = map[string]bool{
+	"string": true, "number": true, "integer": true, "boolean": true, "array": true, "object": true, "null": true,
+}
+
+// typeUnionSplit returns the branch types for type_union_split (deduplicated,
+// in order), split=false when the node does not need it.
+func typeUnionSplit(n *onode) (types []string, split bool) {
+	t := n.get("type")
+	if t == nil {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	nonNull := 0
+	hasObject, hasArray := false, false
+	for _, x := range n.typeNames() {
+		if seen[x] || !knownSchemaTypes[x] {
+			continue
+		}
+		seen[x] = true
+		types = append(types, x)
+		if x != "null" {
+			nonNull++
+		}
+		hasObject = hasObject || x == "object"
+		hasArray = hasArray || x == "array"
+	}
+	p := n.get("properties")
+	props := p != nil && (p.kind != 'o' || len(p.keys) > 0)
+	switch {
+	case t.kind == 'a' && nonNull >= 2 && (hasObject || hasArray):
+		if props && !hasObject {
+			types = append(types, "object")
+		}
+		return types, true
+	case props && len(types) >= 1 && !hasObject:
+		return append(types, "object"), true
+	}
+	return nil, false
+}
+
+func copyTypeKeys(from, to *onode, t string) {
+	keys := schemaTypeKeys[t]
+	if t == "integer" {
+		keys = schemaTypeKeys["number"]
+	}
+	if t == "string" || ((t == "number" || t == "integer") && !from.hasType("string")) {
+		keys = append(append([]string(nil), keys...), schemaTypeKeys["format"]...)
+	}
+	for _, k := range keys {
+		if v := from.get(k); v != nil {
+			to.set(k, v)
+		}
+	}
+}
+
+func moveTypeKeys(from, to *onode, t string) {
+	copyTypeKeys(from, to, t)
+	for _, k := range schemaTypeKeys[t] {
+		from.del(k)
+	}
+}
+
+// copyValueKeys gives to the enum / const / default values of type t (none
+// for null; an enum left empty is not set).
+func copyValueKeys(from, to *onode, t string) {
+	if t == "null" {
+		return
+	}
+	if e := from.get("enum"); e != nil && e.kind == 'a' {
+		var kept []*onode
+		for _, v := range e.vals {
+			if jsonValueIs(v, t) {
+				kept = append(kept, v)
+			}
+		}
+		if len(kept) > 0 {
+			to.set("enum", &onode{kind: 'a', vals: kept})
+		}
+	}
+	for _, k := range []string{"const", "default"} {
+		if v := from.get(k); v != nil && jsonValueIs(v, t) {
+			to.set(k, v)
+		}
+	}
+}
+
+// jsonValueIs reports whether v is a JSON value of type t (integer: whole).
+func jsonValueIs(v *onode, t string) bool {
+	switch v.kind {
+	case 'o':
+		return t == "object"
+	case 'a':
+		return t == "array"
+	}
+	r := string(v.raw)
+	switch {
+	case v.isStr():
+		return t == "string"
+	case r == "true" || r == "false":
+		return t == "boolean"
+	case r == "null":
+		return t == "null"
+	}
+	// An out-of-range number (1e400) matches no type, so the split drops it:
+	// the upstream rejects the literal itself (replay, 2026-12-04).
+	f, err := strconv.ParseFloat(r, 64)
+	return err == nil && (t == "number" || (t == "integer" && f == math.Trunc(f)))
 }
 
 // enumType is the JSON Schema type shared by all enum values, "" if mixed

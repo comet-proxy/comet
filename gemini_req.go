@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"sort"
@@ -1059,6 +1060,49 @@ func randCallID() string {
 	return "call_" + strings.ReplaceAll(newUUID(), "-", "")[:24]
 }
 
+// minToolImageBytes: a tool-result data URL that decodes to less than this is
+// left as text. Screenshots are kilobytes; literals in source code are tens of
+// bytes.
+const minToolImageBytes = 256
+
+// toolImagePayload reports whether a tool-result data URL payload (escapes
+// already removed) is an image worth moving: large enough, and its first bytes
+// are an image header (a PNG must also give its size in IHDR). Only a prefix
+// is decoded.
+func toolImagePayload(p []byte) bool {
+	if len(p)/4*3 < minToolImageBytes {
+		return false
+	}
+	head := p[:min(len(p), 1024)]
+	raw, err := base64.StdEncoding.DecodeString(string(head[:len(head)/4*4]))
+	if err != nil || len(raw) < 12 {
+		return false
+	}
+	if string(raw[4:8]) == "ftyp" { // ISO BMFF: HEIC / AVIF, which DetectContentType does not know
+		switch string(raw[8:12]) {
+		case "heic", "heix", "heif", "mif1", "msf1", "avif", "avis":
+			return true
+		}
+		return false
+	}
+	mt := http.DetectContentType(raw)
+	if !strings.HasPrefix(mt, "image/") {
+		return false
+	}
+	if mt == "image/png" {
+		return pngHeaderOK(raw)
+	}
+	return true
+}
+
+// pngHeaderOK: the first chunk is a 13-byte IHDR with a non-zero size. Read
+// from the bytes, not image.DecodeConfig, which for a paletted PNG reads on to
+// PLTE (up to 780 bytes) beyond the decoded prefix.
+func pngHeaderOK(raw []byte) bool {
+	return len(raw) >= 24 && string(raw[8:16]) == "\x00\x00\x00\x0dIHDR" &&
+		binary.BigEndian.Uint32(raw[16:20]) > 0 && binary.BigEndian.Uint32(raw[20:24]) > 0
+}
+
 // sniffImageB64 returns the image type of a base64 payload from its first
 // bytes, or def when it is not an image.
 func sniffImageB64(b64 []byte, def string) string {
@@ -1076,6 +1120,10 @@ func sniffImageB64(b64 []byte, def string) string {
 // extractDataURLImages moves "data:image/...;base64,..." URLs out of escaped
 // JSON text (a tool result) into image parts, leaving "[image N attached]".
 // The text may be escaped once or twice, so "\/" and "\\/" are read as "/".
+// Only real images move: a tool result can also be source code the model read,
+// with literals such as "data:image/png;base64,iVBORw0KGgo=" (a bare PNG
+// signature) or a 1x1 GIF; moving those altered the source the model saw and
+// sent a broken image upstream (gemini-cache-shim, 2026-12-03).
 func extractDataURLImages(text []byte) ([]byte, []cpart) {
 	if !bytes.Contains(text, []byte("data:image")) {
 		return text, nil
@@ -1121,7 +1169,7 @@ func extractDataURLImages(text []byte) ([]byte, []cpart) {
 		for k > j && text[k-1] == '\\' {
 			k--
 		}
-		if len(payload) < 16 {
+		if !toolImagePayload(payload) {
 			out = append(out, text[i:k]...)
 			i = k
 			continue

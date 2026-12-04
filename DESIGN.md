@@ -1252,9 +1252,12 @@ func cleanSchema(root *onode, openAPI, geminiRules bool) (unresolved bool)
 | `decl_duplicate_name` | 同名声明只留第一个 |
 | `properties_not_object`、`required_not_list` | 删掉该键 |
 | `property_not_schema` | 属性值不是对象时改成 `{"type":"string"}`，原值是字符串则留作 `description` |
+| `properties_no_type` | 写了 `properties` 却没写 `type`：补 `object`（按作者本意，严格说比「非对象不限」收紧了一点）；同时写了 `items` 的拆成 `anyOf:[object, array, {}]`。同级有 `anyOf` 的由下面的合并规则处理 |
 | `nested_union` | `anyOf` 的分支本身只有 `anyOf` 时拍平 |
 | `root_union` | 顶层出现 `anyOf` 或 `oneOf`（不论同级有没有 `type`）：合成一个 object，收齐各分支的 `properties`，不留 `required` |
 | `tuple_items` | `prefixItems` 或列表形式的 `items`：取各位置共同的 schema，不止一种时写成 `anyOf` |
+| `items_no_type` | 写了 `items` 却没写 `type`：改写成等价的 `anyOf:[{type:array, items, 数组约束}, {其余约束}]` |
+| `type_union_split` | `type` 列表里有两种以上非 null 类型且含 `array` / `object`，或非 object 类型带 `properties`：拆成 `anyOf`，每个类型一个分支，约束与 `enum` / `const` / `default` 按类型分进分支（不含时补 object 分支收下 `properties`）。只列标量类型的列表不动。排在 `enum_on_array` 之前 |
 | `enum_on_array` | 数组上的 `enum` 挪到 `items`，挪不了就删 |
 | `enum_empty_string` | 去掉 `enum` 里的 `""`，去完为空则删 `enum` |
 | `items_on_non_array` | 删 `items` |
@@ -1263,6 +1266,8 @@ func cleanSchema(root *onode, openAPI, geminiRules bool) (unresolved bool)
 | `array_no_items` | 补 `"items":{}`；`type` 是列表时补 `{"type":"string"}` |
 | `enum_no_type` | `anyOf` 或 `oneOf` 之下不写 `type` 的 `enum`：按枚举值补 `type`，类型混杂则删 `enum` |
 | `required_unknown` | 删掉 `required` 里 `properties` 没有的项 |
+
+`properties_no_type`、`items_no_type`、`type_union_split` 来自 内部代理 2026-12-03 的抓包回放（链路 Gemini → new-api → Copilot，错误同为 400 `invalid request body`；「不写 type 的 items」11-23 还能过，12-03 起被拒）。改写后的形状都在那条链路上回放为 200；comet 直连 Copilot 尚未实测，列入待实测。
 
 不移植的部分：
 
@@ -1799,7 +1804,7 @@ Copilot 实测的限制（2026-12）：
   - 提交后，之后的 200 响应头被吞掉，响应体原样透传；错误响应缓存起来，在 `finish` 里转成流内错误。`finish` 在锁内置 `closed`，之后定时器不再写，和 14 节修过的保活问题是同一种保护。
   - Gemini 数组流在 `[` 之前发换行做保活，这在 JSON 里是合法的空白。
   - 等响应头的超时（`COMET_HEADER_TIMEOUT`）同时从 120 秒调到 5 分钟。
-- **工具结果里的 data URL（gemini_req.go `extractDataURLImages`）**：在已经 JSON 转义过的工具结果文本里找 `data:image/…;base64,`，转义一层或两层都能识别（`\/`、`\\/`）。图片挪进紧随其后的 user 消息，和 `functionResponse.parts` 里的图片走同一条路径。
+- **工具结果里的 data URL（gemini_req.go `extractDataURLImages`）**：在已经 JSON 转义过的工具结果文本里找 `data:image/…;base64,`，转义一层或两层都能识别（`\/`、`\\/`）。图片挪进紧随其后的 user 消息，和 `functionResponse.parts` 里的图片走同一条路径。只挪真的图片：解码后至少 256 字节，且开头确实是图片文件头（PNG 还要读得出宽高；HEIC / AVIF 按 `ftyp` 识别），只解开头 1 KiB。工具结果也可能是模型读到的源码，里面的 `"data:image/png;base64,iVBORw0KGgo="`（只有 PNG 签名）或 1x1 GIF 字面量原样留作文字（内部代理 2026-12-03 曾把这种字面量挪成图片，模型看到的源码被改，上游报图片无效）。
 - **缺 MIME 的 inlineData**：`mimeType` 为空或是 `application/octet-stream` 时，解码开头 72 字节嗅探类型，是图片就照常发。以前会被当成不支持的内容丢掉。
 - **schema 规则**：逐条对照了内部代理那套实测过的规则表（结构类规则最初取自 yetone/magpie，MIT 许可）。补齐了 5 处：
   - enum 补 type 覆盖 anyOf/oneOf 之下的任意深度，判断类型时忽略 null；

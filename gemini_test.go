@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"math/rand"
 	"net/http"
@@ -324,6 +327,62 @@ func TestSchemaRules(t *testing.T) {
 		// anyOf beside properties gains type object; a typeless tuple gains type array
 		{`{"type":"object","properties":{"e":{"properties":{"op":{"type":"string"}},"anyOf":[{"required":["op"]}]},"p":{"prefixItems":[{"type":"number"}]}}}`,
 			`{"type":"object","properties":{"e":{"properties":{"op":{"type":"string"}},"type":"object"},"p":{"items":{"type":"number"},"type":"array"}}}`},
+		// review fixes (each output shape returned 200 on replay)
+		// properties, items and prefixItems without a type: prefixItems goes to the array branch too
+		{`{"type":"object","properties":{"p":{"properties":{"a":{"type":"string"}},"items":{},"prefixItems":[{"type":"string"}]}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"array","items":{}},{}]}}}`},
+		// items left beside an anyOf: each branch gets the array constraints
+		{`{"type":"object","properties":{"p":{"type":"array","items":{"type":"string"},"anyOf":[{"minItems":1},{"maxItems":0}]}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"array","items":{"type":"string"},"minItems":1},{},{"type":"array","items":{"type":"string"},"maxItems":0},{}]}}}`},
+		// items without a type beside a oneOf: the anyOf goes beside it
+		{`{"type":"object","properties":{"p":{"items":{"type":"string"},"oneOf":[{"minItems":1},{"maxItems":0}]}}}`,
+			`{"type":"object","properties":{"p":{"oneOf":[{"minItems":1},{"maxItems":0}],"anyOf":[{"type":"array","items":{"type":"string"}},{}]}}}`},
+		// a type list split beside a oneOf
+		{`{"type":"object","properties":{"p":{"type":["string","array"],"items":{"type":"string"},"oneOf":[{"minLength":1}]}}}`,
+			`{"type":"object","properties":{"p":{"oneOf":[{"minLength":1}],"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}}}`},
+		// an out-of-range number (rejected as a literal) leaves the enum
+		{`{"type":"object","properties":{"p":{"type":["number","array"],"enum":[1e400,1],"items":{}}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"number","enum":[1]},{"type":"array","items":{}}]}}}`},
+		// empty properties on a scalar type are accepted and kept
+		{`{"type":"object","properties":{"p":{"type":"string","properties":{}}}}`,
+			`{"type":"object","properties":{"p":{"type":"string","properties":{}}}}`},
+		// 2026-12-03 replay of rejected tool schemas (gemini-cache-shim captures): each output shape returned 200
+		// properties without a type gain object
+		{`{"type":"OBJECT","properties":{"p":{"type":"ARRAY","items":{"properties":{"color":{"type":"STRING"}}}}}}`,
+			`{"type":"object","properties":{"p":{"type":"array","items":{"properties":{"color":{"type":"string"}},"type":"object"}}}}`},
+		// items without a type: anyOf array | any, array constraints in the array branch
+		{`{"type":"object","properties":{"rows":{"description":"d","minItems":1,"items":{"type":"array","items":{"type":"string"}}}}}`,
+			`{"type":"object","properties":{"rows":{"description":"d","anyOf":[{"type":"array","items":{"type":"array","items":{"type":"string"}},"minItems":1},{}]}}}`},
+		// a type list with array splits into anyOf, constraints follow their type
+		{`{"type":"object","properties":{"prompt":{"description":"d","type":["string","array"],"items":{"type":"string"},"minLength":1}}}`,
+			`{"type":"object","properties":{"prompt":{"description":"d","anyOf":[{"type":"string","minLength":1},{"type":"array","items":{"type":"string"}}]}}}`},
+		// all six types listed
+		{`{"type":"object","properties":{"a":{"type":"array","items":{"items":{"type":"string"},"type":["null","boolean","object","array","number","string"]}}}}`,
+			`{"type":"object","properties":{"a":{"type":"array","items":{"anyOf":[{"type":"null"},{"type":"boolean"},{"type":"object"},{"type":"array","items":{"type":"string"}},{"type":"number"},{"type":"string"}]}}}}`},
+		// a string type carrying properties gains an object branch
+		{`{"type":"OBJECT","properties":{"sel":{"type":"ARRAY","items":{"properties":{"address":{"type":"STRING"}},"required":["address"],"type":"STRING"}}},"required":["sel"]}`,
+			`{"type":"object","properties":{"sel":{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"object","properties":{"address":{"type":"string"}},"required":["address"]}]}}},"required":["sel"]}`},
+		// a nullable object list is accepted as is
+		{`{"type":"object","properties":{"o":{"type":["object","null"],"properties":{"x":{"type":"string"}}}}}`,
+			`{"type":"object","properties":{"o":{"type":["object","null"],"properties":{"x":{"type":"string"}}}}}`},
+		// a list of scalar types is accepted as is
+		{`{"type":"object","properties":{"v":{"type":["string","number"]}}}`,
+			`{"type":"object","properties":{"v":{"type":["string","number"]}}}`},
+		// properties and items without a type: object | array | any
+		{`{"type":"object","properties":{"p":{"properties":{"a":{"type":"string"}},"items":{"type":"string"}}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"array","items":{"type":"string"}},{}]}}}`},
+		// enum values follow their branch, non-integers leave integer
+		{`{"type":"object","properties":{"p":{"type":["integer","string","array"],"enum":[1,2.5,"x"],"items":{"type":"string"}}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"integer","enum":[1]},{"type":"string","enum":["x"]},{"type":"array","items":{"type":"string"}}]}}}`},
+		// an enum on [string, array] stays with the string branch
+		{`{"type":"object","properties":{"p":{"type":["string","array"],"enum":["a","b"]}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"string","enum":["a","b"]},{"type":"array","items":{}}]}}}`},
+		// items without a type: other constraints go to the second branch
+		{`{"type":"object","properties":{"p":{"items":{"type":"string"},"enum":["a"],"format":"x","minLength":2}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"array","items":{"type":"string"}},{"minLength":2,"format":"x","enum":["a"],"type":"string"}]}}}`},
+		// nullable string carrying properties
+		{`{"type":"object","properties":{"p":{"type":"STRING","nullable":true,"properties":{"x":{"type":"STRING"}}}}}`,
+			`{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"x":{"type":"string"}}}]}}}`},
 	}
 	for _, c := range cases {
 		if got := cleanStr(t, c.in, true); got != c.want {
@@ -705,8 +764,27 @@ func TestGeminiStreamArrayAndKeepalive(t *testing.T) {
 	sseEvents(t, out)
 }
 
+// patternPNGB64 is a 16x16 PNG (over minToolImageBytes) whose base64 contains
+// "/", so escaped slashes are exercised.
+func patternPNGB64(t *testing.T) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * 37 % 251)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	s := base64.StdEncoding.EncodeToString(buf.Bytes())
+	if !strings.Contains(s, "/") || buf.Len() < minToolImageBytes {
+		t.Fatalf("fixture: %d bytes, slash=%v", buf.Len(), strings.Contains(s, "/"))
+	}
+	return s
+}
+
 func TestGeminiToolResultDataURLImages(t *testing.T) {
-	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n0123456789abcdefghij"))
+	png := patternPNGB64(t)
 	esc := strings.ReplaceAll(png, "/", `\/`)
 	// one data URL as a plain field, one inside a serialised JSON string (escaped twice)
 	body := `{"contents":[
@@ -726,6 +804,49 @@ func TestGeminiToolResultDataURLImages(t *testing.T) {
 	}
 	if strings.Count(s, `"image_url":{"url":"data:image/png;base64,`+png+`"}`) != 2 {
 		t.Fatalf("images not attached: %s", out)
+	}
+}
+
+// Data URL literals in source code a tool returned stay text: too small, or
+// not an image (gemini-cache-shim, 2026-12-03).
+func TestGeminiToolResultDataURLLiteralsKept(t *testing.T) {
+	pngB := patternPNGB64(t)
+	pngRaw, _ := base64.StdEncoding.DecodeString(pngB)
+	b64 := base64.StdEncoding.EncodeToString
+	for _, c := range []struct{ mime, data string }{
+		{"png", "iVBORw0KGgo="}, // bare PNG signature
+		{"gif", "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"},                     // complete 1x1 GIF, too small
+		{"png", b64(bytes.Repeat([]byte("not an image "), 64))},                                 // large, not an image
+		{"png", b64(append(append([]byte{}, pngRaw[:16]...), bytes.Repeat([]byte{0}, 400)...))}, // PNG signature, no size
+		{"webp", b64(append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), 0, 0, 0, 0))},               // header only, too small
+	} {
+		src := `static final String X = \"data:image/` + c.mime + `;base64,` + c.data + `\";`
+		in := []byte(`{"content":"` + src + `"}`)
+		out, imgs := extractDataURLImages(in)
+		if len(imgs) != 0 || !bytes.Equal(out, in) {
+			t.Errorf("%s %.24s moved: %s", c.mime, c.data, out)
+		}
+	}
+	// a paletted PNG with 256 colours: PLTE lies beyond the decoded prefix
+	pal := make(color.Palette, 256)
+	for i := range pal {
+		pal[i] = color.RGBA{uint8(i), uint8(255 - i), uint8(i * 7), 255}
+	}
+	pimg := image.NewPaletted(image.Rect(0, 0, 200, 200), pal)
+	for i := range pimg.Pix {
+		pimg.Pix[i] = uint8(i * 31)
+	}
+	var pbuf bytes.Buffer
+	if err := png.Encode(&pbuf, pimg); err != nil {
+		t.Fatal(err)
+	}
+	if _, imgs := extractDataURLImages([]byte(`{"a":"data:image/png;base64,` + b64(pbuf.Bytes()) + `"}`)); len(imgs) != 1 {
+		t.Errorf("paletted png not moved")
+	}
+	// a HEIC screenshot (DetectContentType does not know it) still moves
+	heic := b64(append([]byte("\x00\x00\x00\x18ftypheic"), bytes.Repeat([]byte{1}, 400)...))
+	if _, imgs := extractDataURLImages([]byte(`{"a":"data:image/heic;base64,` + heic + `"}`)); len(imgs) != 1 {
+		t.Errorf("heic not moved")
 	}
 }
 
