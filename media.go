@@ -371,9 +371,20 @@ func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpa
 	defer cancel()
 
 	dur := 0.0
-	if o, err := exec.CommandContext(ctx, s.cfg.FFprobe, "-v", "error", "-protocol_whitelist", "file",
-		"-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", in).Output(); err == nil {
-		dur, _ = strconv.ParseFloat(strings.TrimSpace(string(o)), 64)
+	var pixFmt, colorRange string // for error messages
+	if o, err := exec.CommandContext(ctx, s.cfg.FFprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+		"-show_entries", "format=duration:stream=pix_fmt,color_range", "-of", "default=noprint_wrappers=1", in).Output(); err == nil {
+		for _, line := range strings.Split(string(o), "\n") {
+			k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch k {
+			case "duration":
+				dur, _ = strconv.ParseFloat(v, 64)
+			case "pix_fmt":
+				pixFmt = v
+			case "color_range":
+				colorRange = v
+			}
+		}
 	} else if errors.Is(err, exec.ErrNotFound) {
 		return nil, errors.New("ffprobe not found (COMET_FFPROBE)")
 	}
@@ -383,17 +394,32 @@ func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpa
 		fps = min(1.0, float64(sheets*16)/dur)
 		sheets = min(sheets, int(dur*fps/16)+1)
 	}
+	// The sheets are pinned to full-range 4:2:0 (yuvj420p). Frames tagged
+	// limited range reach the encoder as such, and ffmpeg 8's mjpeg encoder
+	// then refuses to start ("Non full-range YUV is non-standard", exit 234).
+	// "-strict unofficial" lets it start whatever the tags say; the filter
+	// pin makes sure what it writes really is full range, since Go's JPEG
+	// decoder (and most viewers) ignore the range and would show limited
+	// range washed out. Neither is enough alone.
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, s.cfg.FFmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
 		"-i", in, "-an",
-		"-vf", fmt.Sprintf("fps=%.6f,scale=%d:-2,tile=4x4", fps, videoFrameWidth),
-		"-frames:v", strconv.Itoa(sheets), "-q:v", "5", filepath.Join(dir, "sheet%02d.jpg"))
+		"-vf", fmt.Sprintf("fps=%.6f,scale=%d:-2:out_range=full,tile=4x4,format=yuvj420p", fps, videoFrameWidth),
+		"-frames:v", strconv.Itoa(sheets), "-q:v", "5", "-strict", "unofficial", filepath.Join(dir, "sheet%02d.jpg"))
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil, errors.New("ffmpeg not found (COMET_FFMPEG)")
 		}
-		return nil, fmt.Errorf("ffmpeg: %v: %s", err, clip(bytes.TrimSpace(stderr.Bytes()), 200))
+		src := ""
+		if pixFmt != "" {
+			src = " (source " + pixFmt
+			if colorRange != "" {
+				src += ", range " + colorRange
+			}
+			src += ")"
+		}
+		return nil, fmt.Errorf("ffmpeg%s: %v: %s", src, err, clip(bytes.TrimSpace(stderr.Bytes()), 200))
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "sheet*.jpg"))
 	sort.Strings(files)

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -189,6 +191,58 @@ func TestVideoSheets(t *testing.T) {
 	}
 	if h.s.stats.videoConverted.Load() != 1 {
 		t.Fatal("stats")
+	}
+}
+
+// TestVideoSheetsLimitedRange: limited-range, 4:4:4 and 10-bit sources all
+// give full-range 4:2:0 sheets. Without the format pin and -strict unofficial,
+// ffmpeg 8's mjpeg encoder refuses frames tagged limited range.
+func TestVideoSheetsLimitedRange(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	h := newHarness(t, nil, func(c *Config) { c.VideoFrames = true; c.VideoSheets = 1 })
+	for _, tc := range []struct{ name, codec, pixFmt string }{
+		{"420", "libx264", "yuv420p"},
+		{"444", "libx264", "yuv444p"},
+		{"10bit", "libx265", "yuv420p10le"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vid := filepath.Join(t.TempDir(), "v.mp4")
+			args := []string{"-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10", "-t", "3",
+				"-c:v", tc.codec, "-pix_fmt", tc.pixFmt, "-color_range", "tv"}
+			if tc.codec == "libx265" {
+				args = append(args, "-x265-params", "log-level=error")
+			}
+			if out, err := exec.Command("ffmpeg", append(args, vid)...).CombinedOutput(); err != nil {
+				t.Skipf("cannot make test video: %v %s", err, out)
+			}
+			data, _ := os.ReadFile(vid)
+			parts, err := h.s.videoSheets(context.Background(), data, "video/mp4")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(parts) != 2 || !parts[1].img {
+				t.Fatalf("%d parts", len(parts))
+			}
+			raw, _ := base64.StdEncoding.DecodeString(string(parts[1].data))
+			img, err := jpeg.Decode(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if yc, ok := img.(*image.YCbCr); !ok || yc.SubsampleRatio != image.YCbCrSubsampleRatio420 {
+				t.Fatalf("sheet is %T, want 4:2:0", img)
+			}
+			if _, err := exec.LookPath("ffprobe"); err != nil {
+				return
+			}
+			f := filepath.Join(t.TempDir(), "s.jpg")
+			os.WriteFile(f, raw, 0o600)
+			out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=color_range", "-of", "default=noprint_wrappers=1:nokey=1", f).Output()
+			if err != nil || strings.TrimSpace(string(out)) != "pc" {
+				t.Fatalf("sheet range %q %v, want pc", out, err)
+			}
+		})
 	}
 }
 
