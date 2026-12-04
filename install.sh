@@ -144,7 +144,6 @@ if [ "$SYSTEMD" = 1 ]; then
 	$SUDO_S install -m 644 "$TMP/comet.socket" /etc/systemd/system/comet.socket
 	$SUDO_S install -d -m 755 /etc/comet
 	[ -e /etc/comet/comet.env ] || $SUDO_S install -m 600 "$TMP/comet.env.example" /etc/comet/comet.env
-	[ -e /etc/comet/tokens ] || $SUDO_S install -m 600 /dev/null /etc/comet/tokens
 	if [ "$SWAP" = 1 ]; then
 		$SUDO_S install -d -m 755 /etc/systemd/system/comet.socket.d
 		printf '[Socket]\nService=comet@a.service\n' > "$TMP/instances.conf"
@@ -155,16 +154,11 @@ if [ "$SYSTEMD" = 1 ]; then
 		: # upgrade of a two-instance setup: swapped below
 	elif [ "$SWAP" = 1 ]; then
 		say "systemd units installed for two instances. Next:"
-		say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
-		say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
-		say "  3. sudo systemctl disable --now comet.service 2>/dev/null; sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket"
+		say "  sudo systemctl disable --now comet.service 2>/dev/null; sudo systemctl enable --now comet@a.service && sudo systemctl restart comet.socket"
 		say "  upgrades: rerun this installer, or install the binary and run: sudo comet swap"
 		exit 0
 	else
-		say "systemd units installed. Next:"
-		say "  1. put GitHub tokens in /etc/comet/tokens   (or: COMET_TOKENS_FILE=/etc/comet/tokens sudo -E $DIR/comet login)"
-		say "  2. set COMET_API_KEYS in /etc/comet/comet.env"
-		say "  3. sudo systemctl enable --now comet.socket"
+		say "systemd units installed. Next: sudo systemctl enable --now comet.socket"
 		exit 0
 	fi
 fi
@@ -176,4 +170,4 @@ if [ "$NOSWAP" != 1 ] && instances_running; then
 fi
 
 case ":$PATH:" in *":$DIR:"*) ;; *) say "note: $DIR is not on your PATH" ;; esac
-say "next: comet login && comet"
+say "next: run comet, and give clients a GitHub token as their API key"

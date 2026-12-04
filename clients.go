@@ -1,0 +1,244 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Every client sends its own GitHub token (gho_, ghu_ or github_pat_) where an
+// API key would go, usually Authorization: Bearer. comet has no
+// authentication of its own: the token is the request's Copilot account, and
+// GitHub and Copilot decide whether it is valid.
+
+const (
+	clientAcctMax  = 1024             // cached accounts; the least recently used are evicted past this
+	clientIdle     = time.Hour        // an unused account is dropped after this
+	catalogTTL     = 10 * time.Minute // model list refresh
+	catalogRetry   = 30 * time.Second // after a failed fetch
+	catalogWaitMax = 10 * time.Second // first request of a new token waits this long for the list
+)
+
+// clientAcct is one client token's account and model list.
+type clientAcct struct {
+	a       *account
+	cat     catalog
+	catMu   sync.Mutex   // one fetch at a time
+	catAt   atomic.Int64 // unix nanos of the last fetch attempt
+	catGood atomic.Int64 // unix nanos of the last successful fetch
+}
+
+// clientAccounts caches one account per token, so the exchanged Copilot
+// token and the model list are reused across requests.
+type clientAccounts struct {
+	mu sync.Mutex
+	m  map[string]*clientAcct
+}
+
+func (c *clientAccounts) get(token string) *clientAcct {
+	a, ok := newAccount(token)
+	if !ok {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ca := c.m[token]; ca != nil {
+		return ca
+	}
+	if c.m == nil {
+		c.m = map[string]*clientAcct{}
+	}
+	if len(c.m) >= clientAcctMax {
+		c.evictLocked(clientAcctMax / 4)
+	}
+	ca := &clientAcct{a: a}
+	c.m[token] = ca
+	return ca
+}
+
+// evictLocked drops up to n of the least recently used idle accounts.
+func (c *clientAccounts) evictLocked(n int) {
+	type ent struct {
+		k    string
+		used int64
+	}
+	es := make([]ent, 0, len(c.m))
+	for k, ca := range c.m {
+		if ca.a.inflight.Load() == 0 {
+			es = append(es, ent{k, ca.a.lastUsed.Load()})
+		}
+	}
+	sort.Slice(es, func(i, j int) bool { return es[i].used < es[j].used })
+	for _, e := range es[:min(len(es), n)] {
+		delete(c.m, e.k)
+	}
+}
+
+func (c *clientAccounts) list() []*clientAcct {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*clientAcct, 0, len(c.m))
+	for _, ca := range c.m {
+		out = append(out, ca)
+	}
+	return out
+}
+
+// sweep drops accounts unused for clientIdle.
+func (c *clientAccounts) sweep(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, ca := range c.m {
+		if ca.a.inflight.Load() == 0 && now.UnixNano()-ca.a.lastUsed.Load() > int64(clientIdle) {
+			delete(c.m, k)
+		}
+	}
+}
+
+func (c *clientAccounts) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.m)
+}
+
+type clientKey struct{}
+
+// client returns the request's account; admit put it in the context.
+func client(ctx context.Context) *clientAcct {
+	ca, _ := ctx.Value(clientKey{}).(*clientAcct)
+	return ca
+}
+
+// presentedKeys lists every credential the request carries.
+func presentedKeys(r *http.Request, gemini bool) []string {
+	var out []string
+	add := func(k string) {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	if gemini {
+		add(r.Header.Get("X-Goog-Api-Key"))
+	}
+	add(r.Header.Get("X-Api-Key"))
+	add(r.Header.Get("Api-Key"))
+	if a := r.Header.Get("Authorization"); len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
+		add(a[7:])
+	}
+	if gemini {
+		add(queryParam(r.URL.RawQuery, "key"))
+	}
+	return out
+}
+
+// hasGeminiCreds tells a Gemini client (x-goog-api-key or ?key=) from an
+// OpenAI one on the paths both use.
+func hasGeminiCreds(r *http.Request) bool {
+	return r.Header.Get("X-Goog-Api-Key") != "" || queryParam(r.URL.RawQuery, "key") != ""
+}
+
+// admit finds the request's GitHub token and returns the request with its
+// account in the context. comet checks nothing itself; it only answers 401
+// when there is no GitHub token to send, or when GitHub refuses the one sent.
+// On false the error has been written.
+func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*http.Request, bool) {
+	gemini := ep == epGemini || ep == epGeminiCount
+	typ := "authentication_error"
+	if gemini {
+		typ = ""
+	}
+	var ca *clientAcct
+	for _, k := range presentedKeys(r, gemini) {
+		if ca = s.clients.get(k); ca != nil {
+			break
+		}
+	}
+	if ca == nil {
+		s.writeError(w, ep, 401, typ, "send your GitHub token (gho_, ghu_ or github_pat_) as the API key")
+		return r, false
+	}
+	ca.a.lastUsed.Store(time.Now().UnixNano())
+	if err := s.ensureCatalog(r.Context(), ca); errors.Is(err, errCredRejected) {
+		s.writeError(w, ep, 401, typ, "GitHub rejected the token, or the account has no Copilot access")
+		return r, false
+	}
+	return r.WithContext(context.WithValue(r.Context(), clientKey{}, ca)), true
+}
+
+// ensureCatalog loads the account's model list. The first request of a new
+// token waits for it (which also exchanges the token, so a bad one is found
+// here); later refreshes run in the background.
+func (s *server) ensureCatalog(ctx context.Context, ca *clientAcct) error {
+	now := time.Now().UnixNano()
+	if good := ca.catGood.Load(); good != 0 {
+		if now-good > int64(catalogTTL) && now-ca.catAt.Load() > int64(catalogRetry) && ca.catMu.TryLock() {
+			go func() {
+				defer ca.catMu.Unlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_ = s.loadCatalog(ctx, ca)
+			}()
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogWaitMax)
+	defer cancel()
+	ca.catMu.Lock()
+	defer ca.catMu.Unlock()
+	if ca.catGood.Load() != 0 || time.Now().UnixNano()-ca.catAt.Load() < int64(catalogRetry) {
+		return nil // loaded meanwhile, or failed a moment ago: let the request go on
+	}
+	return s.loadCatalog(ctx, ca)
+}
+
+func (s *server) loadCatalog(ctx context.Context, ca *clientAcct) error {
+	ca.catAt.Store(time.Now().UnixNano())
+	rows, err := s.fetchModelRows(ctx, ca.a)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errCredRejected) {
+			logEvent("model catalog fetch failed", "acct", ca.a.id, "err", err.Error())
+		}
+		if errors.Is(err, errCredRejected) {
+			ca.a.dropCred()
+		}
+		return err
+	}
+	ca.cat.set(rows)
+	ca.catGood.Store(time.Now().UnixNano())
+	return nil
+}
+
+// maintain drops idle accounts and renews the Copilot tokens of accounts in
+// use shortly before they expire, so a request never waits for an exchange.
+func (s *server) maintain(ctx context.Context) {
+	var running sync.Map
+	for {
+		now := time.Now()
+		s.clients.sweep(now)
+		for _, ca := range s.clients.list() {
+			a := ca.a
+			cr := a.cred.Load()
+			if cr == nil || a.kind != credOAuth || now.UnixNano()-a.lastUsed.Load() > int64(30*time.Minute) || cr.refreshAt.Sub(now) > 2*time.Minute {
+				continue
+			}
+			if _, busy := running.LoadOrStore(a, true); !busy {
+				go func() {
+					defer running.Delete(a)
+					if _, err := a.credential(ctx, s.gh, false); err != nil && ctx.Err() == nil {
+						s.stats.tokenRefresh.add("error")
+					}
+				}()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
+}

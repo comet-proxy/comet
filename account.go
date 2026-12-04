@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,13 +24,6 @@ const (
 	credPAT                   // github_pat_: used directly as Bearer
 )
 
-func (k credKind) String() string {
-	if k == credPAT {
-		return "pat"
-	}
-	return "oauth"
-}
-
 func classifyToken(t string) (credKind, bool) {
 	switch {
 	case strings.HasPrefix(t, "gho_"), strings.HasPrefix(t, "ghu_"):
@@ -48,129 +40,25 @@ type upstreamCred struct {
 	refreshAt time.Time
 }
 
-type quotaSnapshot struct {
-	Plan        string  `json:"plan,omitempty"`
-	Login       string  `json:"login,omitempty"`
-	PremiumLeft float64 `json:"premium_remaining"`
-	PremiumPct  float64 `json:"premium_percent_remaining"`
-	Unlimited   bool    `json:"premium_unlimited,omitempty"`
-	ResetDate   string  `json:"reset_date,omitempty"`
-	Updated     int64   `json:"updated_unix,omitempty"`
-}
-
 type account struct {
-	id     string // first 8 hex of sha256(token): the only identifier ever logged
-	idHash uint64
-	label  atomic.Pointer[string] // rewritten on tokens reload while /stats reads it
-	kind   credKind
-	gh     string // never logged
+	id   string // first 8 hex of sha256(token): the only identifier ever logged
+	kind credKind
+	gh   string // never logged
 
 	exch sync.Mutex
 	cred atomic.Pointer[upstreamCred]
 
-	coolUntil atomic.Int64 // account-wide cooldown, unix nanos
-	lastUsed  atomic.Int64
-
-	mu         sync.Mutex
-	coolReason string
-	modelCool  map[string]int64
-	quota      quotaSnapshot
-
-	models atomic.Pointer[map[string]uint8] // model id -> endpoint mask; nil = unknown
-
-	inflight   atomic.Int32
-	ok, failed atomic.Uint64
+	lastUsed atomic.Int64
+	inflight atomic.Int32
 }
 
-func newAccount(token, label string) (*account, bool) {
+func newAccount(token string) (*account, bool) {
 	kind, ok := classifyToken(token)
 	if !ok {
 		return nil, false
 	}
 	h := sha256.Sum256([]byte(token))
-	a := &account{id: hex.EncodeToString(h[:4]), idHash: binary.BigEndian.Uint64(h[8:16]), kind: kind, gh: token}
-	a.label.Store(&label)
-	return a, true
-}
-
-func (a *account) cool(now time.Time, d time.Duration, reason, model string) {
-	until := now.Add(d).UnixNano()
-	if model == "" {
-		for {
-			cur := a.coolUntil.Load()
-			if cur >= until {
-				return
-			}
-			if a.coolUntil.CompareAndSwap(cur, until) {
-				break
-			}
-		}
-		a.mu.Lock()
-		a.coolReason = reason
-		a.mu.Unlock()
-		logEvent("account cooled", "acct", a.id, "for", d.Round(time.Second).String(), "reason", reason)
-		return
-	}
-	a.mu.Lock()
-	if a.modelCool == nil {
-		a.modelCool = map[string]int64{}
-	}
-	if a.modelCool[model] < until {
-		a.modelCool[model] = until
-	}
-	a.mu.Unlock()
-	logEvent("model cooled", "acct", a.id, "model", model, "for", d.Round(time.Second).String(), "reason", reason)
-}
-
-func (a *account) available(now time.Time, model string) bool {
-	n := now.UnixNano()
-	if a.coolUntil.Load() > n {
-		return false
-	}
-	if model == "" {
-		return true
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.modelCool) == 0 {
-		return true
-	}
-	u, ok := a.modelCool[model]
-	if !ok {
-		return true
-	}
-	if u <= n {
-		delete(a.modelCool, model)
-		return true
-	}
-	return false
-}
-
-// coolRemaining returns when the account (or model) becomes available again.
-func (a *account) coolRemaining(now time.Time, model string) time.Duration {
-	n := now.UnixNano()
-	d := a.coolUntil.Load() - n
-	if model != "" {
-		a.mu.Lock()
-		if u := a.modelCool[model] - n; u > d {
-			d = u
-		}
-		a.mu.Unlock()
-	}
-	if d < 0 {
-		return 0
-	}
-	return time.Duration(d)
-}
-
-// serves reports whether the account's catalog lists the model (unknown catalog = yes).
-func (a *account) serves(model string) bool {
-	m := a.models.Load()
-	if m == nil || model == "" {
-		return true
-	}
-	_, ok := (*m)[model]
-	return ok
+	return &account{id: hex.EncodeToString(h[:4]), kind: kind, gh: token}, true
 }
 
 func (a *account) dropCred() { a.cred.Store(nil) }
@@ -179,7 +67,6 @@ func (a *account) dropCred() { a.cred.Store(nil) }
 type githubClient struct {
 	hc      *http.Client
 	apiBase string
-	webBase string
 	cfg     *Config
 	now     func() time.Time
 }
@@ -193,24 +80,12 @@ type tokenResp struct {
 	Endpoints struct {
 		API string `json:"api"`
 	} `json:"endpoints"`
-	SKU string `json:"sku"`
-}
-
-type quotaDetail struct {
-	Remaining        float64 `json:"remaining"`
-	PercentRemaining float64 `json:"percent_remaining"`
-	Unlimited        bool    `json:"unlimited"`
-	Entitlement      float64 `json:"entitlement"`
 }
 
 type userResp struct {
-	Login       string `json:"login"`
-	CopilotPlan string `json:"copilot_plan"`
-	Endpoints   struct {
+	Endpoints struct {
 		API string `json:"api"`
 	} `json:"endpoints"`
-	QuotaResetDate string                  `json:"quota_reset_date"`
-	QuotaSnapshots map[string]*quotaDetail `json:"quota_snapshots"`
 }
 
 func (c *githubClient) get(ctx context.Context, path, gh string, out any) error {
@@ -288,15 +163,6 @@ func (c *githubClient) pickAPIBase(a *account, got string) string {
 	return got
 }
 
-func (q *quotaSnapshot) fill(ur *userResp, now time.Time) {
-	q.Plan, q.Login, q.ResetDate, q.Updated = ur.CopilotPlan, ur.Login, ur.QuotaResetDate, now.Unix()
-	if p := ur.QuotaSnapshots["premium_interactions"]; p != nil {
-		q.PremiumLeft, q.PremiumPct, q.Unlimited = p.Remaining, p.PercentRemaining, p.Unlimited
-	} else if p := ur.QuotaSnapshots["premium_models"]; p != nil {
-		q.PremiumLeft, q.PremiumPct, q.Unlimited = p.Remaining, p.PercentRemaining, p.Unlimited
-	}
-}
-
 // credential returns a usable credential, exchanging (single-flight) when the
 // cached one is missing, due for refresh, or force is set.
 func (a *account) credential(ctx context.Context, c *githubClient, force bool) (*upstreamCred, error) {
@@ -320,9 +186,6 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 		if err != nil {
 			return nil, err
 		}
-		a.mu.Lock()
-		a.quota.fill(&ur, now)
-		a.mu.Unlock()
 		cr = &upstreamCred{bearer: a.gh, apiBase: c.pickAPIBase(a, ur.Endpoints.API), refreshAt: now.Add(time.Hour)}
 	} else {
 		tr, err := c.exchangeToken(ctx, a.gh)
@@ -339,34 +202,9 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 			}
 		}
 		cr = &upstreamCred{bearer: tr.Token, apiBase: c.pickAPIBase(a, tr.Endpoints.API), refreshAt: refresh}
-		a.mu.Lock()
-		if a.quota.Plan == "" {
-			a.quota.Plan = tr.SKU
-		}
-		a.mu.Unlock()
 	}
 	a.cred.Store(cr)
 	return cr, nil
-}
-
-// refreshQuota updates the quota snapshot (used after a 402) and returns the reset time if known.
-func (a *account) refreshQuota(ctx context.Context, c *githubClient) (time.Time, error) {
-	ur, err := c.userInfo(ctx, a.gh)
-	if err != nil {
-		return time.Time{}, err
-	}
-	a.mu.Lock()
-	a.quota.fill(&ur, c.now())
-	a.mu.Unlock()
-	if ur.QuotaResetDate == "" {
-		return time.Time{}, nil
-	}
-	for _, layout := range []string{"2006-01-02", time.RFC3339} {
-		if t, err := time.Parse(layout, ur.QuotaResetDate); err == nil {
-			return t, nil
-		}
-	}
-	return time.Time{}, nil
 }
 
 func clip(b []byte, n int) string {

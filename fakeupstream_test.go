@@ -29,18 +29,17 @@ type recorded struct {
 	body   []byte
 }
 
-// fake plays both GitHub (token exchange, user, device flow) and Copilot.
+// fake plays both GitHub (token exchange, user) and Copilot.
 type fake struct {
-	t           *testing.T
-	srv         *httptest.Server
-	mu          sync.Mutex
-	reqs        []recorded
-	script      map[string][]reply // bearer -> queued replies
-	rejected    map[string]bool    // GitHub tokens the exchange rejects
-	exchanges   atomic.Int32
-	userCalls   atomic.Int32
-	models      string
-	devicePolls atomic.Int32
+	t         *testing.T
+	srv       *httptest.Server
+	mu        sync.Mutex
+	reqs      []recorded
+	script    map[string][]reply // bearer -> queued replies
+	rejected  map[string]bool    // GitHub tokens the exchange rejects
+	exchanges atomic.Int32
+	userCalls atomic.Int32
+	models    string
 }
 
 const testModels = `{"data":[
@@ -98,19 +97,6 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, `{"login":"octo","copilot_plan":"individual","endpoints":{"api":"https://api.individual.githubcopilot.com"},"quota_reset_date":"2099-01-01","quota_snapshots":{"premium_interactions":{"remaining":42,"percent_remaining":14,"unlimited":false}}}`)
 		return
-	case "/login/device/code":
-		fmt.Fprint(w, `{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}`)
-		return
-	case "/login/oauth/access_token":
-		switch f.devicePolls.Add(1) {
-		case 1:
-			fmt.Fprint(w, `{"error":"authorization_pending"}`)
-		case 2:
-			fmt.Fprint(w, `{"error":"slow_down","interval":2}`)
-		default:
-			fmt.Fprint(w, `{"access_token":"gho_device","token_type":"bearer"}`)
-		}
-		return
 	case "/models":
 		fmt.Fprint(w, f.models)
 		return
@@ -166,6 +152,7 @@ type harness struct {
 	s    *server
 	srv  *httptest.Server
 	logs *logCapture
+	tok  string // the GitHub token do() sends as the client's key
 }
 
 type logCapture struct {
@@ -184,8 +171,6 @@ func newHarness(t *testing.T, tokens []string, mod func(*Config)) *harness {
 	}
 	cfg.APIBase = f.srv.URL
 	cfg.GitHubAPI = f.srv.URL
-	cfg.GitHubWeb = f.srv.URL
-	cfg.APIKeys = []string{"sk-test"}
 	cfg.Keepalive = 0
 	if mod != nil {
 		mod(cfg)
@@ -196,22 +181,20 @@ func newHarness(t *testing.T, tokens []string, mod func(*Config)) *harness {
 	logHookMu.Unlock()
 	t.Cleanup(func() { logHookMu.Lock(); logHook = nil; logHookMu.Unlock() })
 
-	p := newPool()
-	var lines []tokenLine
-	for _, tk := range tokens {
-		lines = append(lines, tokenLine{token: tk})
-	}
-	p.setTokens(lines)
-	s := newServer(cfg, p)
+	s := newServer(cfg)
 	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
-	return &harness{f: f, s: s, srv: srv, logs: lc}
+	h := &harness{f: f, s: s, srv: srv, logs: lc}
+	if len(tokens) > 0 {
+		h.tok = tokens[0]
+	}
+	return h
 }
 
 func (h *harness) do(t *testing.T, path, body string, hdr map[string]string) (*http.Response, string) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, h.srv.URL+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Authorization", "Bearer "+h.tok)
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range hdr {
 		if v == "" {
@@ -227,16 +210,6 @@ func (h *harness) do(t *testing.T, path, body string, hdr map[string]string) (*h
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	return resp, string(b)
-}
-
-// loadCatalog fetches models for every account synchronously.
-func (h *harness) loadCatalog(t *testing.T) {
-	t.Helper()
-	for _, a := range h.s.pool.list() {
-		if err := h.s.fetchModels(t.Context(), a); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 func mustJSON(t *testing.T, b []byte) map[string]any {

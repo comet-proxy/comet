@@ -76,11 +76,11 @@ func writeJSON(w http.ResponseWriter, status int, b []byte) {
 }
 
 // precheckContext: COMET_CONTEXT_CHECK. Returns the error body to send, or nil.
-func (s *server) precheckContext(ep endpoint, model string, body []byte) []byte {
+func (s *server) precheckContext(cat *catalog, ep endpoint, model string, body []byte) []byte {
 	if !s.cfg.ContextCheck {
 		return nil
 	}
-	limit := s.cat.promptLimit(model)
+	limit := cat.promptLimit(model)
 	if limit <= 0 {
 		return nil
 	}

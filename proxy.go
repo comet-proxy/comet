@@ -80,7 +80,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	defer releaseHeld()
 	le.in = int64(len(bb.b))
 
-	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id")}
+	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id"), acct: client(ctx)}
 	if ep == epResponses && strings.HasSuffix(r.URL.Path, "/compact") {
 		ri.compact = true
 		le.ep = "responses_compact"
@@ -104,11 +104,11 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		s.writeError(w, ep, 400, "invalid_request_error", "missing model")
 		return
 	}
-	ri.upModel = s.models.resolve(ri.model, s.cat.has())
+	ri.upModel = s.models.resolve(ri.model, ri.acct.cat.has())
 	le.upModel, le.init = ri.upModel, ri.initiator
 
 	if bit := ep.bit(); bit != 0 {
-		if mask, known := s.cat.lookup(ri.upModel); known && mask != 0 && mask&bit == 0 {
+		if mask, known := ri.acct.cat.lookup(ri.upModel); known && mask != 0 && mask&bit == 0 {
 			le.status = 400
 			s.writeError(w, ep, 400, "invalid_request_error",
 				"model \""+ri.upModel+"\" is only served via "+describeMask(mask)+" on Copilot")
@@ -116,7 +116,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		}
 	}
 	if ep != epEmbeddings && !ri.compact {
-		if eb := s.precheckContext(ep, ri.upModel, bb.b); eb != nil {
+		if eb := s.precheckContext(&ri.acct.cat, ep, ri.upModel, bb.b); eb != nil {
 			le.status, le.err = 400, "context check: prompt over limit"
 			writeJSON(w, 400, eb)
 			return
@@ -161,8 +161,9 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	s.dispatch(w, r, ri, bb, &le, start)
 }
 
-// dispatch runs the account loop: pick, attempt, cool down, fail over. It
-// takes over the caller's reference on bb; le is logged by the caller.
+// dispatch sends the request with the client's account, retrying on the same
+// account where that can help. It takes over the caller's reference on bb; le
+// is logged by the caller.
 func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, bb *bodyBuf, le *logEntry, start time.Time) {
 	ctx := r.Context()
 	held := true
@@ -183,149 +184,112 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		w = cw
 		defer cw.finish()
 	}
-	cands := s.pool.pick(ri.sess, ri.upModel, s.cfg.MaxTries)
-	if len(cands) == 0 {
-		le.status = 503
-		s.stats.noAccount.Add(1)
-		s.writeNoAccount(w, ri.ep, ri.upModel)
+	if _, known := ri.acct.cat.lookup(ri.upModel); ri.acct.cat.loaded() && !known {
+		le.status = 404
+		s.writeModelNotFound(w, ri.ep, ri.upModel)
 		return
 	}
 
-	var last *failure
-	var lastErr error
-	strippedStale, cleaned := false, false
+	a := ri.acct.a
+	strippedStale, cleaned, reauthed := false, false, false
 	upEp := ri.ep
 	if ri.gem != nil {
 		upEp = epChat
 	}
-	for i := 0; i < len(cands); i++ {
-		a := cands[i]
-		reauthed := false
-	retrySame:
-		le.tries++
-		le.acct = a.id
-		a.lastUsed.Store(time.Now().UnixNano())
-		if cw != nil {
-			cw.wait(true)
-		}
-		resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
-		if cw != nil {
-			cw.wait(false)
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				le.status = 499
-				le.err = "client canceled"
-				return
-			}
-			lastErr = err
-			s.stats.attempts.add("error")
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			s.stats.attempts.add("ok")
-			a.ok.Add(1)
-			if ri.gem != nil && ri.gem.searchName != "" {
-				held = false // the search loop owns the body now
-				s.serveGeminiSearch(w, r, resp, cancel, ri, le, start, a, bb)
-				return
-			}
-			releaseHeld() // no more retries: free the body as soon as the transport is done with it
-			if ri.gem != nil {
-				s.serveGemini(w, resp, cancel, ri, le, start, a)
-			} else {
-				s.serveSuccess(w, resp, cancel, ri, le, start, a)
-			}
-			return
-		}
-		// failure: read a bounded error body, then classify
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		cancel()
-		f := &failure{status: resp.StatusCode, header: resp.Header, body: body}
-		now := s.pool.now()
-		model := ri.upModel
-		switch st := resp.StatusCode; {
-		case st == 401:
-			if ri.ep == epResponses && bytes.Contains(body, staleReasoningMarker) {
-				// a stale encrypted reasoning item, not a credential problem
-				if s.cfg.StripStale && !strippedStale {
-					strippedStale = true
-					if nb := stripEncryptedReasoning(bb.b); nb != nil {
-						bb.b = nb
-						s.stats.attempts.add("stale_reasoning")
-						goto retrySame
-					}
-				}
-				le.status = 400
-				s.writeError(w, ri.ep, 400, "invalid_request_error",
-					"Copilot rejected an encrypted reasoning item from another connection; start a new conversation or drop reasoning items")
-				return
-			}
-			s.stats.attempts.add("401")
-			a.failed.Add(1)
-			if a.kind == credOAuth && !reauthed {
-				reauthed = true
-				a.dropCred()
-				goto retrySame
-			}
-			a.cool(now, 30*time.Minute, "upstream 401", "")
-			a.dropCred()
-		case st == 402:
-			s.stats.attempts.add("402")
-			a.failed.Add(1)
-			a.cool(now, s.cfg.Cool402, "quota exhausted (402)", model)
-			go s.fixQuotaCooldown(a, model)
-		case st == 403:
-			s.stats.attempts.add("403")
-			a.failed.Add(1)
-			a.cool(now, 30*time.Minute, "upstream 403", model)
-		case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
-			s.stats.attempts.add("model_not_supported")
-			a.cool(now, 30*time.Minute, "model not supported", model)
-		case st == 429:
-			s.stats.attempts.add("429")
-			a.failed.Add(1)
-			a.cool(now, retryAfter(resp.Header, now), "rate limited (429)", "")
-		case st >= 500:
-			s.stats.attempts.add("5xx")
-			a.failed.Add(1)
-			a.cool(now, 15*time.Second, "upstream "+strconv.Itoa(st), "")
-		default:
-			if st == 400 && s.cfg.ImageClean && !cleaned {
-				// a corrupt image or an ICC profile Copilot cannot handle
-				cleaned = true
-				if nb := s.cleanImages(bb.b, upEp); nb != nil {
-					bb.b = nb
-					s.stats.imageRetries.Add(1)
-					s.stats.attempts.add("image_clean")
-					goto retrySame
-				}
-			}
-			// the request itself is wrong: another account will not help
-			s.stats.attempts.add("4xx")
-			s.capture.add(ri, r.URL.Path, st, body, bb)
-			le.status = st
-			le.err = clip(bytes.TrimSpace(body), 300)
-			s.writeUpstreamFailure(w, ri, f)
-			return
-		}
-		last = f
+retry:
+	le.tries++
+	le.acct = a.id
+	a.lastUsed.Store(time.Now().UnixNano())
+	if cw != nil {
+		cw.wait(true)
 	}
-
-	if last != nil {
-		le.status = last.status
-		le.err = clip(bytes.TrimSpace(last.body), 300)
-		s.writeUpstreamFailure(w, ri, last)
+	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
+	if cw != nil {
+		cw.wait(false)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			le.status = 499
+			le.err = "client canceled"
+			return
+		}
+		s.stats.attempts.add("error")
+		le.err = err.Error()
+		if errors.Is(err, errCredRejected) {
+			le.status = 401
+			s.writeError(w, ri.ep, 401, "authentication_error", "GitHub rejected the token, or the account has no Copilot access")
+			return
+		}
+		le.status = 502
+		s.writeError(w, ri.ep, 502, "api_error", "Copilot request failed: "+err.Error())
 		return
 	}
-	le.status = 502
-	msg := "no upstream account could serve the request"
-	if lastErr != nil {
-		le.err = lastErr.Error()
-		msg += ": " + lastErr.Error()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.stats.attempts.add("ok")
+		if ri.gem != nil && ri.gem.searchName != "" {
+			held = false // the search loop owns the body now
+			s.serveGeminiSearch(w, r, resp, cancel, ri, le, start, a, bb)
+			return
+		}
+		releaseHeld() // no more retries: free the body as soon as the transport is done with it
+		if ri.gem != nil {
+			s.serveGemini(w, resp, cancel, ri, le, start, a)
+		} else {
+			s.serveSuccess(w, resp, cancel, ri, le, start, a)
+		}
+		return
 	}
-	s.writeError(w, ri.ep, 502, "api_error", msg)
+	// failure: read a bounded error body, then decide whether a retry helps
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	cancel()
+	f := &failure{status: resp.StatusCode, header: resp.Header, body: body}
+	switch st := resp.StatusCode; {
+	case st == 401 && ri.ep == epResponses && bytes.Contains(body, staleReasoningMarker):
+		// a stale encrypted reasoning item, not a credential problem
+		if s.cfg.StripStale && !strippedStale {
+			strippedStale = true
+			if nb := stripEncryptedReasoning(bb.b); nb != nil {
+				bb.b = nb
+				s.stats.attempts.add("stale_reasoning")
+				goto retry
+			}
+		}
+		le.status = 400
+		s.writeError(w, ri.ep, 400, "invalid_request_error",
+			"Copilot rejected an encrypted reasoning item from another connection; start a new conversation or drop reasoning items")
+		return
+	case st == 401:
+		s.stats.attempts.add("401")
+		a.dropCred()
+		if a.kind == credOAuth && !reauthed {
+			reauthed = true // the Copilot token may have just expired: exchange again
+			goto retry
+		}
+	case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
+		s.stats.attempts.add("model_not_supported")
+	case st == 400 && s.cfg.ImageClean && !cleaned:
+		// a corrupt image or an ICC profile Copilot cannot handle
+		cleaned = true
+		if nb := s.cleanImages(bb.b, upEp); nb != nil {
+			bb.b = nb
+			s.stats.imageRetries.Add(1)
+			s.stats.attempts.add("image_clean")
+			goto retry
+		}
+		fallthrough
+	case st >= 400 && st < 500 && st != 402 && st != 403 && st != 429:
+		// the request itself is wrong
+		s.stats.attempts.add("4xx")
+		s.capture.add(ri, r.URL.Path, st, body, bb)
+	case st >= 500:
+		s.stats.attempts.add("5xx")
+	default:
+		s.stats.attempts.add(strconv.Itoa(st))
+	}
+	le.status = f.status
+	le.err = clip(bytes.TrimSpace(body), 300)
+	s.writeUpstreamFailure(w, ri, f)
 }
 
 // writeUpstreamFailure forwards an upstream error in the entry protocol's shape.
@@ -349,8 +313,10 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	cr, err := a.credential(ctx, s.gh, force)
 	if err != nil {
 		if ctx.Err() == nil {
-			s.handleCredErr(a, err)
 			s.stats.tokenRefresh.add("error")
+			if errors.Is(err, errCredRejected) {
+				a.dropCred()
+			}
 		}
 		return nil, nil, err
 	}
@@ -385,12 +351,8 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	}
 	if err != nil {
 		cancel()
-		if ctx.Err() == nil {
-			if timedOut.Load() {
-				err = errors.New("upstream header timeout")
-			}
-			a.failed.Add(1)
-			a.cool(s.pool.now(), 15*time.Second, "upstream error: "+err.Error(), "")
+		if ctx.Err() == nil && timedOut.Load() {
+			err = errors.New("upstream header timeout")
 		}
 		return nil, nil, err
 	}
@@ -425,43 +387,6 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 			le.err = "client canceled mid-stream"
 		}
 	}
-}
-
-// fixQuotaCooldown asks GitHub when the quota resets and adjusts the 402 cooldown.
-func (s *server) fixQuotaCooldown(a *account, model string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	reset, err := a.refreshQuota(ctx, s.gh)
-	if err != nil || reset.IsZero() {
-		return
-	}
-	now := s.pool.now()
-	d := reset.Sub(now)
-	if d <= 0 {
-		return
-	}
-	if d > 24*time.Hour {
-		d = 24 * time.Hour
-	}
-	a.mu.Lock()
-	if a.modelCool == nil {
-		a.modelCool = map[string]int64{}
-	}
-	a.modelCool[model] = now.Add(d).UnixNano()
-	a.mu.Unlock()
-}
-
-// retryAfter parses Retry-After (seconds or HTTP date), clamped to [5s, 1h], default 60s.
-func retryAfter(h http.Header, now time.Time) time.Duration {
-	d := 60 * time.Second
-	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			d = time.Duration(n) * time.Second
-		} else if t, err := http.ParseTime(v); err == nil {
-			d = t.Sub(now)
-		}
-	}
-	return min(max(d, 5*time.Second), time.Hour)
 }
 
 func describeMask(m uint8) string {

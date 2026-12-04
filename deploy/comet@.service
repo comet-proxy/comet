@@ -22,8 +22,6 @@ Environment=COMET_DRAIN_IDLE=15s
 Environment=COMET_DRAIN_TIMEOUT=10m
 EnvironmentFile=-/etc/comet/comet.env
 Environment=GOMEMLIMIT=384MiB
-Environment=COMET_TOKENS_FILE=%d/tokens
-LoadCredential=tokens:/etc/comet/tokens
 DynamicUser=yes
 # writable /var/lib/comet/<instance>; a relative COMET_CAPTURE_DIR lands here
 StateDirectory=comet/%i

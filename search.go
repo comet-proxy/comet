@@ -61,7 +61,7 @@ func newBodyBuf(b []byte) *bodyBuf {
 }
 
 // webSearch runs one search through Copilot's Responses API.
-func (s *server) webSearch(ctx context.Context, prompt, contextSize string, sess uint64) (*searchResult, error) {
+func (s *server) webSearch(ctx context.Context, a *account, prompt, contextSize string, sess uint64) (*searchResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 	defer cancel()
 	tool := map[string]any{"type": "web_search"}
@@ -74,59 +74,42 @@ func (s *server) webSearch(ctx context.Context, prompt, contextSize string, sess
 	}
 	body, _ := json.Marshal(req)
 	ri := &reqInfo{ep: epResponses, model: s.cfg.SearchModel, upModel: s.cfg.SearchModel, initiator: "agent", sess: sess, requestID: newUUID()}
-	cands := s.pool.pick(sess, ri.upModel, s.cfg.MaxTries)
-	if len(cands) == 0 {
-		return nil, errors.New("no Copilot account available for " + ri.upModel)
+	resp, rcancel, err := s.sendSide(ctx, a, ri, newBodyBuf(body), nil, true)
+	if err != nil {
+		return nil, err
 	}
-	var lastErr error
-	for _, a := range cands {
-		bb := newBodyBuf(body)
-		resp, rcancel, err := s.attempt(ctx, a, ri, bb, nil, false)
-		bb.release()
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		resp.Body.Close()
-		rcancel()
-		if rerr != nil {
-			lastErr = rerr
-			continue
-		}
-		if resp.StatusCode == 200 {
-			return parseSearchResponse(b)
-		}
-		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(b), 200))
-		s.coolAfter(a, resp, ri.upModel)
-		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 401 && resp.StatusCode != 402 && resp.StatusCode != 403 {
-			break // the request itself is wrong
-		}
+	defer rcancel()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
 	}
-	return nil, lastErr
+	return parseSearchResponse(b)
 }
 
-// coolAfter applies the account loop's cooldowns for a failed side request.
-func (s *server) coolAfter(a *account, resp *http.Response, model string) {
-	now := s.pool.now()
-	switch st := resp.StatusCode; {
-	case st == 401:
-		a.dropCred()
-		if a.kind == credOAuth {
-			return // the next use re-exchanges; a failed exchange cools it there
+// sendSide sends a request made by comet itself (a search, or the next round
+// after one) and returns a 2xx response; on 401 it exchanges the token again
+// once. With own set, sendSide releases bb.
+func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, own bool) (*http.Response, context.CancelFunc, error) {
+	if own {
+		defer bb.release()
+	}
+	for reauthed := false; ; reauthed = true {
+		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed)
+		if err != nil {
+			return nil, nil, err
 		}
-		a.cool(now, 30*time.Minute, "upstream 401", "")
-	case st == 402:
-		a.cool(now, s.cfg.Cool402, "quota exhausted (402)", model)
-	case st == 403:
-		a.cool(now, 30*time.Minute, "upstream 403", model)
-	case st == 429:
-		a.cool(now, retryAfter(resp.Header, now), "rate limited (429)", "")
-	case st >= 500:
-		a.cool(now, 15*time.Second, "upstream "+strconv.Itoa(st), "")
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp, cancel, nil
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode == 401 && a.kind == credOAuth && !reauthed {
+			a.dropCred()
+			continue
+		}
+		return nil, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(b), 200))
 	}
 }
 
@@ -189,6 +172,7 @@ func searchPrompt(query string) string {
 
 type searchSession struct {
 	s       *server
+	a       *account
 	sess    uint64
 	mu      sync.Mutex
 	queries []string
@@ -229,7 +213,7 @@ func (ss *searchSession) run(ctx context.Context, calls []gemCallAcc, last bool)
 			default:
 				ss.s.stats.searchCalls.Add(1)
 				start := time.Now()
-				res, err := ss.s.webSearch(ctx, searchPrompt(q), ss.s.cfg.SearchContext, ss.sess)
+				res, err := ss.s.webSearch(ctx, ss.a, searchPrompt(q), ss.s.cfg.SearchContext, ss.sess)
 				if err != nil {
 					ss.s.stats.searchErrors.Add(1)
 					logEvent("web search failed", "err", err.Error())
@@ -370,7 +354,7 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request) {
 		sess = hashStr(le.id)
 	}
 	s.stats.alphaSearches.Add(1)
-	res, err := s.webSearch(r.Context(), alphaSearchPrompt(body), size, sess)
+	res, err := s.webSearch(r.Context(), client(r.Context()).a, alphaSearchPrompt(body), size, sess)
 	if err != nil {
 		s.stats.searchErrors.Add(1)
 		fail(502, "web search failed: "+err.Error())
@@ -446,7 +430,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		}
 		_ = st.rc.Flush()
 	}
-	ss := &searchSession{s: s, sess: ri.sess}
+	ss := &searchSession{s: s, a: a, sess: ri.sess}
 	var collected []byte
 	for round := 1; ; round++ {
 		f.searchOK = round <= s.cfg.SearchRounds
@@ -524,7 +508,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		f.nextRound(extra)
 		var next *http.Response
 		var ferr error
-		fetch := func() { next, cancel, ferr = s.followUp(ctx, a, ri, bb, r.Header, le) }
+		fetch := func() { le.tries++; next, cancel, ferr = s.sendSide(ctx, a, ri, bb, r.Header, false) }
 		if clientStream {
 			s.withPings(st, fetch)
 		} else {
@@ -625,48 +609,4 @@ func (s *server) withPings(st *streamState, fn func()) {
 			}
 		}
 	}
-}
-
-// followUp sends the next round, preferring the account that served the
-// conversation so far (its reasoning signatures stay valid).
-func (s *server) followUp(ctx context.Context, first *account, ri *reqInfo, bb *bodyBuf, in http.Header, le *logEntry) (*http.Response, context.CancelFunc, error) {
-	cands := []*account{first}
-	for _, a := range s.pool.pick(ri.sess, ri.upModel, s.cfg.MaxTries) {
-		if a != first {
-			cands = append(cands, a)
-		}
-	}
-	if len(cands) > s.cfg.MaxTries {
-		cands = cands[:s.cfg.MaxTries]
-	}
-	var lastErr error
-	for _, a := range cands {
-		if a != first && !a.available(s.pool.now(), ri.upModel) {
-			continue
-		}
-		le.tries++
-		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, false)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, nil, err
-			}
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return resp, cancel, nil
-		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		cancel()
-		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(b), 200))
-		s.coolAfter(a, resp, ri.upModel)
-		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 401 && resp.StatusCode != 402 && resp.StatusCode != 403 {
-			break
-		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no Copilot account available")
-	}
-	return nil, nil, lastErr
 }

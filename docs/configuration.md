@@ -2,32 +2,25 @@
 
 [中文](configuration.zh-CN.md) · [README](../README.md)
 
-Everything is set with environment variables. The only flags are `-listen`,
-`-tokens` and `-keys`, which override `COMET_LISTEN`, `COMET_TOKENS_FILE` and
-`COMET_API_KEYS`. Sizes accept `KiB`/`MiB`/`GiB` (`K`/`M`/`G` mean the same);
+Everything is set with environment variables. The only flag is `-listen`, which
+overrides `COMET_LISTEN`. There are no tokens or keys to configure: each client
+sends its own GitHub token (see the README's "Tokens" section). Sizes accept `KiB`/`MiB`/`GiB` (`K`/`M`/`G` mean the same);
 durations use Go syntax (`90s`, `15m`). At startup comet logs the optional
 features that are on.
 
 ## Variables
 
-**Server and accounts**
+**Server**
 
 | Variable | Default | |
 |---|---|---|
 | `COMET_LISTEN` | `127.0.0.1:8787` | ignored under systemd socket activation |
-| `COMET_TOKENS_FILE` | `~/.config/comet/tokens` | `$XDG_CONFIG_HOME/comet/tokens` when set |
-| `COMET_TOKEN` | – | comma-separated tokens, merged with the file |
-| `COMET_API_KEYS` | – | comma-separated client keys, sent as `Authorization: Bearer`, `x-api-key` or `api-key`; Gemini paths also take `x-goog-api-key` and `?key=` |
-| `COMET_API_KEYS_FILE` | – | one key per line, hot-reloaded, added to `COMET_API_KEYS` |
-| `COMET_NO_AUTH` | `0` | allow no key on non-loopback addresses |
 | `COMET_MODEL_MAP` | – | aliases, e.g. `gpt-4o=gpt-4.1,fast=claude-haiku-4.5` |
-| `COMET_RELOAD_INTERVAL` | `5s` | how often the tokens and keys files are checked |
 
 **Limits and timeouts**
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_MAX_TRIES` | `3` | accounts tried per request |
 | `COMET_MAX_BODY` | `16MiB` | per request (413 above it) |
 | `COMET_BODY_BUDGET` | `128MiB` | total request bodies held in memory (503 when full) |
 | `COMET_MAX_CONCURRENCY` | `512` | requests in flight (503 above it) |
@@ -38,7 +31,6 @@ features that are on.
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | streaming: send headers and keepalives if upstream headers take longer; `0` disables |
 | `COMET_DRAIN_IDLE` | `5s` (`15s` in `comet@.service`) | shutdown: answer requests on open keep-alive connections with `Connection: close` for up to this long, so clients retire them instead of racing a server-side close; ends early once no connection is idle. Only under socket activation (when comet owns the port it is cut to 1 s, because new connections are refused meanwhile) |
 | `COMET_DRAIN_TIMEOUT` | `60s` (`10m` in `comet@.service`) | shutdown: wait this long for in-flight requests, then close them. With one instance, new connections queue for that time; with two (`comet swap`) the other instance serves them, so the wait can be long |
-| `COMET_COOLDOWN_402` | `6h` | 402 cooldown when the reset date is unknown |
 
 **Logging**
 
@@ -100,7 +92,6 @@ features that are on.
 | `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | force the Copilot API base instead of each account's `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token exchange and account info |
-| `COMET_GITHUB_WEB` | `https://github.com` | device login |
 | `HTTPS_PROXY`, `GOMEMLIMIT` | | standard (`HTTPS_PROXY` is not used for `fileData` downloads) |
 
 **install.sh**
@@ -125,7 +116,7 @@ would otherwise fail. The other features are off.
 |---|---|---|---|
 | Context-length errors | `COMET_CONTEXT_ERRORS` | **on** | Copilot answers an over-long prompt with `model_max_prompt_tokens_exceeded`, which no client recognises. comet rewrites it as each protocol's own error so clients compact their history: `context_length_exceeded` (OpenAI, Codex), `prompt is too long: N tokens > M maximum` (Anthropic, Claude Code), and `The input token count (N) exceeds the maximum number of tokens allowed (M).` (Gemini). It is only a rewrite of an error, so there is no risk. |
 | Word to text | `COMET_DOCX_TEXT` | **on** | A `.docx` attachment becomes a text block (paragraphs, tables, line breaks; at most 1 MiB). This applies to Gemini `inlineData` and downloaded `fileData`, chat `{"type":"file"}` parts with a data URL, and Anthropic `{"type":"document"}` blocks with a base64 source. Without it, Copilot rejects the file: `/v1/messages` answers 400 `media_type must be application/pdf`, and chat drops it to a placeholder. It is pure Go and has a zip-bomb guard. A file that cannot be read becomes a short note, and the request still goes through. PDFs and other types are left as they are. |
-| Early commit | `COMET_STREAM_EARLY_COMMIT` | **on** (20s) | While a reasoning model thinks, Copilot may hold back the response headers (measured: 30 s for gpt-5.4-nano at high effort). Proxies in front of comet, such as Cloudflare at about 100 s, drop a connection that long without a byte. After 20 s without upstream headers, comet sends 200 and the stream headers itself, then keepalives. Nothing of the answer has been sent, so failover still works. If every attempt fails, the error arrives as the protocol's in-stream error instead of an HTTP status: `data: {"error":…}` (chat), `event: error` (messages), `response.failed` (Responses), or a Gemini error object. Type and code are kept, so context-length errors are still recognised. Requests that get headers within 20 s are not affected. |
+| Early commit | `COMET_STREAM_EARLY_COMMIT` | **on** (20s) | While a reasoning model thinks, Copilot may hold back the response headers (measured: 30 s for gpt-5.4-nano at high effort). Proxies in front of comet, such as Cloudflare at about 100 s, drop a connection that long without a byte. After 20 s without upstream headers, comet sends 200 and the stream headers itself, then keepalives. Nothing of the answer has been sent, so retries still work. If the request fails, the error arrives as the protocol's in-stream error instead of an HTTP status: `data: {"error":…}` (chat), `event: error` (messages), `response.failed` (Responses), or a Gemini error object. Type and code are kept, so context-length errors are still recognised. Requests that get headers within 20 s are not affected. |
 | Tool-result images | `COMET_TOOL_RESULT_IMAGES` | **on** | Tools like Codex's `view_image` put screenshots in a Gemini `functionResponse` as `"data:image/png;base64,..."` strings. As text, a 3 MB screenshot counts as about 2 million tokens, and the model sees base64 instead of a picture. comet moves each data URL into a real image part and leaves `[image N attached]` in its place. This also covers data URLs inside a serialised JSON string. |
 | Image shrink | `COMET_IMAGE_SHRINK` | **on** | Copilot's `/chat/completions` answers 413 to a body over 5 MiB, which a few screenshots reach; Gemini requests are translated to chat and share the limit. Claude models also reject an image over 10 MiB or with a side over 8000 px, on `/v1/messages` and on chat. comet downscales inline PNG, JPEG and GIF images to `COMET_IMAGE_MAX_SIDE` as JPEG (transparency becomes white) in those cases only; a request that fits is not touched. For the body limit, images under 200 KB are left alone and a result is kept only if it is smaller. Results are deterministic and cached by content hash, so the same history gives the same bytes on every turn and the prompt cache keeps its prefix. |
 | Image trim | `COMET_IMAGE_TRIM` | **on** | If the chat body is still over the limit, the oldest images in the conversation are replaced by a text note, in batches of 5, so the set changes rarely as a session grows. System prompts are never touched. Without it, the request fails with 413 on every turn from then on. |

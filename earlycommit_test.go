@@ -11,7 +11,7 @@ import (
 func streamReq(t *testing.T, h *harness, path, body string, hdr map[string]string) (*http.Response, string, time.Duration) {
 	t.Helper()
 	req, _ := http.NewRequest("POST", h.srv.URL+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Authorization", "Bearer gho_aaa")
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range hdr {
 		req.Header.Set(k, v)
@@ -63,7 +63,7 @@ func TestEarlyCommitErrors(t *testing.T) {
 	for _, c := range cases {
 		h := newHarness(t, []string{"gho_aaa"}, func(cf *Config) { cf.EarlyCommit = 30 * time.Millisecond })
 		h.f.push("cop-gho_aaa", reply{status: 400, delay: 100 * time.Millisecond, body: ctxErr})
-		resp, body, _ := streamReq(t, h, c.path, c.body, map[string]string{"anthropic-version": "2023-06-01", "x-goog-api-key": "sk-test"})
+		resp, body, _ := streamReq(t, h, c.path, c.body, map[string]string{"anthropic-version": "2023-06-01", "x-goog-api-key": "gho_aaa"})
 		if resp.StatusCode != 200 {
 			t.Fatalf("%s: status %d", c.path, resp.StatusCode)
 		}

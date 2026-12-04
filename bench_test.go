@@ -58,32 +58,15 @@ func BenchmarkNormalizeClaudeID(b *testing.B) {
 	}
 }
 
-func BenchmarkPick(b *testing.B) {
-	for _, n := range []int{1, 10, 100} {
-		p := newPool()
-		var lines []tokenLine
-		for i := 0; i < n; i++ {
-			lines = append(lines, tokenLine{token: "gho_" + itoa(i)})
-		}
-		p.setTokens(lines)
-		b.Run(itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				p.pick(uint64(i)+1, "m", 3)
-			}
-		})
-	}
-}
-
-func BenchmarkAuth(b *testing.B) {
+func BenchmarkClientLookup(b *testing.B) {
 	s := &server{}
-	s.setKeys([]string{"sk-1", "sk-2", "sk-3"})
+	s.clients.get("gho_3")
 	r := httptest.NewRequest("POST", "/", nil)
-	r.Header.Set("Authorization", "Bearer sk-3")
+	r.Header.Set("Authorization", "Bearer gho_3")
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if !s.authorized(r) {
-			b.Fatal("auth")
+		if s.clients.get(presentedKeys(r, false)[0]) == nil {
+			b.Fatal("lookup")
 		}
 	}
 }
@@ -96,7 +79,7 @@ func BenchmarkProxyEndToEnd(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			req, _ := http.NewRequest("POST", h.srv.URL+"/chat/completions", strings.NewReader(body))
-			req.Header.Set("Authorization", "Bearer sk-test")
+			req.Header.Set("Authorization", "Bearer gho_a")
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				b.Fatal(err)
@@ -114,16 +97,13 @@ func newHarnessB(b *testing.B) *harness {
 	b.Cleanup(f.srv.Close)
 	cfg, _ := loadConfig(nil)
 	cfg.APIBase, cfg.GitHubAPI = f.srv.URL, f.srv.URL
-	cfg.APIKeys = []string{"sk-test"}
 	cfg.Log = "off"
 	logMode.Store("off")
 	b.Cleanup(func() { logMode.Store("access") })
-	p := newPool()
-	p.setTokens([]tokenLine{{token: "gho_a"}, {token: "gho_b"}})
-	s := newServer(cfg, p)
+	s := newServer(cfg)
 	srv := httptest.NewServer(s)
 	b.Cleanup(srv.Close)
-	return &harness{f: f, s: s, srv: srv}
+	return &harness{f: f, s: s, srv: srv, tok: "gho_a"}
 }
 
 func geminiBenchBody(size int) []byte {

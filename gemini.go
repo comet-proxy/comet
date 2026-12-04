@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -31,8 +30,8 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 			s.writeError(w, epGemini, 405, "", "method not allowed")
 			return true
 		}
-		if !s.authorizedGemini(r) {
-			s.writeError(w, epGemini, 401, "", "invalid API key")
+		r, ok := s.admit(w, r, epGemini)
+		if !ok {
 			return true
 		}
 		s.serveGeminiModels(w, r, "")
@@ -50,15 +49,15 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 			s.writeError(w, epChat, 405, "invalid_request_error", "method not allowed")
 			return true
 		}
-		if !s.authorized(r) {
-			s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
+		r, ok := s.admit(w, r, epChat)
+		if !ok {
 			return true
 		}
 		s.serveModel(w, r, model)
 		return true
 	}
-	if !s.authorizedGemini(r) {
-		s.writeError(w, epGemini, 401, "", "invalid API key")
+	r, ok := s.admit(w, r, epGemini)
+	if !ok {
 		return true
 	}
 	if !hasAction {
@@ -128,31 +127,6 @@ func queryParam(raw, key string) string {
 
 func queryHas(raw, key, val string) bool { return queryParam(raw, key) == val }
 
-func (s *server) keyOK(key string) bool {
-	if key == "" {
-		return false
-	}
-	return s.checkKey(key)
-}
-
-// authorizedGemini also accepts x-goog-api-key and ?key=.
-func (s *server) authorizedGemini(r *http.Request) bool {
-	if s.noAuth {
-		return true
-	}
-	if k := r.Header.Get("X-Goog-Api-Key"); k != "" {
-		return s.keyOK(k)
-	}
-	if s.authorized(r) {
-		return true
-	}
-	return s.keyOK(queryParam(r.URL.RawQuery, "key"))
-}
-
-func hasGeminiCreds(r *http.Request) bool {
-	return r.Header.Get("X-Goog-Api-Key") != "" || queryParam(r.URL.RawQuery, "key") != ""
-}
-
 func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model string, act gemAction, sse bool) {
 	start := time.Now()
 	ctx := r.Context()
@@ -200,20 +174,20 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		s.bud.release(extra) // whatever is still held of the translation reservation
 	}()
 	le.in = int64(len(bb.b))
-	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id")}
+	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id"), acct: client(ctx)}
 	if ri.requestID == "" {
 		ri.requestID = newUUID()
 	}
 	le.id, le.model, le.stream = ri.requestID, model, ri.stream
-	ri.upModel = s.models.resolve(model, s.cat.has())
+	ri.upModel = s.models.resolve(model, ri.acct.cat.has())
 	le.upModel = ri.upModel
-	if mask, known := s.cat.lookup(ri.upModel); known && mask != 0 && mask&bitChat == 0 {
+	if mask, known := ri.acct.cat.lookup(ri.upModel); known && mask != 0 && mask&bitChat == 0 {
 		fail(400, "model \""+ri.upModel+"\" is only served via "+describeMask(mask)+
 			" on Copilot; the Gemini-compatible endpoint requires /chat/completions support")
 		return
 	}
 
-	if eb := s.precheckContext(epGemini, ri.upModel, bb.b); eb != nil {
+	if eb := s.precheckContext(&ri.acct.cat, epGemini, ri.upModel, bb.b); eb != nil {
 		le.status, le.err = 400, "context check: prompt over limit"
 		writeJSON(w, 400, eb)
 		return
@@ -448,11 +422,10 @@ type gemModels struct {
 	byID map[string][]byte
 }
 
-var gemModelsCache atomic.Pointer[gemModels]
-
-func (s *server) geminiModels() *gemModels {
-	src := s.cat.rendered.Load()
-	if c := gemModelsCache.Load(); c != nil && c.src == src {
+// geminiModels converts the catalog's list, cached until the list changes.
+func geminiModels(cat *catalog) *gemModels {
+	src := cat.rendered.Load()
+	if c := cat.gem.Load(); c != nil && c.src == src {
 		return c
 	}
 	c := &gemModels{src: src, byID: map[string][]byte{}}
@@ -519,18 +492,18 @@ func (s *server) geminiModels() *gemModels {
 		list = append(list, row...)
 	}
 	c.list = append(list, "]}"...)
-	gemModelsCache.Store(c)
+	cat.gem.Store(c)
 	return c
 }
 
 func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request, single string) {
-	s.waitCatalog(r)
-	c := s.geminiModels()
+	cat := &client(r.Context()).cat
+	c := geminiModels(cat)
 	body := c.list
 	if single != "" {
 		row, ok := c.byID[single]
 		if !ok {
-			if up := s.models.resolve(single, s.cat.has()); up != single {
+			if up := s.models.resolve(single, cat.has()); up != single {
 				row, ok = c.byID[up]
 			}
 		}

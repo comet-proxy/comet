@@ -12,8 +12,6 @@ NonBlocking=yes
 ExecStart=/usr/local/bin/comet serve
 EnvironmentFile=-/etc/comet/comet.env
 Environment=GOMEMLIMIT=384MiB
-Environment=COMET_TOKENS_FILE=%d/tokens
-LoadCredential=tokens:/etc/comet/tokens
 DynamicUser=yes
 # writable /var/lib/comet; a relative COMET_CAPTURE_DIR lands here
 StateDirectory=comet

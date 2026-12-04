@@ -1,14 +1,8 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"net"
 	"net/http"
-	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -20,17 +14,13 @@ type server struct {
 	cfg      *Config
 	capture  *capturer   // nil unless COMET_CAPTURE_DIR is set
 	draining atomic.Bool // SIGTERM received: answers carry Connection: close
-	pool     *pool
+	clients  clientAccounts
 	gh       *githubClient
 	upstream *http.Client
-	cat      *catalog
 	models   *modelMap
 	bud      *budget
 	stats    *stats
 	sem      chan struct{}
-	keys     atomic.Pointer[[][32]byte] // sha256 of accepted client keys
-	noAuth   bool
-	kick     chan struct{}
 	started  time.Time
 }
 
@@ -54,105 +44,20 @@ func newUpstreamTransport() *http.Transport {
 	return t
 }
 
-func newServer(cfg *Config, p *pool) *server {
+func newServer(cfg *Config) *server {
 	tr := newUpstreamTransport()
 	s := &server{
 		cfg:      cfg,
-		pool:     p,
 		upstream: &http.Client{Transport: tr},
-		cat:      newCatalog(),
 		models:   parseModelMap(cfg.ModelMap),
 		bud:      newBudget(cfg.BodyBudget),
 		stats:    newStats(),
 		sem:      make(chan struct{}, cfg.MaxConc),
-		kick:     make(chan struct{}, 1),
 		started:  time.Now(),
 	}
-	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, webBase: cfg.GitHubWeb, cfg: cfg, now: time.Now}
+	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now}
 	s.capture = newCapturer(cfg, s.stats)
-	s.setKeys(cfg.APIKeys)
 	return s
-}
-
-func (s *server) setKeys(keys []string) {
-	hs := make([][32]byte, 0, len(keys))
-	for _, k := range keys {
-		hs = append(hs, sha256.Sum256([]byte(k)))
-	}
-	s.keys.Store(&hs)
-}
-
-func (s *server) loadKeysFile() {
-	if s.cfg.APIKeysFile == "" {
-		return
-	}
-	data, err := os.ReadFile(s.cfg.APIKeysFile)
-	if err != nil {
-		logEvent("cannot read API keys file", "path", s.cfg.APIKeysFile, "err", err.Error())
-		return
-	}
-	keys := append([]string{}, s.cfg.APIKeys...)
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" && !strings.HasPrefix(line, "#") {
-			keys = append(keys, line)
-		}
-	}
-	s.setKeys(keys)
-}
-
-func (s *server) watchKeysFile(ctx context.Context, every time.Duration) {
-	if s.cfg.APIKeysFile == "" || every <= 0 {
-		return
-	}
-	var lastMod time.Time
-	var lastSize int64 = -1
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		if st, err := os.Stat(s.cfg.APIKeysFile); err == nil && (!st.ModTime().Equal(lastMod) || st.Size() != lastSize) {
-			lastMod, lastSize = st.ModTime(), st.Size()
-			s.loadKeysFile()
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
-}
-
-func (s *server) hasKeys() bool { return len(*s.keys.Load()) > 0 }
-
-// authorized compares the presented key against every configured key in
-// constant time (hashing first makes the comparison length fixed).
-func (s *server) authorized(r *http.Request) bool {
-	if s.noAuth {
-		return true
-	}
-	key := r.Header.Get("X-Api-Key")
-	if key == "" {
-		key = r.Header.Get("Api-Key")
-	}
-	if key == "" {
-		if a := r.Header.Get("Authorization"); len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
-			key = strings.TrimSpace(a[7:])
-		}
-	}
-	if key == "" {
-		return false
-	}
-	return s.checkKey(key)
-}
-
-func (s *server) checkKey(key string) bool {
-	h := sha256.Sum256([]byte(key))
-	match := 0
-	for _, k := range *s.keys.Load() {
-		match |= subtle.ConstantTimeCompare(h[:], k[:])
-	}
-	return match == 1
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -179,10 +84,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/healthz":
 		if s.draining.Load() {
 			http.Error(w, "draining", 503)
-		} else if s.pool.anyAvailable() {
-			_, _ = w.Write([]byte("ok\n"))
 		} else {
-			http.Error(w, "no available account", 503)
+			_, _ = w.Write([]byte("ok\n"))
 		}
 		return
 	case "/chat/completions":
@@ -200,21 +103,24 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		if path == "/models" && hasGeminiCreds(r) {
-			if !s.authorizedGemini(r) {
-				s.writeError(w, epGemini, 401, "", "invalid API key")
+		if path == "/models" {
+			gem := hasGeminiCreds(r)
+			mep := epChat
+			if gem {
+				mep = epGemini
+			}
+			r, ok := s.admit(w, r, mep)
+			if !ok {
 				return
 			}
-			s.serveGeminiModels(w, r, "")
-			return
-		}
-		if !s.authorized(r) {
-			s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
+			if gem {
+				s.serveGeminiModels(w, r, "")
+			} else {
+				s.serveModels(w, r)
+			}
 			return
 		}
 		switch path {
-		case "/models":
-			s.serveModels(w, r)
 		case "/stats":
 			s.serveStats(w)
 		default:
@@ -226,8 +132,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.cfg.WebSearch && isAlphaSearchPath(path) {
-			if !s.authorized(r) {
-				s.writeError(w, epChat, 401, "authentication_error", "invalid API key")
+			r, ok := s.admit(w, r, epChat)
+			if !ok {
 				return
 			}
 			s.serveAlphaSearch(w, r)
@@ -240,8 +146,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, ep, 405, "invalid_request_error", "method not allowed")
 		return
 	}
-	if !s.authorized(r) {
-		s.writeError(w, ep, 401, "authentication_error", "invalid API key")
+	r, ok := s.admit(w, r, ep)
+	if !ok {
 		return
 	}
 	select {
@@ -262,9 +168,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
-	s.waitCatalog(r)
 	body := []byte(`{"object":"list","data":[]}`)
-	if p := s.cat.rendered.Load(); p != nil {
+	if p := client(r.Context()).cat.rendered.Load(); p != nil {
 		body = *p
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -272,10 +177,9 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// serveModel answers OpenAI's GET /v1/models/{id} from the merged catalog.
+// serveModel answers OpenAI's GET /v1/models/{id} from the account's catalog.
 func (s *server) serveModel(w http.ResponseWriter, r *http.Request, id string) {
-	s.waitCatalog(r)
-	if p := s.cat.rendered.Load(); p != nil {
+	if p := client(r.Context()).cat.rendered.Load(); p != nil {
 		b := *p
 		var m [1]member
 		var found span
@@ -297,24 +201,6 @@ func (s *server) serveModel(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}
 	s.writeError(w, epChat, 404, "invalid_request_error", "The model '"+id+"' does not exist")
-}
-
-// waitCatalog waits up to 10s for the first model catalog.
-func (s *server) waitCatalog(r *http.Request) {
-	if s.cat.loaded() || len(s.pool.list()) == 0 {
-		return
-	}
-	select {
-	case s.kick <- struct{}{}:
-	default:
-	}
-	t := time.NewTimer(10 * time.Second)
-	defer t.Stop()
-	select {
-	case <-s.cat.ready:
-	case <-t.C:
-	case <-r.Context().Done():
-	}
 }
 
 // writeError emits comet's own errors in the entry protocol's shape.
@@ -358,27 +244,7 @@ func (s *server) writeFailure(w http.ResponseWriter, f *failure) {
 	_, _ = w.Write(f.body)
 }
 
-func (s *server) writeNoAccount(w http.ResponseWriter, ep endpoint, model string) {
-	if _, known := s.cat.lookup(model); model != "" && s.cat.loaded() && !known && len(s.pool.list()) > 0 {
-		s.writeModelNotFound(w, ep, model)
-		return
-	}
-	d := s.pool.soonest(model)
-	secs := int(d.Seconds() + 0.999)
-	if secs < 1 {
-		secs = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	msg := "no Copilot account available"
-	if len(s.pool.list()) == 0 {
-		msg = "no Copilot accounts configured"
-	} else if model != "" {
-		msg += " for model \"" + model + "\""
-	}
-	s.writeError(w, ep, 503, "overloaded_error", msg)
-}
-
-// writeModelNotFound answers a model no account's catalog lists, in the
+// writeModelNotFound answers a model the account's catalog does not list, in the
 // shape each SDK recognises.
 func (s *server) writeModelNotFound(w http.ResponseWriter, ep endpoint, model string) {
 	switch ep {
@@ -392,16 +258,4 @@ func (s *server) writeModelNotFound(w http.ResponseWriter, ep endpoint, model st
 		b = append(b, `,"type":"invalid_request_error","param":null,"code":"model_not_found"}}`...)
 		writeJSON(w, 404, b)
 	}
-}
-
-func isLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

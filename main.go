@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,9 +19,7 @@ import (
 const usage = `comet - GitHub Copilot reverse proxy
 
 Usage:
-  comet [serve] [-listen addr] [-tokens file] [-keys k1,k2]
-  comet login [label]   sign in with GitHub (device flow) and save the token
-  comet check           verify every account in the tokens file
+  comet [serve] [-listen addr]
   comet swap            zero-downtime restart of comet@a / comet@b (systemd)
   comet update [-version tag] [-no-swap]
                         install a release from GitHub, then swap it in
@@ -41,16 +38,6 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = runServe(args)
-	case "login":
-		var cfg *Config
-		if cfg, err = loadConfig(nil); err == nil {
-			err = runLogin(cfg, args)
-		}
-	case "check":
-		var cfg *Config
-		if cfg, err = loadConfig(args); err == nil {
-			err = runCheck(cfg)
-		}
 	case "swap":
 		err = runSwap(args)
 	case "update":
@@ -114,39 +101,10 @@ func runServe(args []string) error {
 	}
 	addr := ln.Addr().String()
 
-	p := newPool()
-	s := newServer(cfg, p)
-	s.loadKeysFile()
-	if !s.hasKeys() {
-		switch {
-		case cfg.NoAuth:
-			s.noAuth = true
-		case !activated && isLoopback(addr):
-			s.noAuth = true
-		default:
-			ln.Close()
-			return errors.New("refusing to serve on a non-loopback address without COMET_API_KEYS (set COMET_NO_AUTH=1 to override)")
-		}
-	}
-
-	var inline []tokenLine
-	for _, t := range cfg.Tokens {
-		inline = append(inline, tokenLine{token: t, label: "env"})
-	}
-	tokensPath := cfg.TokensFile
-	if _, err := os.Stat(tokensPath); err != nil && len(inline) > 0 {
-		tokensPath = "" // COMET_TOKEN only
-	}
-	ts := &tokenSource{path: tokensPath, inline: inline, p: p}
-	ts.load(true)
-	if len(p.list()) == 0 {
-		logEvent("no accounts yet: run `comet login` or set COMET_TOKEN; the tokens file is watched", "path", cfg.TokensFile)
-	}
+	s := newServer(cfg)
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	go ts.watch(ctx, cfg.Reload)
-	go s.watchKeysFile(ctx, cfg.Reload)
 	go s.maintain(ctx)
 
 	hs := &http.Server{
@@ -165,14 +123,7 @@ func runServe(args []string) error {
 
 	errc := make(chan error, 1)
 	go func() { errc <- hs.Serve(ln) }()
-	auth := "api keys"
-	if s.noAuth {
-		auth = "none (loopback)"
-		if cfg.NoAuth {
-			auth = "none (COMET_NO_AUTH)"
-		}
-	}
-	logEvent("comet listening", "addr", addr, "version", version, "accounts", itoa(len(p.list())), "auth", auth, "features", cfg.features())
+	logEvent("comet listening", "addr", addr, "version", version, "features", cfg.features())
 	sdNotify("READY=1")
 
 	sig := make(chan os.Signal, 1)

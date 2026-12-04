@@ -212,7 +212,6 @@ func TestStripJPEGICC(t *testing.T) {
 
 func TestUnknownModel404(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"no-such","messages":[]}`, nil)
 	if m := mustJSON(t, []byte(out)); resp.StatusCode != 404 || m["error"].(map[string]any)["code"] != "model_not_found" {
 		t.Fatalf("chat: %d %s", resp.StatusCode, out)
@@ -221,7 +220,7 @@ func TestUnknownModel404(t *testing.T) {
 	if m := mustJSON(t, []byte(out)); resp.StatusCode != 404 || m["error"].(map[string]any)["type"] != "not_found_error" {
 		t.Fatalf("messages: %d %s", resp.StatusCode, out)
 	}
-	resp, out = h.do(t, "/v1beta/models/no-such:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, map[string]string{"x-goog-api-key": "sk-test"})
+	resp, out = h.do(t, "/v1beta/models/no-such:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, map[string]string{"x-goog-api-key": "gho_aaa"})
 	if resp.StatusCode != 404 || !strings.Contains(string(out), "NOT_FOUND") {
 		t.Fatalf("gemini: %d %s", resp.StatusCode, out)
 	}

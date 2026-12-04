@@ -2,23 +2,16 @@
 
 [English](configuration.md) · [README](../README.zh-CN.md)
 
-所有配置都通过环境变量设置。命令行参数只有 `-listen`、`-tokens`、`-keys`，分别覆盖 `COMET_LISTEN`、`COMET_TOKENS_FILE`、`COMET_API_KEYS`。大小可以写 `KiB`、`MiB`、`GiB`（`K`、`M`、`G` 等价）；时长用 Go 写法，比如 `90s`、`15m`。启动日志会列出当前开启的可选功能。
+所有配置都通过环境变量设置。命令行参数只有 `-listen`，覆盖 `COMET_LISTEN`。不需要配置 token 或 key：每个客户端自带 GitHub token（见 README 的“凭据”）。大小可以写 `KiB`、`MiB`、`GiB`（`K`、`M`、`G` 等价）；时长用 Go 写法，比如 `90s`、`15m`。启动日志会列出当前开启的可选功能。
 
 ## 变量
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| **服务与账号** | | |
+| **服务** | | |
 | `COMET_LISTEN` | `127.0.0.1:8787` | systemd socket 激活时忽略 |
-| `COMET_TOKENS_FILE` | `~/.config/comet/tokens` | 设置了 `$XDG_CONFIG_HOME` 时用 `$XDG_CONFIG_HOME/comet/tokens` |
-| `COMET_TOKEN` | – | 逗号分隔的 token，与 tokens 文件合并使用 |
-| `COMET_API_KEYS` | – | 逗号分隔的客户端 key，放在 `Authorization: Bearer`、`x-api-key` 或 `api-key` 里；Gemini 路径也接受 `x-goog-api-key` 和 `?key=` |
-| `COMET_API_KEYS_FILE` | – | 每行一个 key，热加载，与 `COMET_API_KEYS` 合并 |
-| `COMET_NO_AUTH` | `0` | 允许在非回环地址上不配 key |
 | `COMET_MODEL_MAP` | – | 模型别名，如 `gpt-4o=gpt-4.1,fast=claude-haiku-4.5` |
-| `COMET_RELOAD_INTERVAL` | `5s` | 检查 tokens 文件和 key 文件变化的间隔 |
 | **限额与超时** | | |
-| `COMET_MAX_TRIES` | `3` | 每个请求最多尝试的账号数 |
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限，超过返回 413 |
 | `COMET_BODY_BUDGET` | `128MiB` | 内存中同时持有的请求体总量，满了返回 503 |
 | `COMET_MAX_CONCURRENCY` | `512` | 同时处理的请求数，超过返回 503 |
@@ -29,7 +22,6 @@
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | 流式请求等上游响应头超过这个时间，就先发响应头和保活；设为 `0` 关闭 |
 | `COMET_DRAIN_IDLE` | `5s`（`comet@.service` 里是 `15s`） | 退出时，在这段时间内给已有长连接上的请求回 `Connection: close`，让客户端自己弃用这些连接，避免和服务端关闭空闲连接撞上；没有空闲连接时提前结束。只在 socket 激活时生效（comet 自己占端口时缩到 1 秒，因为这期间新连接会被拒绝） |
 | `COMET_DRAIN_TIMEOUT` | `60s`（`comet@.service` 里是 `10m`） | 退出时等待在途请求的时间，到时强制断开。单实例时新连接要排队等这么久；双实例（`comet swap`）时由另一个实例接新连接，所以可以设得长 |
-| `COMET_COOLDOWN_402` | `6h` | 拿不到额度重置日时，402 的冷却时长 |
 | **日志** | | |
 | `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求 |
 | `COMET_LOG_FILE` | – | 日志写入这个文件而不是 stderr（systemd 下 stderr 由 journald 管理） |
@@ -71,7 +63,6 @@
 | `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | 强制使用指定的 Copilot API 地址，不用各账号自己的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token 交换和账号信息 |
-| `COMET_GITHUB_WEB` | `https://github.com` | 设备码登录 |
 | `HTTPS_PROXY`、`GOMEMLIMIT` | | 标准变量（下载 `fileData` 时不走 `HTTPS_PROXY`） |
 | **安装脚本 install.sh** | | |
 | `COMET_VERSION` | 最新版 | 等同 `--version` |
@@ -90,7 +81,7 @@
 |---|---|---|---|
 | 超长上下文报错改写 | `COMET_CONTEXT_ERRORS` | **开** | Copilot 对超长提示词返回 `model_max_prompt_tokens_exceeded`，客户端都不认识。comet 把它改写成各协议自己的报错，客户端就会自动压缩历史：OpenAI/Codex 用 `context_length_exceeded`，Anthropic/Claude Code 用 `prompt is too long: N tokens > M maximum`，Gemini 用 `The input token count (N) exceeds …`。只改写报错，没有风险。 |
 | Word 转文本 | `COMET_DOCX_TEXT` | **开** | `.docx` 附件转成一段文本，保留段落、表格和换行，上限 1 MiB。覆盖的位置：Gemini 的 `inlineData` 和下载来的 `fileData`、chat 里带 data URL 的 `{"type":"file"}`、Anthropic 里 base64 来源的 `{"type":"document"}`。不开的话 Copilot 收不了这个文件：`/v1/messages` 直接返回 400（`media_type must be application/pdf`），chat 里只剩一段占位说明。纯 Go 实现，有 zip 炸弹防护。读不出来的文件换成一句说明，请求照常发出。PDF 等其他类型原样不动。 |
-| 提前提交 | `COMET_STREAM_EARLY_COMMIT` | **开**（20 秒） | 推理模型思考时，Copilot 可能迟迟不回响应头（实测 gpt-5.4-nano 开高推理要 30 秒）。comet 前面如果有 Cloudflare 这类代理，约 100 秒收不到字节就会断开连接。所以流式请求等上游响应头超过 20 秒，comet 就先发 200 和事件流的响应头，然后定期发保活。这时回答还一个字没发，换号重试照常进行。如果最后还是失败，错误没法再用 HTTP 状态码返回，就改成各协议自己的流内错误：chat 用 `data: {"error":…}`，messages 用 `event: error`，Responses 用 `response.failed`，Gemini 用错误对象。类型和错误码都保留，超长报错照样能被客户端识别。20 秒内回了响应头的请求不受影响。 |
+| 提前提交 | `COMET_STREAM_EARLY_COMMIT` | **开**（20 秒） | 推理模型思考时，Copilot 可能迟迟不回响应头（实测 gpt-5.4-nano 开高推理要 30 秒）。comet 前面如果有 Cloudflare 这类代理，约 100 秒收不到字节就会断开连接。所以流式请求等上游响应头超过 20 秒，comet 就先发 200 和事件流的响应头，然后定期发保活。这时回答还一个字没发，重试照常进行。如果最后还是失败，错误没法再用 HTTP 状态码返回，就改成各协议自己的流内错误：chat 用 `data: {"error":…}`，messages 用 `event: error`，Responses 用 `response.failed`，Gemini 用错误对象。类型和错误码都保留，超长报错照样能被客户端识别。20 秒内回了响应头的请求不受影响。 |
 | 工具结果里的图片 | `COMET_TOOL_RESULT_IMAGES` | **开** | Codex 的 view_image 这类工具，会把截图写成 Gemini `functionResponse` 里的 `"data:image/png;base64,..."` 字符串。作为文本，一张 3 MB 的截图约算 200 万 token，模型看到的也只是一串 base64。comet 把每个 data URL 挪成真正的图片 part，原位置留一句 `[image N attached]`；嵌在序列化 JSON 字符串里的 data URL 也会处理。 |
 | 缩图 | `COMET_IMAGE_SHRINK` | **开** | Copilot 的 `/chat/completions` 请求体超过 5 MiB 就返回 413，几张截图就能到；Gemini 请求翻译后走 chat，受同样的限制。Claude 模型还会拒收超过 10 MiB 或某一边超过 8000 px 的图，messages 和 chat 入口都一样。只有这些情况下，comet 才把内联的 PNG、JPEG、GIF 缩到长边 `COMET_IMAGE_MAX_SIDE` 并转成 JPEG（透明处铺白底）；放得下的请求一个字节都不改。为了请求体上限而缩图时，200 KB 以下的图不动，缩完更小才替换。结果是确定的，并按内容哈希缓存，同一段历史每轮得到同样的字节，提示词缓存的前缀不会被打乱。 |
 | 裁旧图 | `COMET_IMAGE_TRIM` | **开** | 缩完 chat 请求体仍然超限时，从对话里最早的图片开始换成一句文字说明，每次按 5 张一批裁，会话变长时被裁的集合很少变化。system 提示词里的图不动。不开的话，从这一轮起每一轮都会 413。 |

@@ -20,7 +20,7 @@ func TestSoak(t *testing.T) {
 	}
 	conc, _ := strconv.Atoi(os.Getenv("COMET_SOAK_CONC"))
 	limit, _ := strconv.Atoi(os.Getenv("COMET_SOAK_LIMIT_MB"))
-	h := newHarness(t, []string{"gho_a", "gho_b", "gho_c"}, func(c *Config) { c.Log = "off"; c.Keepalive = time.Second })
+	h := newHarness(t, []string{"gho_a"}, func(c *Config) { c.Log = "off"; c.Keepalive = time.Second })
 	logMode.Store("off")
 	defer logMode.Store("access")
 	chunks := make([]string, 50)
@@ -40,7 +40,7 @@ func TestSoak(t *testing.T) {
 					h.f.push(tk, reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: chunks, gap: 100 * time.Millisecond})
 				}
 				req, _ := http.NewRequest("POST", h.srv.URL+"/chat/completions", strings.NewReader(`{"model":"chat-m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-				req.Header.Set("Authorization", "Bearer sk-test")
+				req.Header.Set("Authorization", "Bearer gho_aaa")
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
 					continue

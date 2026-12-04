@@ -103,7 +103,7 @@ func TestChunkedUploadBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		conns = append(conns, c)
-		_, _ = io.WriteString(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sk-test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+		_, _ = io.WriteString(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer gho_aaa\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
 	}
 	defer func() {
 		for _, c := range conns {
@@ -189,7 +189,6 @@ func TestPublicIPEmbeddedV4(t *testing.T) {
 
 func TestOpenAIModelRetrieve(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	get := func(path string, hdr map[string]string) (int, map[string]any) {
 		req, _ := http.NewRequest("GET", h.srv.URL+path, nil)
 		for k, v := range hdr {
@@ -204,16 +203,16 @@ func TestOpenAIModelRetrieve(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&m)
 		return resp.StatusCode, m
 	}
-	if st, m := get("/v1/models/chat-m", map[string]string{"Authorization": "Bearer sk-test"}); st != 200 || m["id"] != "chat-m" {
+	if st, m := get("/v1/models/chat-m", map[string]string{"Authorization": "Bearer gho_aaa"}); st != 200 || m["id"] != "chat-m" {
 		t.Fatalf("openai: %d %v", st, m)
 	}
-	if st, _ := get("/v1/models/nope", map[string]string{"Authorization": "Bearer sk-test"}); st != 404 {
+	if st, _ := get("/v1/models/nope", map[string]string{"Authorization": "Bearer gho_aaa"}); st != 404 {
 		t.Fatalf("missing model: %d", st)
 	}
 	if st, _ := get("/v1/models/chat-m", nil); st != 401 {
 		t.Fatalf("no key: %d", st)
 	}
-	if st, m := get("/v1beta/models/chat-m", map[string]string{"x-goog-api-key": "sk-test"}); st != 200 || m["name"] != "models/chat-m" {
+	if st, m := get("/v1beta/models/chat-m", map[string]string{"x-goog-api-key": "gho_aaa"}); st != 200 || m["name"] != "models/chat-m" {
 		t.Fatalf("gemini: %d %v", st, m)
 	}
 }

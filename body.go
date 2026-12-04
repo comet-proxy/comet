@@ -18,6 +18,7 @@ type reqInfo struct {
 	vision    bool
 	sess      uint64
 	requestID string
+	acct      *clientAcct // the client's own Copilot account
 
 	gem *gemReq // Gemini translation state; nil on passthrough paths
 

@@ -22,7 +22,6 @@ const ctxErr = `{"error":{"message":"prompt token count of 180009 exceeds the li
 
 func TestContextErrorsRewritten(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	h.f.push("cop-gho_aaa", reply{status: 400, body: ctxErr})
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, `"code":"context_length_exceeded"`) || !strings.Contains(out, "maximum context length is 64000") {
@@ -50,7 +49,6 @@ func TestContextErrorsRewritten(t *testing.T) {
 func TestContextPrecheck(t *testing.T) {
 	big := `{"contents":[{"parts":[{"text":"` + strings.Repeat("word ", 2000) + `"}]}]}`
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.ContextCheck = true })
-	h.loadCatalog(t)
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", big, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, "(about ") || len(h.f.requests("/chat/completions")) != 0 {
 		t.Fatalf("precheck: %d %s", resp.StatusCode, out)
@@ -59,7 +57,6 @@ func TestContextPrecheck(t *testing.T) {
 		t.Fatal("small request rejected")
 	}
 	off := newHarness(t, []string{"gho_aaa"}, nil)
-	off.loadCatalog(t)
 	if resp, _ := gdo(t, off, "/v1beta/models/gemini-x:generateContent", big, nil); resp.StatusCode != 200 {
 		t.Fatal("precheck must be off by default")
 	}

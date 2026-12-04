@@ -79,9 +79,8 @@ func TestAgentInitiator(t *testing.T) {
 
 func TestMessagesModelRename(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	body := `{"model":"claude-sonnet-4-5-20250929[1m]","max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`
-	resp, out := h.do(t, "/v1/messages", body, map[string]string{"Authorization": "", "X-Api-Key": "sk-test", "Anthropic-Version": "2023-06-01"})
+	resp, out := h.do(t, "/v1/messages", body, map[string]string{"Authorization": "", "X-Api-Key": "gho_aaa", "Anthropic-Version": "2023-06-01"})
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d %s", resp.StatusCode, out)
 	}
@@ -100,7 +99,6 @@ func TestMessagesModelRename(t *testing.T) {
 
 func TestProtocolMismatch(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"gpt-x","messages":[]}`, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, "/v1/responses") {
 		t.Fatalf("got %d %s", resp.StatusCode, out)
@@ -114,74 +112,44 @@ func TestProtocolMismatch(t *testing.T) {
 	}
 }
 
-func firstPick(h *harness, sess, model string) *account {
-	return h.s.pool.pick(hashStr(sess), model, 1)[0]
-}
-
-func TestFailover429AndStickiness(t *testing.T) {
-	h := newHarness(t, []string{"gho_aaa", "gho_bbb"}, nil)
-	first := firstPick(h, "s1", "chat-m")
-	h.f.push("cop-"+first.gh, reply{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":"rl"}`})
+func TestUpstream429Forwarded(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	h.f.push("cop-gho_aaa", reply{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":"rl"}`})
 	body := `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`
-	resp, _ := h.do(t, "/chat/completions", body, map[string]string{"X-Session-Id": "s1"})
-	if resp.StatusCode != 200 {
+	resp, out := h.do(t, "/chat/completions", body, nil)
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "120" || out != `{"error":"rl"}` {
+		t.Fatalf("got %d %q %s", resp.StatusCode, resp.Header.Get("Retry-After"), out)
+	}
+	if n := len(h.f.requests("/chat/completions")); n != 1 {
+		t.Fatalf("429 was retried: %d requests", n)
+	}
+	// no local cooldown: the next request goes upstream again
+	if resp, _ := h.do(t, "/chat/completions", body, nil); resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
-	}
-	reqs := h.f.requests("/chat/completions")
-	if len(reqs) != 2 || reqs[0].header.Get("Authorization") == reqs[1].header.Get("Authorization") {
-		t.Fatalf("expected failover to the other account, got %d requests", len(reqs))
-	}
-	if first.available(time.Now(), "") {
-		t.Fatal("429 account not cooled")
-	}
-	if d := first.coolRemaining(time.Now(), ""); d < 100*time.Second || d > 121*time.Second {
-		t.Fatalf("cooldown %v does not follow Retry-After", d)
-	}
-	// same session now lands on the other account directly
-	h.do(t, "/chat/completions", body, map[string]string{"X-Session-Id": "s1"})
-	reqs = h.f.requests("/chat/completions")
-	if len(reqs) != 3 || reqs[2].header.Get("Authorization") != reqs[1].header.Get("Authorization") {
-		t.Fatal("session did not move to the remaining account")
-	}
-	// after the cooldown ends it returns home
-	first.coolUntil.Store(0)
-	if firstPick(h, "s1", "chat-m") != first {
-		t.Fatal("session did not return to its original account")
 	}
 }
 
 func TestBadRequestNotRetried(t *testing.T) {
-	h := newHarness(t, []string{"gho_aaa", "gho_bbb"}, nil)
-	for _, tk := range []string{"cop-gho_aaa", "cop-gho_bbb"} {
-		h.f.push(tk, reply{status: 400, body: `{"error":{"message":"bad"}}`})
-	}
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"bad"}}`})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	if resp.StatusCode != 400 || out != `{"error":{"message":"bad"}}` {
 		t.Fatalf("got %d %s", resp.StatusCode, out)
 	}
-	if n := len(h.f.requests("")); n != 1 {
+	if n := len(h.f.requests("/chat/completions")); n != 1 {
 		t.Fatalf("400 was retried: %d requests", n)
 	}
 }
 
-func TestQuota402IsModelScoped(t *testing.T) {
+func TestQuota402Forwarded(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("cop-gho_aaa", reply{status: 402, body: `{"error":"quota"}`})
-	resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	if resp.StatusCode != 402 {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	a := h.s.pool.list()[0]
-	if !a.available(time.Now(), "") || a.available(time.Now(), "chat-m") {
-		t.Fatal("402 should cool only the model")
-	}
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("expected 503 with Retry-After, got %d %s", resp.StatusCode, out)
+	if resp.StatusCode != 402 || out != `{"error":"quota"}` {
+		t.Fatalf("got %d %s", resp.StatusCode, out)
 	}
-	resp, _ = h.do(t, "/chat/completions", `{"model":"claude-sonnet-4.5","messages":[]}`, nil)
-	if resp.StatusCode != 200 {
-		t.Fatalf("other model should still work: %d", resp.StatusCode)
+	if resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil); resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }
 
@@ -211,51 +179,77 @@ func TestPATUsedDirectly(t *testing.T) {
 	}
 }
 
-func TestRejectedCredentialCools(t *testing.T) {
-	h := newHarness(t, []string{"gho_bad", "gho_good"}, nil)
+func TestRejectedTokenIs401(t *testing.T) {
+	h := newHarness(t, []string{"gho_bad"}, nil)
 	h.f.rejected["gho_bad"] = true
-	for i := 0; i < 3; i++ {
-		resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"X-Session-Id": string(rune('a' + i))})
-		if resp.StatusCode != 200 {
-			t.Fatalf("status %d", resp.StatusCode)
+	for _, path := range []string{"/chat/completions", "/v1/messages"} {
+		resp, out := h.do(t, path, `{"model":"chat-m","messages":[]}`, nil)
+		if resp.StatusCode != 401 || !strings.Contains(out, "GitHub rejected the token") {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, out)
 		}
 	}
-	for _, a := range h.s.pool.list() {
-		if a.gh == "gho_bad" && a.available(time.Now(), "") {
-			t.Fatal("rejected account not cooled")
-		}
+	if n := len(h.f.requests("/chat/completions")); n != 0 {
+		t.Fatalf("a rejected token reached Copilot: %d requests", n)
 	}
 }
 
-func TestNoAccounts(t *testing.T) {
+func TestEachClientUsesOwnToken(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	for _, tk := range []string{"gho_aaa", "ghu_bbb", "gho_aaa"} {
+		resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"Authorization": "Bearer " + tk})
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", tk, resp.StatusCode)
+		}
+	}
+	reqs := h.f.requests("/chat/completions")
+	var got []string
+	for _, r := range reqs {
+		got = append(got, r.header.Get("Authorization"))
+	}
+	if strings.Join(got, ",") != "Bearer cop-gho_aaa,Bearer cop-ghu_bbb,Bearer cop-gho_aaa" {
+		t.Fatalf("upstream credentials %v", got)
+	}
+	if n := h.f.exchanges.Load(); n != 2 {
+		t.Fatalf("exchanges = %d, want 2 (one per token, then cached)", n)
+	}
+}
+
+func TestNoGitHubToken(t *testing.T) {
 	h := newHarness(t, nil, nil)
-	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	if resp.StatusCode != 503 || !strings.Contains(out, "no Copilot accounts configured") {
-		t.Fatalf("%d %s", resp.StatusCode, out)
+	for _, hdr := range []map[string]string{
+		{"Authorization": ""},
+		{"Authorization": "Bearer sk-not-a-github-token"},
+	} {
+		resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, hdr)
+		if resp.StatusCode != 401 || !strings.Contains(out, "GitHub token") {
+			t.Fatalf("%v: %d %s", hdr, resp.StatusCode, out)
+		}
+	}
+	if n := len(h.f.requests("")); n != 0 {
+		t.Fatalf("%d upstream requests", n)
 	}
 	r, _ := http.Get(h.srv.URL + "/healthz")
-	if r.StatusCode != 503 {
+	if r.StatusCode != 200 {
 		t.Fatalf("healthz %d", r.StatusCode)
 	}
 }
 
-func TestAuth(t *testing.T) {
+func TestTokenHeaders(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	resp, _ := h.do(t, "/chat/completions", `{}`, map[string]string{"Authorization": "Bearer nope"})
-	if resp.StatusCode != 401 {
-		t.Fatalf("wrong key: %d", resp.StatusCode)
-	}
-	resp, _ = h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"Authorization": "", "Api-Key": "sk-test"})
-	if resp.StatusCode != 200 {
-		t.Fatalf("api-key header: %d", resp.StatusCode)
+	for _, hdr := range []map[string]string{
+		{"Authorization": "bearer gho_aaa"},
+		{"Authorization": "", "Api-Key": "gho_aaa"},
+		{"Authorization": "", "X-Api-Key": "gho_aaa"},
+		{"Authorization": "Bearer gho_aaa", "X-Api-Key": "placeholder"}, // the GitHub token is found among several
+	} {
+		resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, hdr)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%v: %d %s", hdr, resp.StatusCode, out)
+		}
 	}
 	r, _ := http.Get(h.srv.URL + "/stats")
-	if r.StatusCode != 401 {
-		t.Fatalf("stats without key: %d", r.StatusCode)
-	}
-	r, _ = http.Get(h.srv.URL + "/healthz")
 	if r.StatusCode != 200 {
-		t.Fatalf("healthz %d", r.StatusCode)
+		t.Fatalf("stats: %d", r.StatusCode)
 	}
 }
 
@@ -263,7 +257,7 @@ func TestModelsEndpoint(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	go h.s.maintain(t.Context())
 	req, _ := http.NewRequest("GET", h.srv.URL+"/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Authorization", "Bearer gho_aaa")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -276,10 +270,8 @@ func TestModelsEndpoint(t *testing.T) {
 }
 
 func TestStaleReasoningRetried(t *testing.T) {
-	h := newHarness(t, []string{"gho_aaa", "gho_bbb"}, nil)
-	h.loadCatalog(t)
-	first := firstPick(h, "s", "gpt-x")
-	h.f.push("cop-"+first.gh, reply{status: 401, body: `{"error":{"message":"encrypted content does not belong to this connection"}}`})
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	h.f.push("cop-gho_aaa", reply{status: 401, body: `{"error":{"message":"encrypted content does not belong to this connection"}}`})
 	body := `{"model":"gpt-x","prompt_cache_key":"k","input":[{"role":"user","content":"hi"},{"type":"reasoning","id":"r1","encrypted_content":"AAAA","summary":[]}]}`
 	resp, out := h.do(t, "/v1/responses", body, map[string]string{"X-Session-Id": "s"})
 	if resp.StatusCode != 200 {
@@ -294,9 +286,6 @@ func TestStaleReasoningRetried(t *testing.T) {
 	}
 	if bytes.Contains(reqs[1].body, []byte("encrypted_content")) {
 		t.Fatalf("encrypted_content not stripped: %s", reqs[1].body)
-	}
-	if !first.available(time.Now(), "") {
-		t.Fatal("stale reasoning must not cool the account")
 	}
 }
 
@@ -357,7 +346,7 @@ func TestClientCancelStopsUpstream(t *testing.T) {
 		chunks: []string{"data: 1\n\n", "data: 2\n\n", "data: 3\n\n"}, gap: 200 * time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "POST", h.srv.URL+"/chat/completions", strings.NewReader(`{"model":"chat-m","stream":true,"messages":[]}`))
-	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Authorization", "Bearer gho_aaa")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +366,7 @@ func TestClientCancelStopsUpstream(t *testing.T) {
 }
 
 func TestCountTokens(t *testing.T) {
-	h := newHarness(t, nil, nil)
+	h := newHarness(t, []string{"gho_aaa"}, nil)
 	resp, out := h.do(t, "/v1/messages/count_tokens", `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello world, this is a test"}]}`, nil)
 	if resp.StatusCode != 200 || !strings.HasPrefix(out, `{"input_tokens":`) {
 		t.Fatalf("%d %s", resp.StatusCode, out)
@@ -414,10 +403,8 @@ func TestNoTokenLeakInLogsOrStats(t *testing.T) {
 	h.f.rejected["github_pat_secretBBBB"] = true
 	h.f.push("cop-gho_secretAAAA", reply{status: 500, body: "boom"})
 	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
-	req, _ := http.NewRequest("GET", h.srv.URL+"/stats", nil)
-	req.Header.Set("Authorization", "Bearer sk-test")
-	resp, _ := http.DefaultClient.Do(req)
+	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"Authorization": "Bearer github_pat_secretBBBB"})
+	resp, _ := http.Get(h.srv.URL + "/stats")
 	stats, _ := io.ReadAll(resp.Body)
 	all := h.logs.String() + string(stats)
 	for _, secret := range []string{"secretAAAA", "secretBBBB"} {
@@ -427,39 +414,25 @@ func TestNoTokenLeakInLogsOrStats(t *testing.T) {
 	}
 }
 
-func TestHotReloadKeepsState(t *testing.T) {
-	p := newPool()
-	p.setTokens([]tokenLine{{token: "gho_a"}, {token: "gho_b"}})
-	a := p.list()[0]
-	a.cool(time.Now(), time.Hour, "x", "")
-	added, removed := p.setTokens([]tokenLine{{token: "gho_a"}, {token: "gho_c"}, {token: "bogus"}})
-	if added != 1 || removed != 1 || len(p.list()) != 2 {
-		t.Fatalf("added=%d removed=%d n=%d", added, removed, len(p.list()))
+func TestClientAccountCache(t *testing.T) {
+	var c clientAccounts
+	if c.get("sk-x") != nil {
+		t.Fatal("a non-GitHub key made an account")
 	}
-	if p.list()[0] != a || a.available(time.Now(), "") {
-		t.Fatal("state not preserved")
+	a := c.get("gho_a")
+	if c.get("gho_a") != a || c.get("gho_b") == a {
+		t.Fatal("one account per token")
 	}
-}
-
-func TestDeviceLogin(t *testing.T) {
-	f := newFake(t)
-	c := &githubClient{hc: f.srv.Client(), apiBase: f.srv.URL, webBase: f.srv.URL, now: time.Now}
-	var out bytes.Buffer
-	tok, err := deviceLogin(context.Background(), c, &out, func(time.Duration) {})
-	if err != nil || tok != "gho_device" {
-		t.Fatalf("tok=%q err=%v", tok, err)
+	for i := 0; i < clientAcctMax+10; i++ {
+		c.get("gho_" + itoa(i))
 	}
-	if !strings.Contains(out.String(), "ABCD-1234") {
-		t.Fatalf("user code not printed: %s", out.String())
+	if n := c.count(); n > clientAcctMax {
+		t.Fatalf("cache grew to %d", n)
 	}
-	path := t.TempDir() + "/sub/tokens"
-	if err := appendToken(path, tok, "me"); err != nil {
-		t.Fatal(err)
-	}
-	if err := appendToken(path, tok, "me"); err != nil {
-		t.Fatal(err)
-	}
-	if lines := parseTokensFile(t, path); len(lines) != 1 || lines[0].label != "me" {
-		t.Fatalf("tokens file: %+v", lines)
+	busy := c.get("gho_busy")
+	busy.a.inflight.Add(1)
+	c.sweep(time.Now().Add(2 * clientIdle))
+	if c.count() != 1 || c.get("gho_busy") != busy {
+		t.Fatalf("sweep left %d accounts, or dropped one in use", c.count())
 	}
 }

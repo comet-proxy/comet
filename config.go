@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,14 +26,8 @@ const (
 
 type Config struct {
 	Listen        string
-	TokensFile    string
-	Tokens        []string
-	APIKeys       []string
-	APIKeysFile   string
-	NoAuth        bool
 	ModelMap      string
 	Log           string
-	MaxTries      int
 	MaxBody       int64
 	BodyBudget    int64
 	MaxConc       int
@@ -44,8 +37,6 @@ type Config struct {
 	Keepalive     time.Duration
 	EarlyCommit   time.Duration // streaming: send headers ourselves after this long without upstream headers
 	Drain         time.Duration
-	Reload        time.Duration
-	Cool402       time.Duration
 	StripParts    bool
 	StripStale    bool
 	PinItemIDs    bool
@@ -89,7 +80,6 @@ type Config struct {
 	APIVersion    string
 	APIBase       string
 	GitHubAPI     string
-	GitHubWeb     string
 }
 
 func env(k, def string) string {
@@ -163,41 +153,12 @@ func envSize(k string, def int64) int64 {
 	return def
 }
 
-func splitList(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func defaultTokensFile() string {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			dir = filepath.Join(h, ".config")
-		}
-	}
-	if dir == "" {
-		return "tokens"
-	}
-	return filepath.Join(dir, "comet", "tokens")
-}
-
 // loadConfig reads env vars, then flags from args (flags win).
 func loadConfig(args []string) (*Config, error) {
 	c := &Config{
 		Listen:           env("COMET_LISTEN", "127.0.0.1:8787"),
-		TokensFile:       env("COMET_TOKENS_FILE", defaultTokensFile()),
-		Tokens:           splitList(env("COMET_TOKEN", "")),
-		APIKeys:          splitList(env("COMET_API_KEYS", "")),
-		APIKeysFile:      env("COMET_API_KEYS_FILE", ""),
-		NoAuth:           envBool("COMET_NO_AUTH", false),
 		ModelMap:         env("COMET_MODEL_MAP", ""),
 		Log:              env("COMET_LOG", "access"),
-		MaxTries:         envInt("COMET_MAX_TRIES", 3),
 		MaxBody:          envSize("COMET_MAX_BODY", 16<<20),
 		BodyBudget:       envSize("COMET_BODY_BUDGET", 128<<20),
 		MaxConc:          envInt("COMET_MAX_CONCURRENCY", 512),
@@ -207,8 +168,6 @@ func loadConfig(args []string) (*Config, error) {
 		Keepalive:        envDur("COMET_KEEPALIVE", 25*time.Second),
 		EarlyCommit:      envDur("COMET_STREAM_EARLY_COMMIT", 20*time.Second),
 		Drain:            envDur("COMET_DRAIN_TIMEOUT", 60*time.Second),
-		Reload:           envDur("COMET_RELOAD_INTERVAL", 5*time.Second),
-		Cool402:          envDur("COMET_COOLDOWN_402", 6*time.Hour),
 		StripParts:       envBool("COMET_STRIP_PARTS", true),
 		StripStale:       envBool("COMET_STRIP_STALE_REASONING", true),
 		PinItemIDs:       envBool("COMET_PIN_ITEM_IDS", true),
@@ -246,25 +205,16 @@ func loadConfig(args []string) (*Config, error) {
 		APIVersion:       env("COMET_API_VERSION", defAPIVersion),
 		APIBase:          strings.TrimRight(env("COMET_API_BASE", ""), "/"),
 		GitHubAPI:        strings.TrimRight(env("COMET_GITHUB_API", "https://api.github.com"), "/"),
-		GitHubWeb:        strings.TrimRight(env("COMET_GITHUB_WEB", "https://github.com"), "/"),
 	}
 	fs := flag.NewFlagSet("comet", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "listen address (COMET_LISTEN)")
-	fs.StringVar(&c.TokensFile, "tokens", c.TokensFile, "GitHub tokens file (COMET_TOKENS_FILE)")
-	keys := fs.String("keys", "", "client API keys, comma separated (COMET_API_KEYS)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
-	}
-	if *keys != "" {
-		c.APIKeys = splitList(*keys)
 	}
 	switch c.Log {
 	case "access", "error", "off":
 	default:
 		return nil, fmt.Errorf("COMET_LOG must be access, error or off")
-	}
-	if c.MaxTries < 1 {
-		c.MaxTries = 1
 	}
 	if c.MaxConc < 1 {
 		c.MaxConc = 1

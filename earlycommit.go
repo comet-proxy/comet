@@ -9,9 +9,9 @@ package main
 // upstream headers, comet sends 200 and the stream's headers itself, then
 // keepalives until upstream answers.
 //
-// Nothing of the answer has been sent yet, so failover to another account
-// still works. If every attempt fails, the error can no longer be an HTTP
-// status: it is sent as the protocol's own in-stream error event
+// Nothing of the answer has been sent yet, so retries (a fresh Copilot token,
+// cleaned images) still work. If the request fails, the error can no longer be
+// an HTTP status: it is sent as the protocol's own in-stream error event
 // (chat: data {"error"}, messages: event: error, responses:
 // response.failed, Gemini: an error object), keeping its type and code, so
 // context-length errors are still recognised.

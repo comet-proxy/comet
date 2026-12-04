@@ -16,7 +16,6 @@
 | `/models` 的每一行带 `supported_endpoints`，取值有 `/chat/completions`、`/responses`、`ws:/responses`、`/v1/messages` | Astra-Gate `ProviderProbe.SupportedProtocols` |
 | 模型按协议分家：GPT 系只走 Responses，Claude 系走 Messages；把 Claude 发到 `/responses` 会得到 `model_not_supported` | Astra-Gate `GatewayRouter.SelectEndpoint`、`PromptCacheKeys.cs` |
 | Copilot 的 Claude 模型名是点号版本（`claude-haiku-4.5`），Anthropic 客户端发的是横线版本加日期后缀，Claude Code 还会加 `[1m]` | Astra-Gate `CopilotModelIds.cs` |
-| 设备码登录：client id `Iv1.b507a08c87ecfe98`，scope 改用最小权限 `read:user`（Astra-Gate 用的是 `repo workflow`），端点 `github.com/login/device/code` 与 `github.com/login/oauth/access_token` | Astra-Gate `SubscriptionOAuth.cs` |
 | 换 token：`GET https://api.github.com/copilot_internal/v2/token`，`Authorization: token <gh>`，返回 `{token, expires_at, refresh_in, endpoints:{api}, sku}`；缺少 Editor-* 身份头会被拒，错误体可能是纯文本 | Astra-Gate `OAuthClient.CopilotTokenAsync`；生产运行经验 |
 | 推理用 CLI 身份即可：`Copilot-Integration-Id: copilot-developer-cli`，外加每请求的 `X-Request-Id`、`X-Interaction-Id`、`X-Agent-Task-Id`（三者同值）、`OpenAI-Intent: conversation-agent`、`X-Interaction-Type: conversation-agent`；客户端自己发了就用客户端的 | Astra-Gate `CopilotCliHeaders.cs` 及其测试 |
 | 模型列表请求带 `OpenAI-Intent: model-access` | Astra-Gate `catalog.json` 的 `modelListEndpoint` |
@@ -33,16 +32,17 @@
 ## 1. 目标与非目标
 
 ### 目标
-1. 把一组 GitHub 账号的 Copilot 订阅以 OpenAI / Anthropic 兼容接口暴露出来。
+1. 把客户端自己的 GitHub 账号的 Copilot 订阅以 OpenAI / Anthropic 兼容接口暴露出来：每个客户端把自己的 GitHub token 当作 API key 发来，请求只用这个 token 对应的账号。
 2. 产物零运行时依赖：`CGO_ENABLED=0` 出单个静态二进制，不链接 libc，也不加载动态库。可以引入纯 Go 的第三方模块，但要确实值得；目前只用标准库。
 3. 1 vCPU / 512MB 的 VPS 上稳定承载 200 条并发流，常驻内存小于 60MB（不含在途请求体）。
-4. 一个 token 就能跑；其余全部有默认值。
-5. 多账号号池：会话粘性、按状态码冷却、失败换号、token 文件热加载。
+4. 零配置就能跑：服务端不需要任何 token、key 或文件，全部配置都有默认值。
+5. comet 自己不做鉴权、不保存凭据：token 是否有效、账号有没有 Copilot，由 GitHub 和 Copilot 判断（见 2.4）。
 
 ### 非目标
 - 不接任何其它上游，不做多 provider 抽象。
 - 不做通用协议互转。唯一例外见第 13 节，且放在最后一个阶段。
 - 不做管理界面、数据库、计费、用户体系、按 key 限流。
+- 不做号池：不在多个账号之间分配请求、不跨账号换号、不做冷却。上游的 402、429 等错误原样交给客户端。
 - 不终结 TLS；公网暴露由前置的 Caddy、nginx 或 CDN 负责。
 - 不代理 Copilot 的补全（`/v1/engines/...`）、图像生成、WebSocket Responses。
 - 不接受直接导入的 Copilot 短时令牌（`tid=...`），它不能续期，对常驻服务没有意义。
@@ -62,9 +62,9 @@
 | `POST /v1/messages` | `/v1/messages` | 透传，模型名规范化 |
 | `POST /v1/messages/count_tokens` | 无 | 本地估算，因为 Copilot 没有这个接口 |
 | `POST /v1/embeddings` | `/embeddings` | 透传 |
-| `GET /v1/models` | `/models` | 返回缓存的合并目录 |
-| `GET /healthz` | 无 | 免鉴权 |
-| `GET /stats`、`GET /metrics` | 无 | 需鉴权 |
+| `GET /v1/models` | `/models` | 返回该客户端账号缓存的目录（见 4.2） |
+| `GET /healthz` | 无 | 不需要 token |
+| `GET /stats`、`GET /metrics` | 无 | 不需要 token，内容不含任何凭据或单个账号的数据 |
 
 每个路径同时接受不带 `/v1` 前缀的写法（`/chat/completions` 等），因为不少客户端的 base URL 填法不统一，兼容它只是多几条路由。
 
@@ -78,12 +78,17 @@
 
 只有一处：Gemini 兼容层，见第 13 节。chat 到 responses 的桥已取消。
 
-### 2.4 客户端鉴权
+### 2.4 客户端凭据：客户端自己的 GitHub token
 
-- 静态 key，来自 `COMET_API_KEYS`（逗号分隔）或 `COMET_API_KEYS_FILE`（每行一个，热加载）。
-- 接受三种写法：`Authorization: Bearer <key>`、`x-api-key: <key>`、`api-key: <key>`。Anthropic 客户端用第二种。
-- 没有配置任何 key 时：监听地址是回环地址则放行；否则拒绝启动，除非显式设置 `COMET_NO_AUTH=1`。这样默认不会在公网裸奔。
-- 客户端的凭据头永远不转发给上游。
+comet 没有自己的鉴权，也没有服务端的账号。每个客户端把自己的 GitHub token（`gho_`、`ghu_` 或 `github_pat_`）填在 API key 的位置，这个 token 就是该请求使用的 Copilot 账号。鉴权只发生在上游：GitHub 换 token 或 Copilot 推理时拒绝，就是鉴权失败。
+
+- 接受的写法：`Authorization: Bearer <token>`、`x-api-key: <token>`、`api-key: <token>`。Anthropic 客户端用第二种。Gemini 路径另外接受 `x-goog-api-key` 与查询参数 `?key=`（见 13.2）。
+- 请求里出现的所有值按顺序检查（Gemini 路径的 `x-goog-api-key`、`x-api-key`、`api-key`、`Authorization`、Gemini 路径的 `?key=`），取第一个带 GitHub token 前缀的。前缀之外的值（例如客户端默认填的 `sk-...`）直接忽略。
+- 没有任何 GitHub token：回 401，消息 `send your GitHub token (gho_, ghu_ or github_pat_) as the API key`。
+- GitHub 拒绝这个 token（换 token 或 `copilot_internal/user` 回 401、403、404，即 `errCredRejected`）：回 401，消息 `GitHub rejected the token, or the account has no Copilot access`。新 token 的第一个请求会先拉目录（顺带换 token，见 4.2），所以坏 token 通常在这一步就被发现。
+- 401 按入口协议的错误形状输出（OpenAI、Anthropic 为 `authentication_error`，Gemini 为 `UNAUTHENTICATED`）。
+- 监听地址不再影响鉴权：回环与公网地址的行为相同，没有「无 key 拒绝启动」。没有有效 GitHub token 的请求拿不到任何上游资源。
+- 客户端的凭据头永远不原样转发给上游：OAuth token 只用于换 Copilot token；PAT 由 comet 按 3.1 放进上游请求的 `Authorization`。
 
 ### 2.5 comet 自己产生的错误
 
@@ -105,7 +110,7 @@
 |---|---|---|
 | `gho_`、`ghu_` | OAuth | 用它调 `copilot_internal/v2/token` 换短时 Copilot token，拿 `token` 与 `endpoints.api` |
 | `github_pat_` | 细粒度 PAT | 不换 token。调 `copilot_internal/user` 确认订阅并取 `endpoints.api`，之后 PAT 本身当 Bearer |
-| 其它 | 无效 | 加载时记一条日志并跳过 |
+| 其它 | 不是 GitHub token | 忽略，继续看请求里的下一个值；都不是则按 2.4 回 401 |
 
 ### 3.2 类型与签名（`account.go`）
 
@@ -114,14 +119,15 @@ type credKind uint8
 const ( credOAuth credKind = iota; credPAT )
 
 type account struct {
-    id    string   // sha256(token) 前 8 位十六进制，日志和 /stats 只出现它
-    label string   // tokens 文件里的可选标签
+    id    string   // sha256(token) 前 8 位十六进制，日志里只出现它
     kind  credKind
     gh    string   // GitHub token，永不写日志
 
     exch sync.Mutex                    // 换 token 的单飞锁
     cred atomic.Pointer[upstreamCred]  // 热路径无锁读取
-    // 冷却与统计字段见 4.3
+
+    lastUsed atomic.Int64              // unix 纳秒，缓存淘汰与主动刷新用（见 4.1）
+    inflight atomic.Int32              // 在途请求数，大于 0 时不淘汰
 }
 
 type upstreamCred struct {
@@ -136,20 +142,19 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 type githubClient struct {
     hc       *http.Client
     apiBase  string // 默认 https://api.github.com，测试时指向 httptest
-    webBase  string // 默认 https://github.com，设备码流程用
 }
 func (c *githubClient) exchangeToken(ctx context.Context, gh string) (tokenResp, error) // v2/token
 func (c *githubClient) userInfo(ctx context.Context, gh string) (userResp, error)       // copilot_internal/user
 
-var errCredRejected = errors.New("github credential rejected") // 401/403/404
+var errCredRejected = errors.New("github credential rejected") // 401/403/404，对客户端回 401（见 2.4）
 ```
 
 ### 3.3 刷新时机
 
 - OAuth：`refreshAt = min(now + refresh_in, expires_at - 5min)`；两个字段都缺失时按 25 分钟。
-- PAT：每小时重新调一次 `userInfo`，顺带更新额度快照。
+- PAT：每小时重新调一次 `userInfo`，取 `endpoints.api`。
 - 懒刷新是主路径：请求到来时发现过期就在单飞锁内换。
-- 主动刷新是补充：一个全局 goroutine 每 30 秒扫一遍，只给最近 30 分钟用过且 2 分钟内到期的账号提前换。闲置账号不唤醒，避免无意义的 GitHub 请求。
+- 主动刷新是补充：`maintain` 每 30 秒扫一遍缓存的账号（见 4.1），只给最近 30 分钟用过且 2 分钟内到期的 OAuth 账号提前换。闲置账号不唤醒，避免无意义的 GitHub 请求。
 - 换 token 的请求超时 20 秒，响应体最多读 64KB。先看状态码再解析 JSON，因为错误体可能是纯文本。
 
 ### 3.4 `endpoints.api` 的使用与校验
@@ -158,54 +163,51 @@ var errCredRejected = errors.New("github credential rejected") // 401/403/404
 - 校验：必须是 `https`，主机必须是 `githubcopilot.com` 或其子域，或 `*.ghe.com`。不通过就用默认值并记日志。这是为了防止一个异常响应把 Bearer 发到任意主机。
 - `COMET_API_BASE` 可整体覆盖（测试用），覆盖值不做主机校验。
 
-### 3.5 `comet login`（阶段 3）
-
-内置设备码登录，因为它只有两个表单请求，却免去了用户自己去别处找 token。
-
-1. `POST {web}/login/device/code`，表单 `client_id=Iv1.b507a08c87ecfe98&scope=read:user`，`Accept: application/json`。
-2. 终端打印 `verification_uri` 和 `user_code`。
-3. 按返回的 `interval` 轮询 `POST {web}/login/oauth/access_token`，`grant_type=urn:ietf:params:oauth:grant-type:device_code`。处理 `authorization_pending`、`slow_down`（间隔加 5 秒）、`expired_token`、`access_denied`。
-4. 拿到 token 后立即试换一次 Copilot token。成功才写入；失败则提示该账号没有 Copilot 订阅。
-5. 追加写入 tokens 文件（权限 0600，目录 0700），正在运行的服务通过热加载自动接入。
-
-同阶段提供 `comet check`：逐个校验 tokens 文件里的账号，打印短 id、套餐、额度剩余、重置日期，不打印 token。
-
 ---
 
-## 4. 账号池
+## 4. 客户端账号（`clients.go`）
 
-### 4.1 tokens 文件
+2026-12-04 起取代原来的号池（`pool.go`、tokens 文件、冷却、跨账号换号均已删除）。每个请求只用客户端自己的 token 对应的账号。
 
-```
-# 每行一个 token，后面可跟一个标签；# 开始注释
-gho_xxxxxxxxxxxxxxxx  alice
-github_pat_xxxxxxxx   bob-pat
-```
-
-- 来源优先级：`-tokens` 标志，`COMET_TOKENS_FILE`，`COMET_TOKEN`（逗号分隔，免文件），最后是默认路径 `$XDG_CONFIG_HOME/comet/tokens`（即 `~/.config/comet/tokens`）。
-- 热加载：每 5 秒 `os.Stat` 一次，mtime 或大小变了才重读；另外响应 `SIGHUP`。用轮询是因为标准库没有 fsnotify，而一次 stat 的成本可以忽略。
-- 替换规则：整体替换账号列表，仍在文件里的 token 沿用原对象，保留已换的凭据、冷却和统计。读文件失败时保留现有账号。
-
-### 4.2 选择策略（`pool.go`）
+### 4.1 token 到账号的缓存
 
 ```go
-type pool struct {
-    accounts atomic.Pointer[[]*account] // 热加载时整体替换
-    rr       atomic.Uint64
-    now      func() time.Time           // 测试注入假时钟
+type clientAcct struct {
+    a       *account
+    cat     catalog      // 该账号自己的模型目录，见 4.2
+    catMu   sync.Mutex   // 同一时刻只拉一次目录
+    catAt   atomic.Int64 // 上次拉目录的时间
+    catGood atomic.Int64 // 上次拉成功的时间
 }
 
-// 返回本次请求要依次尝试的账号，最多 maxTries 个，已跳过冷却中和不提供该模型的账号。
-func (p *pool) pick(sess uint64, model string, maxTries int) []*account
+type clientAccounts struct {
+    mu sync.Mutex
+    m  map[string]*clientAcct // 以 token 本身为键
+}
+func (c *clientAccounts) get(token string) *clientAcct   // 不是 GitHub token 时返回 nil
+func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*http.Request, bool)
 ```
 
-- 有会话键时用 rendezvous hashing：对每个账号算 `mix(sess, account.idHash)`，按得分降序。选它而不是取模，是因为账号增删或冷却时只有落在该账号上的会话会移动，冷却结束后会话自动回到原账号。
-- 没有会话键时：在可用账号里选在途请求数最少的，平局按轮询。
-- 账号数通常是个位数到几十个，每次请求线性扫描即可，不建索引。
+- 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
+- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号放进请求的 context。之后的 `handleGenerate`、`handleGemini`、`/v1/models`、搜索都从 context 取账号（`client(ctx)`），`reqInfo.acct` 指向它。
+- 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
+- 上限 1024 个账号。满了再来新 token 时，淘汰最久没用的四分之一空闲账号（`inflight` 为 0 的，按 `lastUsed` 排序）；在途的账号不淘汰。
+- `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
+- 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
 
-### 4.3 会话粘性
+### 4.2 每个账号的模型目录（`models.go`）
 
-粘性是必要的：上游的提示词缓存按账号隔离，同一会话换号就是冷缓存。
+- 每个账号有自己的 `catalog`：不同账号（个人、Business、Enterprise）能用的模型不同，不再合并。
+- 新 token 的第一个请求同步等待 `GET {api}/models`（带 `OpenAI-Intent: model-access`），最多 10 秒。拉目录要先取凭据，所以 token 交换也在这一步完成；GitHub 拒绝 token 时这里回 401（见 2.4），并丢掉缓存的凭据。
+- 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。
+- 拉成功后每 10 分钟在后台刷新一次（失败后 30 秒再试），请求不等待，继续用旧目录。
+- 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
+- 目录保存端点位掩码（chat、responses、messages）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 排序去重，放进 `atomic.Pointer`，请求时直接写出）。Gemini 形状的列表在第一次用到时从它生成并缓存在同一个目录里（见 13.12）。
+- 目录已加载而其中没有请求的模型时，回 404，形状与各 SDK 的「模型不存在」一致（`writeModelNotFound`）。目录没加载时不拦，交给上游。
+
+### 4.3 会话键
+
+不再用于选账号，只用于给 Responses 请求注入 `prompt_cache_key`（见 5.3），以及作为搜索请求的会话（见 14.3）。
 
 会话键的来源，按顺序取第一个有的：
 1. 客户端头 `X-Session-Id`。
@@ -214,54 +216,23 @@ func (p *pool) pick(sess uint64, model string, maxTries int) []*account
 
 第 3 项直接哈希原始字节，不解码。只取第一个元素是因为它在整段对话中不变，而数组的后续部分每轮都在增长。
 
-### 4.4 冷却
+### 4.4 上游错误与同账号重试
 
-冷却分两个作用域：整个账号，或账号上的某个模型。402 与 403 用模型作用域，因为高级额度用完后不计费的模型仍然可用，把整个账号停掉是浪费。
+没有可换的账号，所以也没有冷却。上游错误按入口协议的形状交给客户端（Gemini 入口按 13.10 改写；超长上下文的改写见 14.2），只有下面几种情况在同一账号上重试一次：
 
-| 触发 | 作用域 | 时长 | 后续动作 |
-|---|---|---|---|
-| 换 token 或 `userInfo` 回 401/403/404 | 账号 | 30 分钟 | 换号 |
-| 换 token 网络错误或 5xx | 账号 | 15 秒 | 换号 |
-| 推理 401，OAuth 账号 | 无 | 无 | 丢弃缓存的 Copilot token，同账号强制重换后重试一次；再 401 则账号冷却 30 分钟并换号 |
-| 推理 401，PAT 账号 | 账号 | 30 分钟 | 换号 |
-| 推理 401 且响应体含 `does not belong to this connection` | 无 | 无 | 不是凭据问题，见 5.4 |
-| 402 | 账号加模型 | 到 `quota_reset_date`，未知时 6 小时，上限 24 小时 | 换号 |
-| 403 | 账号加模型 | 30 分钟 | 换号 |
-| 400 且错误码是 `model_not_supported` | 账号加模型 | 30 分钟 | 换号 |
-| 429 | 账号 | `Retry-After`，夹在 5 秒到 1 小时之间；没有则 60 秒 | 换号 |
-| 5xx、连接错误、首字节超时 | 账号 | 15 秒 | 换号 |
-| 其它 4xx（400、404、413、422 等） | 无 | 无 | 请求本身的问题，原样返回客户端，不重试 |
-| 客户端取消 | 无 | 无 | 不计失败 |
-
-实现：
-
-```go
-type account struct {
-    // ...
-    coolUntil  atomic.Int64      // 账号级，unix 纳秒，热路径无锁
-    mu         sync.Mutex        // 保护以下字段
-    coolReason string
-    modelCool  map[string]int64  // 模型级，过期项在读取时惰性删除
-    quota      quotaSnapshot     // 最近一次 userInfo 的结果
-    inflight   atomic.Int32
-    ok, failed atomic.Uint64
-}
-func (a *account) cool(now time.Time, d time.Duration, reason, model string) // model 为空表示账号级
-func (a *account) available(now time.Time, model string) bool
-```
-
-冷却只延长不缩短（取较晚的到期时间）。收到 402 后异步调一次 `userInfo` 取 `quota_reset_date` 来修正到期时间。
-
-### 4.5 模型目录与按账号的模型可用性（`models.go`）
-
-- 每个账号首次有可用凭据时拉一次 `GET {api}/models`（带 `OpenAI-Intent: model-access`），之后每 10 分钟刷新；失败则 1 分钟后重试，并继续使用旧目录。
-- 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
-- 每个账号保存 `map[modelID]modelInfo`，`modelInfo` 含端点位掩码（chat、responses、messages）和原始 JSON 行。
-- `pick` 跳过目录里没有该模型的账号。目录还没拉到的账号视为全部支持，交给上游判断。
-- `/v1/models` 的响应体在目录刷新时预先渲染成一个 `[]byte`（所有账号的并集，按 id 去重），放进 `atomic.Pointer`，请求时直接写出。
-- 所有账号的目录都还没拉到时，`/v1/models` 同步等待第一个账号的目录，最多 10 秒。
-
----
+| 触发 | 处理 |
+|---|---|
+| 取凭据时 GitHub 回 401/403/404 | 丢弃缓存的凭据，回客户端 401（见 2.4） |
+| 取凭据时网络错误或 5xx | 回 502 |
+| 推理 401，OAuth 账号 | 丢弃缓存的 Copilot token，强制重换后重试一次；再 401 则把上游 401 交给客户端 |
+| 推理 401，PAT 账号 | 丢弃缓存的凭据，把上游 401 交给客户端 |
+| 推理 401 且响应体含 `does not belong to this connection` | 不是凭据问题，剥离后重发一次，见 5.4 |
+| 400，请求体里有图片 | 清洗图片后重发一次，见 14.7 |
+| 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试 |
+| 400 且错误码是 `model_not_supported` | 原样交给客户端 |
+| 其它 4xx（400、404、413、422 等） | 请求本身的问题，原样返回客户端，不重试；可选抽样见 14.9 |
+| 连接错误、首字节超时 | 回 502 |
+| 客户端取消 | 不计失败，日志记 499 |
 
 ## 5. 请求流水线
 
@@ -269,16 +240,16 @@ func (a *account) available(now time.Time, model string) bool
 
 ```
 客户端请求
-  1. 路由、方法检查、鉴权（常数时间）
+  1. 路由、方法检查；admit：取 GitHub token，找到或建立它的账号，新 token 先等目录（见 4.1、4.2）
   2. 并发与请求体预算检查；把请求体读进池化缓冲
   3. scanRequest：一遍顶层扫描，得到 model、stream、会话键、initiator、vision 和待改写的片段
-  4. 模型名解析；按端点位掩码校验协议
+  4. 模型名解析（用该账号的目录）；按端点位掩码校验协议
   5. applyEdits：有改写才生成新缓冲，否则直接用原字节
-  6. pool.pick 得到候选账号
-  7. 逐个账号尝试：取凭据，构造请求头，发往上游，等响应头
+  6. 目录已加载而其中没有该模型：回 404
+  7. 用客户端的账号尝试：取凭据，构造请求头，发往上游，等响应头
        2xx：进入第 8 步
-       可重试的失败：按 4.4 冷却，换下一个
-       不可重试的失败：原样返回
+       可在同账号重试的失败（见 4.4）：处理后重发
+       其它失败：按入口协议的形状返回
   8. 写响应头，流式拷贝响应体（SSE 带保活和空闲超时）
   9. 写一行访问日志，更新计数
 ```
@@ -295,6 +266,7 @@ type reqInfo struct {
     initiator string   // "user" 或 "agent"
     vision    bool
     sess      uint64
+    acct      *clientAcct  // 客户端自己的账号，admit 放进 context
     edits     []spanEdit
 }
 
@@ -384,7 +356,7 @@ func normalizeClaudeID(id string) string
 
 ### 5.4 Responses 的两个特殊处理（阶段 3）
 
-1. **旧 reasoning 被拒**：上游回 401 且响应体含 `does not belong to this connection` 时，不冷却、不换号、不重换 token。把 `input` 里 reasoning 项的 `encrypted_content` 字段删掉，在同一账号上重发一次。再被拒则回客户端 400 并说明原因。`COMET_STRIP_STALE_REASONING=0` 可关闭，关闭后直接回 400。请求不会被预先剥离，正常轮次保留 reasoning 连续性与缓存。
+1. **旧 reasoning 被拒**：上游回 401 且响应体含 `does not belong to this connection` 时，不重换 token。把 `input` 里 reasoning 项的 `encrypted_content` 字段删掉，在同一账号上重发一次。再被拒则回客户端 400 并说明原因。`COMET_STRIP_STALE_REASONING=0` 可关闭，关闭后直接回 400。请求不会被预先剥离，正常轮次保留 reasoning 连续性与缓存。
 2. **item id 固定**：只对 `/v1/responses` 的流生效。按 `output_index` 记住 `response.output_item.added` 里的 id，把后续事件的 `item_id` 和 `output_item.done` 的 `item.id` 改写成它。实现为逐行扫描加原地拼接，只处理含 `"output_index"` 的行。它使这一条路径不再是纯零拷贝，所以提供 `COMET_PIN_ITEM_IDS=0` 关闭；默认开启，因为不开时 Codex 会把回答显示两遍。
 
 ### 5.5 响应透传（`stream.go`）
@@ -410,29 +382,28 @@ type streamState struct {
 ### 5.6 保活
 
 - 只在上游响应头到达之后保活：SSE 流空闲超过 `COMET_KEEPALIVE`（默认 25 秒）且停在事件边界时，写一条 `: ping\n\n` 注释。
-- 不做「上游响应头到达前先回 200」的提前提交。提前提交会让失败换号和真实状态码都失效，而 Copilot 的流式请求响应头回得很快，换不来什么。
+- 最初不做「上游响应头到达前先回 200」的提前提交，理由是它会让真实状态码失效，而 Copilot 的流式请求响应头回得很快。后来实测推理模型会压着响应头，于是加了可选的提前提交，见 14.8。
 - 非流式请求无法保活。README 里建议经过 CDN 的长请求使用流式。
 - 实现用一个 `time.AfterFunc` 定时器，在收到数据时重置；它同时承担空闲超时的计时，所以每条流没有额外的常驻 goroutine。
 
 ### 5.7 重试、超时、取消
 
 - 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，任何错误都只能断开连接。
-- 每个请求最多尝试 `COMET_MAX_TRIES`（默认 3）个账号。
-- 所有尝试都失败时，返回最后一次上游响应的状态码和响应体（错误体最多缓存 64KB）。
-- 没有可用账号时回 503，`Retry-After` 取最近一个冷却到期的剩余秒数。
+- 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗，见 4.4），没有跨账号换号。
+- 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连接错误与首字节超时回 502。
 - 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。
 
 | 超时 | 默认 | 说明 |
 |---|---|---|
 | 读客户端请求头 | 10 秒 | `ReadHeaderTimeout` |
 | 读客户端请求体 | 60 秒 | `SetReadDeadline` |
-| 等上游响应头，流式 | 120 秒 | 超时算可重试失败 |
+| 等上游响应头，流式 | 120 秒 | 超时回 502（14.8 调到 5 分钟） |
 | 等上游响应头，非流式 | 15 分钟 | 非流式的响应头要等模型全部生成完 |
 | 流空闲 | 5 分钟 | 上游无数据则断开，防止保活把卡死的流无限挂住 |
 | 客户端写 | 60 秒每次 | 见 5.5 |
 | 优雅退出 | 60 秒 | 之后强制关闭 |
 
-取消：上游请求的 context 派生自客户端请求的 context，客户端断开即取消上游。客户端取消不计入账号失败，日志里记状态 499。
+取消：上游请求的 context 派生自客户端请求的 context，客户端断开即取消上游。客户端取消不计失败，日志里记状态 499。
 
 ---
 
@@ -452,7 +423,7 @@ type streamState struct {
 
 ### 6.2 请求体缓冲与预算（`bufpool.go`）
 
-请求体必须完整缓冲，因为换号重试要重放，字节级扫描也需要连续内存。成本靠三件事控制：
+请求体必须完整缓冲，因为同账号重试（重换 token、剥离 reasoning、清洗图片）要重放，字节级扫描也需要连续内存。成本靠三件事控制：
 
 1. **单个上限**：`COMET_MAX_BODY`，默认 16MiB，超过回 413。有 `Content-Length` 时在读之前就拒绝。
 2. **总量预算**：`COMET_BODY_BUDGET`，默认 128MiB。读请求体前按 `Content-Length` 申请额度，申请不到则等待最多 5 秒，然后回 503。没有 `Content-Length` 的请求（分块上传）先申请 16 KiB，缓冲区每次扩容时再补申请增量，读完后归还差额；以前是一次申请单个上限，8 个卡住的分块上传就能占满默认预算。读请求体时有 30 秒无进展超时（每读到数据就顺延），慢但在动的上传不受影响。Gemini 入口要多留一份翻译后的副本：有 `Content-Length` 时在读请求体之前一起申请，避免持有一份额度再等另一份。`fileData` 下载的内容也计入预算。这是防止少量大图请求把小内存机器撑爆的唯一手段。
@@ -510,7 +481,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 ### 6.6 热路径上不分配的地方
 
-- 鉴权：对请求里的 key 做一次 SHA-256，与预先算好的摘要比较。
+- 取账号：在请求头里找 GitHub token，查一次 `clientAccounts` 的 map。
 - 扫描：`scanTop` 返回定长数组，不建 map。
 - 请求头：上游请求的 `http.Header` 预先按容量分配；静态头的值是常量切片，直接赋值而不调用 `Set`。
 - 访问日志：手写 logfmt，追加到池化的 `[]byte`，一次 `Write`。不用 `log/slog`，因为它每条记录都有分配。
@@ -523,8 +494,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | `BenchmarkScanRequest`，分 1KB、100KB、5MB（含 base64 图片）三档 | 0 allocs/op；5MB 档以 GB/s 计 |
 | `BenchmarkApplyEdits` | 1 alloc/op（目标缓冲来自池时为 0） |
 | `BenchmarkNormalizeClaudeID` | 0 allocs/op |
-| `BenchmarkPick`，分 1、10、100 个账号 | 0 allocs/op |
-| `BenchmarkAuth` | 0 allocs/op |
+| `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op |
 | `BenchmarkRelaySSE`（内存管道，每块 200 字节） | 每块 0 allocs |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 |
 
@@ -535,18 +505,18 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 ## 7. 可观测性
 
 ### 7.1 `/healthz`
-免鉴权。至少有一个账号可用时回 200 和 `ok`，否则回 503。不输出任何细节。
+不需要 token。回 200 和 `ok`；只有排空期间（见 9.7）回 503。不输出任何细节。服务端没有账号，所以健康与否和任何账号无关。
 
 ### 7.2 `/stats`
-需鉴权，JSON。内容：
+不需要 token，JSON。内容：
 - 进程：启动时间、版本、goroutine 数、堆内存、在途请求数、请求体预算占用。
-- 计数：按端点分的请求数、成功数、重试次数、无可用账号次数、各状态码次数。
-- 账号列表：短 id、标签、类型、是否可用、账号级冷却剩余与原因、模型级冷却列表、成功与失败次数、在途数、套餐、额度剩余、额度重置日期、凭据到期时间、API 主机。
-- 永远不出现 token 或其任何片段。
+- 计数：按端点分的请求数、上游尝试结果、重试次数、各状态码次数、token 刷新结果、各可选功能的计数。
+- `accounts`：当前缓存的客户端账号数（一个数字）。
+- 不含任何单个账号的数据，永远不出现 token 或其任何片段。
 
 ### 7.3 `/metrics`
-需鉴权。手写 Prometheus 文本格式，十几个指标，一个函数拼字符串即可，不引入客户端库。
-`comet_requests_total{endpoint,status}`、`comet_upstream_attempts_total{result}`、`comet_inflight`、`comet_accounts{state}`、`comet_body_budget_bytes`、`comet_stream_bytes_total`、`comet_token_refresh_total{result}`。
+不需要 token。手写 Prometheus 文本格式，十几个指标，一个函数拼字符串即可，不引入客户端库。
+`comet_requests_total{endpoint,status}`、`comet_upstream_attempts_total{result}`、`comet_inflight`、`comet_accounts`（缓存的客户端账号数）、`comet_body_budget_bytes`、`comet_stream_bytes_total`、`comet_token_refresh_total{result}`。
 不做直方图，延迟看访问日志。
 
 ### 7.4 访问日志
@@ -557,32 +527,28 @@ ts=2026-12-03T10:00:00Z id=4f1c... ep=chat model=gpt-x up_model=gpt-x acct=ab12c
 ```
 
 - `in_tok`、`out_tok`、`cached_tok`、`reason_tok`、`finish` 来自流末尾 2KB 窗口的一次扫描，取不到就省略。不为了日志去解析每个事件。`max_out` 来自请求。见 14.9。
-- `COMET_LOG=access`（默认）、`error`（只记失败和账号事件）、`off`。
-- 账号事件单独成行：加载、冷却及原因、凭据刷新失败。
+- `acct` 是客户端 token 的短 id（sha256 前 8 位十六进制），不是 token 本身。
+- `COMET_LOG=access`（默认）、`error`（只记失败和事件）、`off`。
+- 事件单独成行：模型目录拉取失败、`endpoints.api` 被拒等，账号只以短 id 出现。
 
 ---
 
 ## 8. 配置
 
-没有配置文件。配置只有环境变量和三个标志；tokens 文件是唯一的文件。systemd 下用 `EnvironmentFile` 即可。优先级：标志高于环境变量，环境变量高于默认值。
+没有配置文件，也不读写任何 token 或 key 文件。配置只有环境变量和一个标志 `-listen`。systemd 下用 `EnvironmentFile` 即可。优先级：标志高于环境变量，环境变量高于默认值。
 
 ### 8.1 最小启动
 
 ```sh
-comet login     # 设备码登录，写入 ~/.config/comet/tokens
-comet           # 监听 127.0.0.1:8787，回环地址免 key
+comet           # 监听 127.0.0.1:8787，服务端不需要任何 token
 ```
 
-或者不落盘：
-
-```sh
-COMET_TOKEN=gho_xxx comet
-```
+客户端把自己的 `gho_`、`ghu_` 或 `github_pat_` 当作 API key，例如 `Authorization: Bearer gho_xxx`。
 
 对外提供服务：
 
 ```sh
-COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
+COMET_LISTEN=0.0.0.0:8787 comet
 ```
 
 ### 8.2 子命令
@@ -590,8 +556,8 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | 命令 | 作用 |
 |---|---|
 | `comet` 或 `comet serve` | 启动服务 |
-| `comet login` | 设备码登录并写入 tokens 文件 |
-| `comet check` | 校验 tokens 文件里的每个账号，打印套餐与额度 |
+| `comet swap` | `comet@a` / `comet@b` 之间不中断切换，见 9.8 |
+| `comet update` | 从 GitHub 安装最新发布并切换，见 9.8 |
 | `comet version` | 版本与构建信息 |
 
 ### 8.3 常用配置
@@ -599,11 +565,6 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | 环境变量 | 标志 | 默认 | 说明 |
 |---|---|---|---|
 | `COMET_LISTEN` | `-listen` | `127.0.0.1:8787` | 监听地址；有 systemd 传入的 socket 时忽略 |
-| `COMET_TOKENS_FILE` | `-tokens` | `~/.config/comet/tokens` | tokens 文件 |
-| `COMET_TOKEN` | 无 | 空 | 直接给 token，逗号分隔，与文件合并 |
-| `COMET_API_KEYS` | `-keys` | 空 | 客户端 key，逗号分隔 |
-| `COMET_API_KEYS_FILE` | 无 | 空 | 客户端 key 文件，每行一个，热加载 |
-| `COMET_NO_AUTH` | 无 | `0` | 允许在非回环地址上免 key |
 | `COMET_MODEL_MAP` | 无 | 空 | 别名，`客户端名=Copilot名`，逗号分隔 |
 | `COMET_LOG` | 无 | `access` | `access`、`error`、`off` |
 
@@ -611,7 +572,6 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `COMET_MAX_TRIES` | `3` | 每个请求最多尝试的账号数 |
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限 |
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限 |
@@ -622,8 +582,6 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | `COMET_DRAIN_IDLE` | `5s` | 退出时给长连接回 `Connection: close` 的时长，见 9.7 |
 | `COMET_DRAIN_TIMEOUT` | `60s` | 优雅退出等待时间 |
 | `COMET_CAPTURE_DIR` 等 | 关 | 失败请求抽样，见 14.9 |
-| `COMET_RELOAD_INTERVAL` | `5s` | tokens 文件检查间隔 |
-| `COMET_COOLDOWN_402` | `6h` | 额度重置日期未知时的 402 冷却 |
 | `COMET_STRIP_PARTS` | `1` | 剔除 chat 不支持的内容块 |
 | `COMET_STRIP_STALE_REASONING` | `1` | 见 5.4 |
 | `COMET_PIN_ITEM_IDS` | `1` | 见 5.4 |
@@ -639,7 +597,6 @@ COMET_LISTEN=0.0.0.0:8787 COMET_API_KEYS=sk-my-key comet
 | `COMET_API_VERSION` | `2026-07-01` |
 | `COMET_API_BASE` | 空，使用每个账号的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` |
-| `COMET_GITHUB_WEB` | `https://github.com` |
 | `HTTPS_PROXY`、`NO_PROXY` | 标准库原生支持 |
 | `GOMEMLIMIT`、`GOGC` | Go 运行时原生支持 |
 
@@ -659,18 +616,17 @@ comet/
   sdlisten.go             # systemd 传入 socket 的监听器（共享描述保持非阻塞），见 9.8
   capture.go              # 失败请求抽样，见 14.9
   config.go               # Config 结构，环境变量与标志解析
-  server.go               # 路由、鉴权、并发与预算限制、错误输出
-  proxy.go                # handleGenerate、attempt、重试与换号
+  server.go               # 路由、并发与预算限制、错误输出
+  proxy.go                # handleGenerate、dispatch、attempt、同账号重试
   headers.go              # 上游请求头
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
   account.go              # account、凭据交换与刷新、githubClient
-  pool.go                 # pool、pick、冷却、tokens 文件热加载
-  models.go               # 模型目录缓存与 /v1/models
+  clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
+  models.go               # 单个账号的模型目录与 /v1/models
   count.go                # count_tokens 本地估算
-  login.go                # login 与 check 子命令
   stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
   bufpool.go              # 分级缓冲池、bodyBuf、预算
   gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
@@ -703,7 +659,7 @@ comet/
 全部用标准库的 `testing` 与 `httptest`，不联网。
 
 `fakeupstream_test.go` 提供一个可编排的假上游，同时扮演 GitHub 和 Copilot：
-- `/copilot_internal/v2/token`、`/copilot_internal/user`、`/login/device/code`、`/login/oauth/access_token`。
+- `/copilot_internal/v2/token`、`/copilot_internal/user`。
 - `/models`（带 `supported_endpoints`）、`/chat/completions`、`/responses`、`/v1/messages`、`/embeddings`。
 - 每个 token 可设置一个响应脚本：状态码序列、`Retry-After`、响应头延迟、SSE 分块与块间延迟、中途断流。
 - 记录收到的每个请求的头和体，供断言。
@@ -712,17 +668,16 @@ comet/
 
 | 领域 | 用例 |
 |---|---|
-| 凭据 | OAuth 走交换；PAT 不走交换且用 `userInfo` 的 `endpoints.api`；交换 404 则停用；并发请求只交换一次；到期前刷新；纯文本错误体不被当成 JSON 错误 |
+| 凭据 | OAuth 走交换；PAT 不走交换且用 `userInfo` 的 `endpoints.api`；交换 404 回客户端 401；并发请求只交换一次；到期前刷新；纯文本错误体不被当成 JSON 错误 |
 | 请求头 | 两种凭据都带 CLI 身份；三个 id 同值；客户端发的值优先；客户端凭据头不转发；白名单之外的头不转发 |
 | 请求体 | 模型改名后其余字节逐字不变；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
-| 号池 | 同会话固定同账号；账号冷却后会话移到次优账号，恢复后回来；402 只冷却该模型；429 遵守 `Retry-After`；全部冷却时 503 带 `Retry-After`；模型不在某账号目录里时跳过它 |
-| 重试 | 5xx 换号成功；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
+| 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404 |
+| 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
-| 热加载 | 增删 token 后保留的账号状态不变；文件读失败保留现有账号 |
-| 鉴权 | 三种 key 写法；错误 key 回 401；非回环无 key 拒绝启动 |
-| 泄漏检查 | 测试期间捕获全部日志输出，断言不含任何测试 token 的子串 |
-| 登录 | `authorization_pending`、`slow_down`、成功、被拒；文件权限 0600 |
+| 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
+| 泄漏检查 | 测试期间捕获全部日志输出与 `/stats`，断言不含任何测试 token 的子串 |
+| 登录 | `authorization_pending`、`slow_down`、成功、被拒 |
 
 时间相关的逻辑通过注入的 `now func() time.Time` 测试，不 `sleep`。
 
@@ -750,14 +705,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 - 运行阶段需要从构建阶段拷贝 CA 证书（`/etc/ssl/certs/ca-certificates.crt`），因为要访问 HTTPS 上游。
 - 以非 root 的数字 UID 运行。
-- 容器内默认 `COMET_LISTEN=0.0.0.0:8787`、`COMET_TOKENS_FILE=/data/tokens`，`/data` 作为卷。
-- 容器里监听的不是回环地址，所以必须配 `COMET_API_KEYS`，否则按 2.4 拒绝启动。
+- 容器内默认 `COMET_LISTEN=0.0.0.0:8787`。
+- 不需要卷，也不需要配任何 token 或 key：comet 不保存凭据，客户端各自带 GitHub token（见 2.4）。
 
 ### 9.7 systemd 与 socket 激活
 
 - `main.go` 的 `listen` 函数：`LISTEN_PID` 等于自身 pid 且 `LISTEN_FDS` 大于等于 1 时，接管 fd 3；否则自己绑定 `COMET_LISTEN`。不需要任何 systemd 库。接管 fd 3 不用 `net.FileListener`，而用 `sdlisten.go` 里的监听器，原因见 9.8 的「共享 socket 的非阻塞标志」。
 - `comet.socket`：`ListenStream=127.0.0.1:8787`，`Backlog=4096`。
-- `comet.service`：`DynamicUser=yes`、`EnvironmentFile=/etc/comet/comet.env`、`Environment=GOMEMLIMIT=384MiB`、`MemoryMax=512M`、`LimitNOFILE=65536`、`Restart=always`、`TimeoutStopSec=75`，外加 `ProtectSystem=strict`、`NoNewPrivileges=yes` 等加固项。tokens 文件用 `LoadCredential=` 或只读路径提供。
+- `comet.service`：`DynamicUser=yes`、`EnvironmentFile=/etc/comet/comet.env`、`Environment=GOMEMLIMIT=384MiB`、`MemoryMax=512M`、`LimitNOFILE=65536`、`Restart=always`、`TimeoutStopSec=75`，外加 `ProtectSystem=strict`、`NoNewPrivileges=yes` 等加固项。服务端没有 token 要提供。
 - socket 激活的好处是重启期间监听 socket 由 systemd 持有，新连接排队而不是被拒绝。
 - `Type=notify`：开始服务后发 `READY=1`，开始排空时发 `STOPPING=1`（`sdNotify`，往 `$NOTIFY_SOCKET` 写一个 unixgram 报文，十几行）。`systemctl start` 因此会等到真正能服务才返回，启动失败也能被发现。
 - 优雅退出（`drain`）分三步：
@@ -784,14 +739,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 ## 10. 安全
 
-1. **token 不进日志**。账号在日志、`/stats`、错误信息里只以短 id 出现。上游错误体写日志前截断到 300 字节。测试里有泄漏检查（见 9.3）。
-2. **常数时间比较**。启动时对每个配置的 key 算 SHA-256；请求时对传入的 key 算一次，与所有摘要逐个做 `subtle.ConstantTimeCompare`，不提前返回。先哈希是为了让比较长度固定。
-3. **默认不裸奔**。非回环地址且没有 key 时拒绝启动。
+1. **token 不进日志**。账号在日志、错误信息里只以短 id 出现，`/stats` 里只有缓存的账号数。上游错误体写日志前截断到 300 字节。测试里有泄漏检查（见 9.3）。
+2. **鉴权交给 GitHub**。comet 不保存、不比对任何 key：客户端的 GitHub token 只在内存里作为缓存的键（见 4.1），是否有效由 GitHub 换 token 或 Copilot 推理判定。一个客户端只能用到自己 token 对应的账号。
+3. **服务端不持有账号**。公网监听不需要额外的 key：没有有效 GitHub token 的请求拿不到任何上游资源；不带 GitHub 前缀的值连缓存都不进。
 4. **请求大小限制**。请求头 64KB；请求体单个上限与总量预算（见 6.2）；JSON 嵌套深度上限 256，超过回 400。
 5. **上游主机校验**。`endpoints.api` 必须是 https 且主机在允许的后缀内（见 3.4）。
 6. **请求头白名单**。客户端的 `Authorization`、`Cookie`、`X-Forwarded-*` 等不会到达上游。
-7. **文件权限**。`comet login` 写 0600；启动时 tokens 文件对其他用户可读则打印警告。
-8. **管理端点需鉴权**。`/stats` 与 `/metrics` 与推理端点用同一组 key；`/healthz` 不泄露细节。
+7. **不写凭据文件**。comet 不读写任何 token 文件，客户端的 token 由客户端自己保管。
+8. **管理端点不需要 token**。`/stats`、`/metrics`、`/healthz` 只有聚合计数和缓存账号数，不含凭据或单个账号的数据。
 9. **仓库卫生**。示例里只有占位符；CI 里加一步 grep，发现 `gho_`、`ghu_`、`github_pat_` 后跟 20 个以上字符就失败。
 10. **panic 隔离**。处理函数顶层 `recover`，回 500 并记录不含请求体的堆栈。
 
@@ -801,20 +756,22 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 
 ## 11. 分阶段实施计划
 
+> 这是当初的实施顺序。号池、tokens 文件、客户端 key、`comet check`、`comet login` 已在 2026-12-04 移除，下文相关条目已改成现在的设计（第 4 节）。
+
 ### 阶段 1：MVP
-范围：`/v1/chat/completions`、`/v1/models`、号池、流式透传。
+范围：`/v1/chat/completions`、`/v1/models`、客户端账号、流式透传。
 
 1. `config.go`、`main.go`：配置解析、监听、信号、优雅退出。
 2. `jsonscan.go`、`bufpool.go`：扫描原语、片段拼接、分级缓冲池、`bodyBuf` 与预算。先写，带模糊测试。
 3. `account.go`：两种凭据、交换与懒刷新、`endpoints.api` 校验。
-4. `pool.go`：tokens 文件解析与热加载、rendezvous 选择、账号级与模型级冷却。
+4. `clients.go`：token 到账号的缓存、`admit`、每账号目录加载、淘汰与 `maintain`。
 5. `headers.go`、`body.go`：CLI 身份头、模型改名、initiator、vision、会话键。
-6. `proxy.go`、`stream.go`：尝试循环、换号、透传、保活、空闲超时。
+6. `proxy.go`、`stream.go`：同账号重试、透传、保活、空闲超时。
 7. `models.go`：目录缓存与 `/v1/models`。
-8. `server.go`、`stats.go`：鉴权、`/healthz`、`/stats`、访问日志。
+8. `server.go`、`stats.go`：路由、`/healthz`、`/stats`、访问日志。
 9. `fakeupstream_test.go` 与阶段 1 的全部用例；CI 工作流。
 
-完成标准：一个 chat 客户端用支持 `/chat/completions` 的模型能流式对话；两个账号时 429 自动换号；基准里扫描与透传零分配。
+完成标准：一个 chat 客户端带自己的 GitHub token、用支持 `/chat/completions` 的模型能流式对话；没有 token 或 token 被拒时回 401；基准里扫描与透传零分配。
 
 ### 阶段 2：Responses、Messages、Embeddings
 1. 增加三个端点的路由与各自的 initiator、vision 规则。
@@ -826,14 +783,12 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 
 完成标准：Claude Code 与 Codex 分别指向 comet 能完成带工具调用的多轮会话。
 
-### 阶段 3：兼容性修补、登录、部署物
-1. `login.go`：`comet login` 与 `comet check`。
-2. Responses 的旧 reasoning 重发与 item id 固定。
-3. chat 的 `stop` 列表化、`tool_choice` 清理、内容块剔除；Responses 的 `prompt_cache_key` 注入。
-4. 402 后异步取 `quota_reset_date`；`/stats` 里的额度信息。
-5. `/metrics`、访问日志里的 token 数。
-6. `deploy/` 下的 systemd 单元与 Dockerfile；发布工作流；中英文 README。
-7. `scripts/soak.sh` 与内存目标的验证。
+### 阶段 3：兼容性修补、部署物
+1. Responses 的旧 reasoning 重发与 item id 固定。
+2. chat 的 `stop` 列表化、`tool_choice` 清理、内容块剔除；Responses 的 `prompt_cache_key` 注入。
+3. `/metrics`、访问日志里的 token 数。
+4. `deploy/` 下的 systemd 单元与 Dockerfile；发布工作流；中英文 README。
+5. `scripts/soak.sh` 与内存目标的验证。
 
 ### 阶段 4：Gemini 兼容层
 见第 13 节，实施顺序见 13.17。
@@ -890,7 +845,7 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 - **1 非目标**：「唯一例外见 2.3」改为「唯一例外见 13」。
 - **2.3、阶段 4**：删除 chat 到 responses 的桥、`bridge.go` 和 `COMET_CHAT_BRIDGE`。阶段 4 改为本节。
 - **2.2**：原则不变，Gemini 入口同样适用（见 13.3）。
-- **2.4**：Gemini 路径额外接受 `x-goog-api-key` 与 `?key=`。
+- **2.4**：Gemini 路径额外从 `x-goog-api-key` 与 `?key=` 取 GitHub token。
 - **2.5**：增加 Gemini 错误形状。Gemini 入口的上游错误要改写（见 13.10），其它入口仍原样转发。
 - **9.1**：新增 `gemini.go`、`gemini_req.go`、`gemini_schema.go`、`gemini_resp.go` 及对应测试。
 
@@ -911,11 +866,11 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 - **不支持的路径**：`embedContent`、`batchEmbedContents`、`cachedContents`、`files`、`tunedModels`、`:predict` 等一律 404 `NOT_FOUND`，消息写明不支持。
 - **请求体里的 `model`**：忽略，以路径为准。
 
-**鉴权**（`authorizedGemini`）按顺序取第一个有的：`x-goog-api-key` 头；现有三种头（复用 `authorized`）；查询参数 `key`。
+**凭据**（`admit` 与 `presentedKeys`，见 2.4、4.1）：Gemini 路径按顺序检查 `x-goog-api-key` 头、现有三种头、查询参数 `key`，取第一个带 GitHub token 前缀的值。没有则回 401 `UNAUTHENTICATED`。
 
 - `key` 用手写的 RawQuery 扫描提取，只有含 `%` 或 `+` 时才调 `url.QueryUnescape`。
-- 现有 `authorized` 不改，透传路径不多一次查找。
-- RawQuery 永远不进日志，因为 key 在里面。
+- 透传路径不看 `x-goog-api-key` 与 `?key=`，不多一次查找。
+- RawQuery 永远不进日志，因为 token 在里面。
 
 **路由的零开销**：`ServeHTTP` 现有 `switch` 不动，只在 `default:` 分支开头调 `s.routeGemini(w, r, path)`，返回 `false` 才落到原来的 404。`/v1/models` 的 Gemini 判定加在 `/models` 分支内。已有端点的匹配路径没有新增指令。
 
@@ -938,7 +893,7 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 
 ### 13.4 接入现有流水线
 
-原则：翻译只发生在尝试循环的两端，循环本身（`pick`、`attempt`、冷却、换号、401 重换）一行不复制。
+原则：翻译只发生在发往上游这一段的两端，中间（`attempt`、同账号重试、401 重换）一行不复制。
 
 **`headers.go`** 增加两个 `endpoint` 值：
 
@@ -951,7 +906,7 @@ const ( ...; epGemini; epGeminiCount )   // String(): "gemini"、"gemini_count"
 
 **`body.go`**：`reqInfo` 增加 `gem *gemReq`，透传路径上恒为 nil。
 
-**`proxy.go`**：把 `handleGenerate` 从 `cands := s.pool.pick(...)` 起的后半段原样切出来：
+**`proxy.go`**：把 `handleGenerate` 从发往上游起的后半段原样切出来：
 
 ```go
 // 接管 handler 对 bb 的那一个引用；le 由调用方 defer 写日志。
@@ -965,7 +920,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 | 2xx | `if ri.gem != nil { s.serveGemini(...) } else { s.serveSuccess(...) }` |
 | `writeFailure(w, f)` 的两处调用 | `if ri.gem != nil { s.writeGeminiFailure(w, f) } else { s.writeFailure(w, f) }` |
 
-- comet 自己的错误（`writeError`、`writeNoAccount`）靠 `ep == epGemini` 在 `writeError` 里多一个形状分支，调用点不变。
+- comet 自己的错误（`writeError`、`writeModelNotFound`）靠 `ep == epGemini` 在 `writeError` 里多一个形状分支，调用点不变。
 - `buildHeaders`：`ri.gem != nil` 时 `Accept` 按 `ri.stream` 取 `text/event-stream` 或 `application/json`，不沿用客户端的。其余头照旧。`x-goog-*` 不在白名单里，自然不转发。
 
 **`stream.go`**：`relay` 的最后一个参数从 `*idPinner` 改为接口，`idPinner` 已经是这个形状：
@@ -1199,7 +1154,7 @@ Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要
 
 **已知限制**（写进 README）：
 
-- 签名只在同一 Copilot 账号上有效。会话粘性（13.11）保证正常情况下多轮落在同一账号。账号冷却或换号后，旧签名被忽略，表现为一次缓存未命中，不会报错。
+- 签名只在同一 Copilot 账号上有效。每个客户端只用自己 token 的账号，所以多轮自然落在同一账号。客户端换了 token 后，旧签名被忽略，表现为一次缓存未命中，不会报错。
 - Claude 模型的扩展思考需要思考文本与签名成对回传，本层不回传思考文本，所以不保证连续性。需要它的用户走原生的 `/v1/messages`。
 
 ### 13.7 工具 schema 清洗（`gemini_schema.go`）
@@ -1477,9 +1432,9 @@ func (s *server) writeGeminiFailure(w http.ResponseWriter, f *failure)
    - 数组形式追加一个 `{"error":{...}}` 元素后写 `]`。
    - HTTP 状态码已经是 200，改不了。
 
-冷却与换号的判定用的是上游的原始状态码和响应体，在改写之前，所以 4.4 的表不受影响。
+同账号重试的判定（OAuth 401 重换、400 清洗图片）用的是上游的原始状态码和响应体，在改写之前，所以 4.4 的表不受影响。
 
-### 13.11 会话粘性
+### 13.11 会话键
 
 Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的：
 
@@ -1488,15 +1443,13 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 - 哈希的是客户端发来的原始字节，在翻译之前算，不依赖翻译结果。
 - 只取第一个 content：它在整段对话里不变，后面的每轮都在增长。第一个 content 带大图也只读 4KB。
-- 这个键保证带着 `reasoning_opaque` 的第 N 轮与产生它的第 N-1 轮落在同一账号。
-- 会失效的情形：客户端压缩或改写了历史开头；账号冷却后换号。两种情形下旧签名被上游忽略，只损失缓存。
-- 不为 Gemini 另建账号映射表。rendezvous hashing 已经够用，多一张表就多一份要过期的状态。
+- 它不决定账号：账号永远是客户端自己的（见第 4 节），带着 `reasoning_opaque` 的第 N 轮与产生它的第 N-1 轮因此总在同一账号。键只作为搜索请求的会话（见 14.3）。
 
 ### 13.12 模型列表与 `countTokens`
 
 **模型列表**（`serveGeminiModels`）：
 
-- 惰性渲染。请求到来时比较 `s.cat.rendered` 的指针；变了才从目录的原始行重新生成 Gemini 形状的列表和按 id 的索引，放进一个 `atomic.Pointer`。没有 Gemini 客户端时不产生任何工作。
+- 惰性渲染。请求到来时比较该账号目录的 `rendered` 指针；变了才从目录的原始行重新生成 Gemini 形状的列表和按 id 的索引，存进同一个目录的 `atomic.Pointer`（`catalog.gem`）。没有 Gemini 客户端时不产生任何工作。
 - 只列出位掩码含 `bitChat` 的模型，因为只有它们能经本层使用。
 - 每行：
 
@@ -1508,7 +1461,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 - 目录行里没有的字段省略。
 - 不分页，忽略 `pageSize` 与 `pageToken`，不返回 `nextPageToken`。
-- 目录还没加载时与 `/v1/models` 一样同步等待最多 10 秒。
+- 与 `/v1/models` 一样，新 token 的第一个请求在 `admit` 里同步等待目录最多 10 秒（见 4.2）。
 
 **`countTokens`**（`handleGeminiCount`）：
 
@@ -1522,7 +1475,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 ### 13.13 性能与内存
 
-**透传路径的新增成本**：`ServeHTTP` 无新增指令；`dispatch` 两处指针判空；`buildHeaders` 一处指针判空；`relay` 的指针判空换成接口判空。`authorized` 与 `scanRequest` 不变。
+**透传路径的新增成本**：`ServeHTTP` 无新增指令；`dispatch` 两处指针判空；`buildHeaders` 一处指针判空；`relay` 的指针判空换成接口判空。凭据提取与 `scanRequest` 不变。
 
 **请求翻译**：
 
@@ -1555,7 +1508,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 ### 13.14 配置、日志、指标
 
-**配置**：不新增任何环境变量。端点始终可用，没人用时零成本。复用的现有配置：
+**配置**：不新增任何环境变量。端点始终可用，没人用时零成本。客户端同样把 GitHub token 当 API key，只是多两种写法（见 13.2）。复用的现有配置：
 
 | 配置 | 在本层的作用 |
 |---|---|
@@ -1563,7 +1516,6 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 | `COMET_STRIP_PARTS` | 不支持的 part 是换成占位文本还是回 400 |
 | `COMET_KEEPALIVE`、`COMET_STREAM_IDLE_TIMEOUT` | 保活与空闲超时 |
 | `COMET_MAX_BODY`、`COMET_BODY_BUDGET` | 输入、翻译输出、非流式响应的上限 |
-| `COMET_API_KEYS` | 同一组 key，多两种写法 |
 
 **访问日志**：
 
@@ -1645,12 +1597,11 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 
 | 用例 | 断言 |
 |---|---|
-| 签名往返 | 两个账号。第一轮流式：上游发带 `reasoning_opaque:"OPQ1"` 的调用，客户端收到的 `functionCall` part 带 `thoughtSignature:"OPQ1"` 和上游的 id。第二轮客户端回带这段历史加 `functionResponse`：假上游录到的请求体里 assistant 消息有 `reasoning_opaque:"OPQ1"`，`tool_calls[0].id` 与 tool 消息的 `tool_call_id` 等于第一轮的 id；两轮的 `Authorization` 是同一个账号 |
+| 签名往返 | 第一轮流式：上游发带 `reasoning_opaque:"OPQ1"` 的调用，客户端收到的 `functionCall` part 带 `thoughtSignature:"OPQ1"` 和上游的 id。第二轮客户端回带这段历史加 `functionResponse`：假上游录到的请求体里 assistant 消息有 `reasoning_opaque:"OPQ1"`，`tool_calls[0].id` 与 tool 消息的 `tool_call_id` 等于第一轮的 id |
 | 工具调用累加 | 上游把参数拆成五个 delta 且跨两次写出，客户端只收到一个完整的 `functionCall` |
-| 换号 | 第一个账号回 429，第二个账号成功；客户端只看到 200；上游两次收到的请求体字节相同 |
-| 错误改写 | 上游 400 带 OpenAI 形状的错误体，客户端收到 Gemini 形状且 `status` 为 `INVALID_ARGUMENT`；402 变 429；全部冷却时 503 `UNAVAILABLE` 带 `Retry-After` |
+| 错误改写 | 上游 400 带 OpenAI 形状的错误体，客户端收到 Gemini 形状且 `status` 为 `INVALID_ARGUMENT`；402 变 429 `RESOURCE_EXHAUSTED`；上游 429 原样以 429 返回 |
 | 协议不匹配 | 对 `gpt-x`（只有 `/responses`）回 400，消息里有 `/v1/responses` |
-| 鉴权 | `x-goog-api-key`、`?key=`、`Authorization` 三种都通过；错误 key 回 401 `UNAUTHENTICATED`；日志里不出现 key |
+| 凭据 | `x-goog-api-key`、`?key=`、`Authorization` 三种写法的 GitHub token 都通过；不是 GitHub token 的值回 401 `UNAUTHENTICATED`；日志里不出现 token |
 | 请求头 | 上游收到 CLI 身份头、`X-Initiator` 与 `Copilot-Vision-Request` 正确；`x-goog-*` 没有转发；`Accept` 按流式与否设置 |
 | 三种输出形式 | 非流式有 `Content-Length`；SSE 没有 `[DONE]`；数组形式是合法 JSON |
 | 保活 | 上游块间隔超过保活周期时，SSE 里出现空文本块而不是注释行，数组形式里出现的是空白 |
@@ -1699,7 +1650,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 5. **`gemini_resp.go`**：共用的 part、usage、finish 追加函数；`gemConvertJSON`；`gemStream` 的 SSE 形式；数组形式；黄金样本与切分测试。
 6. **`gemini.go`**：
    - `epGemini`、`epGeminiCount`，`writeError` 的 Gemini 形状，`geminiStatus`。
-   - 路径解析、`routeGemini`、`authorizedGemini`。
+   - 路径解析、`routeGemini`、Gemini 路径的凭据提取。
    - `handleGemini`、`serveGemini`、`writeGeminiFailure`。
 7. **模型列表与 `countTokens`。**
 8. **假上游集成测试**（13.15 最后一张表）。
@@ -1708,7 +1659,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
     - 中英文 README 增加 Gemini 客户端的配置示例与 13.6 的已知限制。
     - 按 13.1 修订 DESIGN.md 的既有章节。
 
-完成标准：gemini-cli 指向 comet，用 Copilot 的 Gemini 模型完成带并行工具调用的多轮会话；两个账号时 429 自动换号且会话在恢复后回到原账号；透传路径的基准数字与改动前一致。
+完成标准：gemini-cli 指向 comet，用 Copilot 的 Gemini 模型完成带并行工具调用的多轮会话；上游错误以 Gemini 形状返回；透传路径的基准数字与改动前一致。
 
 ## 14. 可选功能（2026-12-03 加入）
 
@@ -1742,9 +1693,9 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 
 - **Gemini 入口**：请求里有 googleSearch 时，注入函数 `web_search(query)`；如果客户端已经有同名函数，注入的改名为 `comet_web_search`。上游一律走流式。
 - **拦截时机**：在 gemStream 的 `flushCalls` 处判断。一轮只调用了搜索函数时，把这些调用连同本轮正文和 `reasoning_opaque` 存进 `searchRound`，不发给客户端，状态记为 `gsRound`。如果同时有客户端自己的函数调用，就丢弃搜索调用，只把客户端的调用交给客户端。超过轮数上限的搜索调用也丢弃。
-- **下一轮请求**：在译文 `messages` 数组的末尾（`msgsEnd`）插入一条 assistant 消息（正文、`tool_calls`、`reasoning_opaque`）和对应的 tool 结果，优先用同一个账号重发，因为签名只在这个账号上有效；`X-Initiator` 设为 `agent`。请求体交由搜索循环持有，每一轮换一个新的 bodyBuf。
+- **下一轮请求**：在译文 `messages` 数组的末尾（`msgsEnd`）插入一条 assistant 消息（正文、`tool_calls`、`reasoning_opaque`）和对应的 tool 结果，用同一个账号（客户端自己的）重发，签名只在这个账号上有效；`X-Initiator` 设为 `agent`。发送走 `sendSide`：只接受 2xx，401 时重换一次 token（OAuth），其它失败不换号。请求体交由搜索循环持有，每一轮换一个新的 bodyBuf。
 - **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
-- **搜索本身**：用 Copilot 号池调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
+- **搜索本身**：用客户端自己的账号经 `sendSide` 调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
 - **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。
 - **实测**（gemini-3.8-flash，搜索模型 gpt-6-luna）：问最近一场 F1 大奖赛，模型搜了两次，答出 2026-11-29 卡塔尔站的结果。每次搜索约 6 秒、0.9 万到 1.5 万 token。用 gpt-5.4-nano 做搜索模型时答出的是 2024 年的旧结果，所以默认改成 gpt-6-luna。流式和非流式都验证过，客户端看不到隐藏的函数调用。
 
@@ -1821,7 +1772,7 @@ Copilot 实测的限制（2026-12）：
   - Responses 的 `incomplete` 也可能是内容过滤导致的，原因字段 `incomplete_details` 在对象开头、窗口之外，所以计数器把它一并算作截断。
   - 内部代理的按模型首字时间分布没有移植：comet 的 `ttfb_ms` 本来就是上游响应头的真实时间，不受提前提交影响，从日志统计即可。
 - **失败请求抽样（capture.go，`COMET_CAPTURE_DIR`，默认关）**：
-  - 触发：上游 4xx 且属于请求本身的问题，也就是 dispatch 里「换号也没用」的那个分支。401/402/403/429 是账号问题，不抽样。
+  - 触发：上游 4xx 且属于请求本身的问题，也就是 dispatch 里「请求本身有错」的那个分支。401/402/403/429 是账号问题，不抽样。
   - 分桶：上游模型 + 状态码 + 错误信息（数字串换成 `#`），每桶每小时 `COMET_CAPTURE_PER_HOUR` 份。目录按 `COMET_CAPTURE_MAX_FILES` 和 `COMET_CAPTURE_MAX_SIZE` 封顶，文件名以 UTC 时间开头，按名字排序删最旧的。
   - 内存：不复制请求体，`bodyBuf.retain()` 多持有一份引用，写完再释放，预算照常计入。队列只有 4 个槽位，满了丢弃并计入 `captures_dropped`。
   - 文件格式：一个 JSON 对象，元数据加上游原始错误体（字符串）加 `body`（原样嵌入；不是合法 JSON 时存成字符串）。先写临时文件再 rename，权限 0600，目录 0700。不保存请求头和查询串。

@@ -11,9 +11,7 @@ FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /comet /comet
 ENV COMET_LISTEN=0.0.0.0:8787 \
-    COMET_TOKENS_FILE=/data/tokens \
     GOMEMLIMIT=384MiB
-VOLUME /data
 EXPOSE 8787
 USER 65534:65534
 ENTRYPOINT ["/comet"]

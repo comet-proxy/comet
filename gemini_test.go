@@ -584,7 +584,7 @@ func TestGeminiConvertJSON(t *testing.T) {
 func gdo(t *testing.T, h *harness, path, body string, hdr map[string]string) (*http.Response, string) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, h.srv.URL+path, strings.NewReader(body))
-	req.Header.Set("x-goog-api-key", "sk-test")
+	req.Header.Set("x-goog-api-key", "gho_aaa")
 	for k, v := range hdr {
 		if v == "" {
 			req.Header.Del(k)
@@ -602,16 +602,11 @@ func gdo(t *testing.T, h *harness, path, body string, hdr map[string]string) (*h
 }
 
 func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
-	h := newHarness(t, []string{"gho_aaa", "gho_bbb"}, nil)
-	h.loadCatalog(t)
+	h := newHarness(t, []string{"gho_aaa"}, nil)
 	turn1 := `{"contents":[{"role":"user","parts":[{"text":"weather?"}]}],"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}`
-	first := firstPick(h, "", "gemini-x")
-	_ = first
 	sse := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"OPQ1\",\"tool_calls\":[{\"index\":0,\"id\":\"call_up\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"c\\\":\\\"a\\\"}\"}}]}}]}\n\n" +
 		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
-	for _, tk := range []string{"cop-gho_aaa", "cop-gho_bbb"} {
-		h.f.push(tk, reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{sse}})
-	}
+	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{sse}})
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent?alt=sse", turn1, nil)
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("%d %s", resp.StatusCode, out)
@@ -631,7 +626,6 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 		`{"role":"user","parts":[{"functionResponse":{"id":"call_up","name":"get","response":{"output":"sunny"}}}]}],` +
 		`"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}`
 	h.f.push("cop-gho_aaa", reply{status: 200, body: `{"id":"c2","choices":[{"finish_reason":"stop","message":{"content":"Sunny."}}],"usage":{"prompt_tokens":20,"completion_tokens":2}}`})
-	h.f.push("cop-gho_bbb", reply{status: 200, body: `{"id":"c2","choices":[{"finish_reason":"stop","message":{"content":"Sunny."}}],"usage":{"prompt_tokens":20,"completion_tokens":2}}`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", turn2, nil)
 	if resp.StatusCode != 200 || !strings.Contains(out, `"text":"Sunny."`) || resp.Header.Get("Content-Length") == "" {
 		t.Fatalf("%d %s", resp.StatusCode, out)
@@ -644,44 +638,28 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 	if ms[1]["reasoning_opaque"] != "OPQ1" || ms[1]["tool_calls"].([]any)[0].(map[string]any)["id"] != "call_up" || ms[2]["tool_call_id"] != "call_up" {
 		t.Fatalf("turn 2 upstream body: %s", r2.body)
 	}
-	if r2.header.Get("Authorization") != r1.header.Get("Authorization") {
-		t.Fatal("turn 2 must land on the account that produced the signature")
-	}
 	if r2.header.Get("X-Initiator") != "agent" {
 		t.Fatal("initiator")
 	}
 }
 
-func TestGeminiFailoverAndErrors(t *testing.T) {
-	h := newHarness(t, []string{"gho_aaa", "gho_bbb"}, nil)
-	h.loadCatalog(t)
+func TestGeminiErrors(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
 	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
-	first := firstPick(h, "s", "gemini-x")
-	h.f.push("cop-"+first.gh, reply{status: 429, body: `{"error":{"message":"slow down"}}`})
-	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, map[string]string{"X-Session-Id": "s"})
-	if resp.StatusCode != 200 {
-		t.Fatalf("%d %s", resp.StatusCode, out)
-	}
-	reqs := h.f.requests("/chat/completions")
-	if len(reqs) != 2 || !bytes.Equal(reqs[0].body, reqs[1].body) {
-		t.Fatal("failover must replay the same translated body")
-	}
-	for _, tk := range []string{"cop-gho_aaa", "cop-gho_bbb"} {
-		h.f.push(tk, reply{status: 400, body: `{"error":{"message":"bad schema","code":"invalid"}}`})
-	}
-	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
+	h.f.push("cop-gho_aaa", reply{status: 400, body: `{"error":{"message":"bad schema","code":"invalid"}}`})
+	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, `"status":"INVALID_ARGUMENT"`) || !strings.Contains(out, "bad schema") {
 		t.Fatalf("%d %s", resp.StatusCode, out)
 	}
 	h.f.push("cop-gho_aaa", reply{status: 402, body: `quota`})
-	h.f.push("cop-gho_bbb", reply{status: 402, body: `quota`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
 	if resp.StatusCode != 429 || !strings.Contains(out, "RESOURCE_EXHAUSTED") {
 		t.Fatalf("402: %d %s", resp.StatusCode, out)
 	}
+	h.f.push("cop-gho_aaa", reply{status: 429, body: `{"error":{"message":"slow down"}}`})
 	resp, out = gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
-	if resp.StatusCode != 503 || !strings.Contains(out, "UNAVAILABLE") || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("all cooling: %d %s", resp.StatusCode, out)
+	if resp.StatusCode != 429 || !strings.Contains(out, "slow down") {
+		t.Fatalf("429: %d %s", resp.StatusCode, out)
 	}
 	resp, out = gdo(t, h, "/v1beta/models/gpt-x:generateContent", body, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, "/v1/responses") {
@@ -695,15 +673,14 @@ func TestGeminiFailoverAndErrors(t *testing.T) {
 
 func TestGeminiAuthModelsCount(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, nil)
-	h.loadCatalog(t)
 	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
 	for _, c := range []struct {
 		path string
 		hdr  map[string]string
 		want int
 	}{
-		{"/v1beta/models/gemini-x:generateContent?key=sk-test", map[string]string{"X-Goog-Api-Key": ""}, 200},
-		{"/v1/models/gemini-x:generateContent", map[string]string{"X-Goog-Api-Key": "", "Authorization": "Bearer sk-test"}, 200},
+		{"/v1beta/models/gemini-x:generateContent?key=gho_aaa", map[string]string{"X-Goog-Api-Key": ""}, 200},
+		{"/v1/models/gemini-x:generateContent", map[string]string{"X-Goog-Api-Key": "", "Authorization": "Bearer gho_aaa"}, 200},
 		{"/v1beta/models/gemini-x:generateContent", map[string]string{"X-Goog-Api-Key": "nope"}, 401},
 		{"/v1beta/models/gemini-x:generateContent?key=nope", map[string]string{"X-Goog-Api-Key": ""}, 401},
 	} {
@@ -712,7 +689,7 @@ func TestGeminiAuthModelsCount(t *testing.T) {
 			t.Fatalf("%s: %d %s", c.path, resp.StatusCode, out)
 		}
 	}
-	if strings.Contains(h.logs.String(), "sk-test") || strings.Contains(h.logs.String(), "nope") {
+	if strings.Contains(h.logs.String(), "gho_aaa") || strings.Contains(h.logs.String(), "nope") {
 		t.Fatal("key leaked into logs")
 	}
 	get := func(path string, hdr map[string]string) (int, string) {
@@ -724,20 +701,20 @@ func TestGeminiAuthModelsCount(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	st, out := get("/v1beta/models", map[string]string{"x-goog-api-key": "sk-test"})
+	st, out := get("/v1beta/models", map[string]string{"x-goog-api-key": "gho_aaa"})
 	if st != 200 || !strings.Contains(out, `"models/gemini-x"`) || strings.Contains(out, "gpt-x") {
 		t.Fatalf("%d %s", st, out)
 	}
-	if st, out = get("/v1/models?key=sk-test", nil); st != 200 || !strings.HasPrefix(out, `{"models":`) {
+	if st, out = get("/v1/models?key=gho_aaa", nil); st != 200 || !strings.HasPrefix(out, `{"models":`) {
 		t.Fatalf("/v1/models with key: %s", out)
 	}
-	if st, out = get("/v1/models", map[string]string{"Authorization": "Bearer sk-test"}); !strings.HasPrefix(out, `{"object":"list"`) {
+	if st, out = get("/v1/models", map[string]string{"Authorization": "Bearer gho_aaa"}); !strings.HasPrefix(out, `{"object":"list"`) {
 		t.Fatalf("/v1/models openai: %s", out)
 	}
-	if st, _ = get("/v1beta/models/gemini-x", map[string]string{"x-goog-api-key": "sk-test"}); st != 200 {
+	if st, _ = get("/v1beta/models/gemini-x", map[string]string{"x-goog-api-key": "gho_aaa"}); st != 200 {
 		t.Fatal("single model")
 	}
-	if st, out = get("/v1beta/models/nope", map[string]string{"x-goog-api-key": "sk-test"}); st != 404 || !strings.Contains(out, "NOT_FOUND") {
+	if st, out = get("/v1beta/models/nope", map[string]string{"x-goog-api-key": "gho_aaa"}); st != 404 || !strings.Contains(out, "NOT_FOUND") {
 		t.Fatalf("missing model: %d %s", st, out)
 	}
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:countTokens", body, nil)

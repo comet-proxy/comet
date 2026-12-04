@@ -3,25 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
-	"os"
 	"strings"
 	"testing"
-	"time"
 )
-
-func parseTokensFile(t *testing.T, path string) []tokenLine {
-	t.Helper()
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("tokens file mode %v", st.Mode().Perm())
-	}
-	data, _ := os.ReadFile(path)
-	return parseTokens(data)
-}
 
 func TestNormalizeClaudeID(t *testing.T) {
 	cases := map[string]string{
@@ -241,56 +225,11 @@ func TestValidAPIBase(t *testing.T) {
 	}
 }
 
-func TestRetryAfter(t *testing.T) {
-	now := time.Now()
-	for v, want := range map[string]time.Duration{"": 60 * time.Second, "1": 5 * time.Second, "30": 30 * time.Second, "99999": time.Hour} {
-		h := http.Header{}
-		if v != "" {
-			h.Set("Retry-After", v)
-		}
-		if got := retryAfter(h, now); got != want {
-			t.Errorf("%q: %v want %v", v, got, want)
-		}
-	}
-}
-
-func TestParseTokens(t *testing.T) {
-	got := parseTokens([]byte("# c\ngho_a  alice smith\n\ngho_a dup\ngithub_pat_b # trailing\n"))
-	if len(got) != 2 || got[0].label != "alice smith" || got[1].token != "github_pat_b" || got[1].label != "" {
-		t.Fatalf("%+v", got)
-	}
-}
-
 func TestParseSize(t *testing.T) {
 	for s, want := range map[string]int64{"16MiB": 16 << 20, "128M": 128 << 20, "1024": 1024, "2GB": 2 << 30} {
 		if got, ok := parseSize(s); !ok || got != want {
 			t.Errorf("%s: %d", s, got)
 		}
-	}
-}
-
-func TestPickRendezvous(t *testing.T) {
-	p := newPool()
-	var lines []tokenLine
-	for i := 0; i < 10; i++ {
-		lines = append(lines, tokenLine{token: "gho_" + string(rune('a'+i))})
-	}
-	p.setTokens(lines)
-	moved := 0
-	for s := uint64(1); s <= 1000; s++ {
-		before := p.pick(s, "", 1)[0]
-		p.list()[3].coolUntil.Store(time.Now().Add(time.Hour).UnixNano())
-		after := p.pick(s, "", 1)[0]
-		p.list()[3].coolUntil.Store(0)
-		if before != after {
-			moved++
-			if before != p.list()[3] {
-				t.Fatal("a session not on the cooled account moved")
-			}
-		}
-	}
-	if moved < 50 || moved > 150 {
-		t.Fatalf("unexpected distribution: %d of 1000 moved", moved)
 	}
 }
 

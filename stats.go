@@ -44,7 +44,6 @@ func (c *counterVec) snapshot() map[string]uint64 {
 
 type stats struct {
 	inflight     atomic.Int64
-	noAccount    atomic.Uint64
 	streamBytes  atomic.Uint64
 	requests     counterVec // "endpoint status"
 	attempts     counterVec // result
@@ -84,58 +83,6 @@ func (st *stats) observe(ep endpoint, le *logEntry) {
 	}
 }
 
-type acctStat struct {
-	ID          string         `json:"id"`
-	Label       string         `json:"label,omitempty"`
-	Kind        string         `json:"kind"`
-	Available   bool           `json:"available"`
-	CoolSeconds int            `json:"cool_seconds,omitempty"`
-	CoolReason  string         `json:"cool_reason,omitempty"`
-	ModelCool   map[string]int `json:"model_cool_seconds,omitempty"`
-	OK          uint64         `json:"ok"`
-	Failed      uint64         `json:"failed"`
-	Inflight    int32          `json:"inflight"`
-	Models      int            `json:"models"`
-	Quota       quotaSnapshot  `json:"quota"`
-	CredExpires string         `json:"credential_refresh_at,omitempty"`
-	APIHost     string         `json:"api,omitempty"`
-}
-
-func (s *server) accountStats() []acctStat {
-	now := s.pool.now()
-	var out []acctStat
-	for _, a := range s.pool.list() {
-		as := acctStat{ID: a.id, Label: *a.label.Load(), Kind: a.kind.String(), Available: a.available(now, ""),
-			OK: a.ok.Load(), Failed: a.failed.Load(), Inflight: a.inflight.Load()}
-		if d := time.Duration(a.coolUntil.Load() - now.UnixNano()); d > 0 {
-			as.CoolSeconds = int(d.Seconds())
-		}
-		a.mu.Lock()
-		if as.CoolSeconds > 0 {
-			as.CoolReason = a.coolReason
-		}
-		for m, u := range a.modelCool {
-			if d := time.Duration(u - now.UnixNano()); d > 0 {
-				if as.ModelCool == nil {
-					as.ModelCool = map[string]int{}
-				}
-				as.ModelCool[m] = int(d.Seconds())
-			}
-		}
-		as.Quota = a.quota
-		a.mu.Unlock()
-		if m := a.models.Load(); m != nil {
-			as.Models = len(*m)
-		}
-		if cr := a.cred.Load(); cr != nil {
-			as.CredExpires = cr.refreshAt.UTC().Format(time.RFC3339)
-			as.APIHost = cr.apiBase
-		}
-		out = append(out, as)
-	}
-	return out
-}
-
 func (s *server) serveStats(w http.ResponseWriter) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -147,13 +94,12 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"sys":             ms.Sys,
 		"inflight":        s.stats.inflight.Load(),
 		"body_budget_use": s.bud.inUse(),
-		"no_account":      s.stats.noAccount.Load(),
 		"retries":         s.stats.retries.Load(),
 		"stream_bytes":    s.stats.streamBytes.Load(),
 		"requests":        s.stats.requests.snapshot(),
 		"attempts":        s.stats.attempts.snapshot(),
 		"token_refresh":   s.stats.tokenRefresh.snapshot(),
-		"accounts":        s.accountStats(),
+		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -224,24 +170,12 @@ func (s *server) serveMetrics(w http.ResponseWriter) {
 	}
 	line("# TYPE comet_inflight gauge")
 	line("comet_inflight %d", s.stats.inflight.Load())
-	avail, cooling := 0, 0
-	now := s.pool.now()
-	for _, a := range s.pool.list() {
-		if a.available(now, "") {
-			avail++
-		} else {
-			cooling++
-		}
-	}
 	line("# TYPE comet_accounts gauge")
-	line(`comet_accounts{state="available"} %d`, avail)
-	line(`comet_accounts{state="cooling"} %d`, cooling)
+	line("comet_accounts %d", s.clients.count())
 	line("# TYPE comet_body_budget_bytes gauge")
 	line("comet_body_budget_bytes %d", s.bud.inUse())
 	line("# TYPE comet_stream_bytes_total counter")
 	line("comet_stream_bytes_total %d", s.stats.streamBytes.Load())
-	line("# TYPE comet_no_account_total counter")
-	line("comet_no_account_total %d", s.stats.noAccount.Load())
 	_, _ = w.Write(b)
 }
 
