@@ -655,3 +655,27 @@ func TestDocxRelsTargetExactCase(t *testing.T) {
 		t.Fatalf("got %q err=%v", got, err)
 	}
 }
+
+// A file a tool returned in functionResponse.parts is converted and follows the
+// tool result; it used to be converted and then dropped.
+func TestDocxInFunctionResponse(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	data := base64.StdEncoding.EncodeToString(makeDocx(t, "contract terms"))
+	body := `{"contents":[{"role":"user","parts":[{"text":"read it"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true},"parts":[` +
+		`{"inlineData":{"mimeType":"` + docxMime + `","data":"` + data + `","displayName":"c.docx"}}]}}]}]}`
+	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", body, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	up := string(h.f.requests("/chat/completions")[0].body)
+	for _, want := range []string{"contract terms", "Word document c.docx", "[file from tool read]", `"role":"tool"`} {
+		if !strings.Contains(up, want) {
+			t.Fatalf("upstream lacks %q: %s", want, up)
+		}
+	}
+	if strings.Index(up, `"role":"tool"`) > strings.Index(up, "contract terms") {
+		t.Fatalf("file text should follow the tool result: %s", up)
+	}
+}

@@ -840,3 +840,26 @@ func TestGeminiInlineImageWithoutMime(t *testing.T) {
 		}
 	}
 }
+
+// Non-image parts of functionResponse.parts (text files, unsupported-media notes)
+// follow the tool result instead of being dropped.
+func TestFunctionResponseFileParts(t *testing.T) {
+	txt := base64.StdEncoding.EncodeToString([]byte("plain file body"))
+	pdf := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4"))
+	body := `{"contents":[{"role":"user","parts":[{"text":"read"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true},"parts":[` +
+		`{"inlineData":{"mimeType":"text/plain","data":"` + txt + `"}},` +
+		`{"inlineData":{"mimeType":"application/pdf","data":"` + pdf + `"}}]}}]}]}`
+	m, _ := tr(t, body, gemOpts{stripParts: true})
+	out, _ := json.Marshal(m)
+	for _, want := range []string{"plain file body", textUnsupported + "application/pdf]", "[file from tool read]"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("lacks %q: %s", want, out)
+		}
+	}
+	// without stripParts the PDF is still refused
+	if _, _, err := translateGemini([]byte(body), nil, gemOpts{upModel: "gemini-x"}); err == nil || !strings.Contains(err.msg, "application/pdf") {
+		t.Fatalf("want refusal, got %v", err)
+	}
+}

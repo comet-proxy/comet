@@ -1154,6 +1154,7 @@ Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要
 - `response` 是单键对象，键是 `output`、`result` 或 `content`，且值是字符串：取该字符串字面量，原样拷贝。
 - 否则：整个 `response` 对象的原始 JSON，经 `appendQuoted`。
 - `functionResponse.parts[]` 里的 `inlineData` 图片：chat 的 tool 消息只能是文本，所以挪到紧随其后的 user 消息里，前面加一个文本 part `[image from tool <name>]`。
+- `functionResponse.parts[]` 里的其他文件（Word 文档、`text/*`、JSON，转成文字；开了 strip 时不支持类型的占位说明）同样挪到紧随其后的 user 消息里，前面加 `[file from tool <name>]`，排在图片前面。以前这些转好的文字被丢掉，模型看不到附件，客户端也没有报错。
 
 **顺序与补全**：
 

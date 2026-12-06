@@ -596,7 +596,7 @@ func (t *gtr) user(parts span, ci int) bool {
 				upName = t.names.get(name)
 			}
 			content := frContent(b, fr)
-			var imgs []cpart
+			var imgs, files []cpart
 			// screenshots a tool returned as data URL strings: images, not text
 			// (as text a 3 MB screenshot counts as ~2 million tokens)
 			if nc, found := extractDataURLImages(content); len(found) > 0 && !t.o.keepToolURLs {
@@ -611,8 +611,14 @@ func (t *gtr) user(parts span, ci int) bool {
 					imgs = append(imgs, rep...)
 					return true
 				}
-				if p, ok := t.inline(q, ci, pi); ok && (p.img || p.mime == svgMime) {
-					imgs = append(imgs, p)
+				if p, ok := t.inline(q, ci, pi); ok {
+					if p.img || p.mime == svgMime {
+						imgs = append(imgs, p)
+					} else {
+						// a converted attachment (docx, text) or an unsupported-media
+						// note: it follows the tool result, like images do
+						files = append(files, p)
+					}
 				}
 				return t.err == nil
 			})
@@ -621,6 +627,10 @@ func (t *gtr) user(parts span, ci int) bool {
 			} else {
 				txt := appendQuoted(nil, []byte("[tool result "+name+"] "))
 				up = append(up, cpart{text: append(txt, content...)})
+			}
+			if len(files) > 0 {
+				up = append(up, cpart{text: appendQuoted(nil, []byte("[file from tool "+name+"]"))})
+				up = append(up, files...)
 			}
 			if len(imgs) > 0 {
 				up = append(up, cpart{text: appendQuoted(nil, []byte("[image from tool "+name+"]"))})
