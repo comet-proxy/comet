@@ -496,3 +496,74 @@ func TestParseDataURL(t *testing.T) {
 		}
 	}
 }
+
+func zipOf(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write([]byte(body))
+	}
+	zw.Close()
+	return buf.Bytes()
+}
+
+// The main part is not always word/document.xml: follow _rels/.rels, then
+// [Content_Types].xml, then a lone word/document*.xml; tolerate backslashes and case.
+func TestDocxMainPartElsewhere(t *testing.T) {
+	doc := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>found me</w:t></w:r></w:p></w:body></w:document>`
+	decoy := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>decoy</w:t></w:r></w:p></w:body></w:document>`
+	for name, files := range map[string]map[string]string{
+		"rels": {
+			"_rels/.rels":         `<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/></Relationships>`,
+			"word/document2.xml":  doc,
+			"word/document3.xml":  decoy,
+			"[Content_Types].xml": `<Types/>`,
+		},
+		"rels_leading_slash": {
+			"_rels/.rels":   `<Relationships><Relationship Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="/word/main.xml"/></Relationships>`,
+			"word/main.xml": doc,
+		},
+		"content_types": {
+			"[Content_Types].xml": `<Types><Override PartName="/word/document2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+			"word/document2.xml":  doc,
+			"word/document3.xml":  decoy,
+		},
+		"backslash_case":  {`Word\Document.xml`: doc},
+		"lone_document_n": {"word/document2.xml": doc, "word/styles.xml": "<x/>"},
+	} {
+		got, _, err := docxText(zipOf(t, files))
+		if err != nil || got != "found me" {
+			t.Errorf("%s: got %q err=%v", name, got, err)
+		}
+	}
+	if _, _, err := docxText(zipOf(t, map[string]string{"word/document2.xml": doc, "word/document3.xml": decoy})); err != errDocxNoBody {
+		t.Errorf("ambiguous: err=%v", err)
+	}
+	if _, _, err := docxText(zipOf(t, map[string]string{"xl/workbook.xml": "<x/>"})); err != errDocxNoBody {
+		t.Errorf("xlsx: err=%v", err)
+	}
+}
+
+// An unreadable Word file is logged with its size and signature, never its content.
+func TestDocxFailureLogged(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	ole := append([]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, []byte("secret text")...)
+	data := "data:" + docxMime + ";base64," + base64.StdEncoding.EncodeToString(ole)
+	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":[`+
+		`{"type":"file","file":{"filename":"old.docx","file_data":"`+data+`"}}]}]}`, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	h.logs.mu.Lock()
+	logs := h.logs.buf.String()
+	h.logs.mu.Unlock()
+	if !strings.Contains(logs, "Word document conversion failed") || !strings.Contains(logs, "D0CF11E0A1B11AE1") ||
+		!strings.Contains(logs, "bytes=19") || strings.Contains(logs, "secret") {
+		t.Fatalf("log: %s", logs)
+	}
+}

@@ -18,6 +18,8 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
+	"strconv"
 	"sync/atomic"
 )
 
@@ -73,6 +75,14 @@ func (s *server) attachmentText(mime, name string, raw []byte) ([]byte, bool) {
 		text, cut, err := c.text(raw)
 		if err != nil || text == "" {
 			c.failed.Add(1)
+			// size and file signature only (no content): D0CF11E0 = OLE (legacy
+			// .doc or an encrypted .docx), 504B0304 = zip.
+			reason := "empty"
+			if err != nil {
+				reason = err.Error()
+			}
+			logEvent(c.label+" conversion failed", "bytes", strconv.Itoa(len(raw)),
+				"head", fmt.Sprintf("%X", raw[:min(len(raw), 8)]), "err", reason)
 			msg := head + " could not be read"
 			if err != nil {
 				msg += ": " + err.Error()
