@@ -12,6 +12,9 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"net/url"
+	"path"
+	"regexp"
 	"strings"
 )
 
@@ -21,7 +24,14 @@ const (
 	docxMaxText     = 1 << 20  // text kept per document
 )
 
-var errDocxNoBody = errors.New("main document part missing")
+// Conversion errors carry fixed text only: they go into the log and into the
+// note the model sees, so nothing from the file (names, XML) may appear in them.
+var (
+	errDocxNotZip   = errors.New("not a valid .docx (zip) file")
+	errDocxNoBody   = errors.New("main document part missing")
+	errDocxBadXML   = errors.New("the document XML is malformed")
+	errDocxReadPart = errors.New("the document part cannot be decoded")
+)
 
 func isDocx(mime string, data []byte) bool {
 	if mime == docxMime {
@@ -31,27 +41,48 @@ func isDocx(mime string, data []byte) bool {
 	return len(data) > 4 && bytes.HasPrefix(data, []byte("PK\x03\x04")) && bytes.Contains(data[:min(len(data), 4096)], []byte("word/"))
 }
 
-// docxNormName normalizes a zip entry name for lookup: some writers use
+// docxNormName normalizes a zip entry or part name for lookup: some writers use
 // backslashes, a leading slash, or different letter case.
 func docxNormName(n string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(n, "\\", "/"), "/"))
 }
 
-// docxMainPart finds the main document part. It is usually word/document.xml,
-// but the package says where it is: the officeDocument relationship in
-// _rels/.rels, or the document.main content type in [Content_Types].xml (Word
-// sometimes writes word/document2.xml). Last resort: the only
-// word/document*.xml entry.
-func docxMainPart(zr *zip.Reader) *zip.File {
-	files := map[string]*zip.File{}
-	for _, zf := range zr.File {
-		files[docxNormName(zf.Name)] = zf
+// docxPartName resolves a relationship target or part name (relative to the
+// package root, possibly percent-encoded or with ./ and ..) to an entry name;
+// case is kept so an exact entry can win over a case-shadowed one.
+func docxPartName(n string) string {
+	if u, err := url.PathUnescape(n); err == nil {
+		n = u
 	}
-	if f := files["word/document.xml"]; f != nil {
-		return f
+	return strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(n, "\\", "/")), "/")
+}
+
+var docxLoneMain = regexp.MustCompile(`^word/document\d*\.xml$`)
+
+// docxMainPart finds the main document part as Word does: the officeDocument
+// relationship in _rels/.rels first, then word/document.xml, then the main
+// content type in [Content_Types].xml (Word sometimes writes
+// word/document2.xml), and last the only word/document<N>.xml entry. An exact
+// entry name wins over a normalized one, and the first of duplicates wins.
+func docxMainPart(zr *zip.Reader) *zip.File {
+	exact := map[string]*zip.File{}
+	norm := map[string]*zip.File{}
+	for _, zf := range zr.File {
+		if _, ok := exact[zf.Name]; !ok {
+			exact[zf.Name] = zf
+		}
+		if k := docxNormName(zf.Name); norm[k] == nil {
+			norm[k] = zf
+		}
+	}
+	lookup := func(name string) *zip.File {
+		if f := exact[name]; f != nil {
+			return f
+		}
+		return norm[docxNormName(name)]
 	}
 	readSmall := func(name string) []byte {
-		zf := files[name]
+		zf := lookup(name)
 		if zf == nil {
 			return nil
 		}
@@ -67,16 +98,20 @@ func docxMainPart(zr *zip.Reader) *zip.File {
 		Rel []struct {
 			Type   string `xml:"Type,attr"`
 			Target string `xml:"Target,attr"`
+			Mode   string `xml:"TargetMode,attr"`
 		} `xml:"Relationship"`
 	}
 	if xml.Unmarshal(readSmall("_rels/.rels"), &rels) == nil {
 		for _, r := range rels.Rel {
-			if strings.HasSuffix(r.Type, "/officeDocument") {
-				if f := files[docxNormName(r.Target)]; f != nil {
+			if strings.HasSuffix(r.Type, "/officeDocument") && !strings.EqualFold(r.Mode, "External") {
+				if f := lookup(docxPartName(r.Target)); f != nil {
 					return f
 				}
 			}
 		}
+	}
+	if f := lookup("word/document.xml"); f != nil {
+		return f
 	}
 	var types struct {
 		Override []struct {
@@ -86,16 +121,18 @@ func docxMainPart(zr *zip.Reader) *zip.File {
 	}
 	if xml.Unmarshal(readSmall("[content_types].xml"), &types) == nil {
 		for _, o := range types.Override {
-			if strings.Contains(o.ContentType, "wordprocessingml.document.main+xml") {
-				if f := files[docxNormName(o.PartName)]; f != nil {
+			// wordprocessingml.document / .template, ms-word macro-enabled variants
+			ct := strings.ToLower(o.ContentType)
+			if strings.HasSuffix(ct, ".main+xml") && strings.Contains(ct, "word") {
+				if f := lookup(docxPartName(o.PartName)); f != nil {
 					return f
 				}
 			}
 		}
 	}
 	var found *zip.File
-	for n, zf := range files {
-		if strings.HasPrefix(n, "word/document") && strings.HasSuffix(n, ".xml") && !strings.Contains(n[len("word/"):], "/") {
+	for n, zf := range norm {
+		if docxLoneMain.MatchString(n) {
 			if found != nil {
 				return nil
 			}
@@ -109,7 +146,7 @@ func docxMainPart(zr *zip.Reader) *zip.File {
 func docxText(data []byte) (text string, truncated bool, err error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", false, err
+		return "", false, errDocxNotZip
 	}
 	doc := docxMainPart(zr)
 	if doc == nil {
@@ -117,7 +154,7 @@ func docxText(data []byte) (text string, truncated bool, err error) {
 	}
 	rc, err := doc.Open()
 	if err != nil {
-		return "", false, err
+		return "", false, errDocxReadPart
 	}
 	defer rc.Close()
 	dec := xml.NewDecoder(io.LimitReader(rc, docxMaxXMLBytes))
@@ -132,7 +169,11 @@ func docxText(data []byte) (text string, truncated bool, err error) {
 			if sb.Len() > 0 {
 				break // keep what we have from a truncated document
 			}
-			return "", false, err
+			var se *xml.SyntaxError
+			if errors.As(err, &se) {
+				return "", false, errDocxBadXML
+			}
+			return "", false, errDocxReadPart
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:

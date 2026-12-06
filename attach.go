@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 )
 
@@ -76,16 +77,17 @@ func (s *server) attachmentText(mime, name string, raw []byte) ([]byte, bool) {
 		if err != nil || text == "" {
 			c.failed.Add(1)
 			// size and file signature only (no content): D0CF11E0 = OLE (legacy
-			// .doc or an encrypted .docx), 504B0304 = zip.
+			// .doc or an encrypted .docx), 504B0304 = zip. Converter errors carry
+			// fixed text; the cap guards against one that does not.
 			reason := "empty"
 			if err != nil {
-				reason = err.Error()
+				reason = capReason(err.Error())
 			}
 			logEvent(c.label+" conversion failed", "bytes", strconv.Itoa(len(raw)),
 				"head", fmt.Sprintf("%X", raw[:min(len(raw), 8)]), "err", reason)
 			msg := head + " could not be read"
 			if err != nil {
-				msg += ": " + err.Error()
+				msg += ": " + reason
 			}
 			return appendQuoted(nil, []byte(msg+"]")), true
 		}
@@ -96,6 +98,14 @@ func (s *server) attachmentText(mime, name string, raw []byte) ([]byte, bool) {
 		return appendQuoted(nil, []byte(head+", converted to plain text; images and formatting are not included]\n"+text)), true
 	}
 	return nil, false
+}
+
+// capReason bounds an error text that reaches the log or the model's note.
+func capReason(s string) string {
+	if len(s) > 120 {
+		s = strings.ToValidUTF8(s[:120], "") + "…"
+	}
+	return s
 }
 
 // --- protocol adapters ---

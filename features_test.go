@@ -567,3 +567,91 @@ func TestDocxFailureLogged(t *testing.T) {
 		t.Fatalf("log: %s", logs)
 	}
 }
+
+// Review follow-ups: lookup order, duplicates, OPC targets, content types.
+func TestDocxMainPartEdgeCases(t *testing.T) {
+	doc := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>found me</w:t></w:r></w:p></w:body></w:document>`
+	decoy := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>decoy</w:t></w:r></w:p></w:body></w:document>`
+	rel := func(target string) string {
+		return `<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="` + target + `"/></Relationships>`
+	}
+	for name, files := range map[string]map[string]string{
+		"rels_beats_document_xml": {"_rels/.rels": rel("word/real.xml"), "word/real.xml": doc, "word/document.xml": decoy},
+		"dot_slash_target":        {"_rels/.rels": rel("./word/main.xml"), "word/main.xml": doc},
+		"dotdot_target":           {"_rels/.rels": rel("word/../word/main.xml"), "word/main.xml": doc},
+		"percent_target":          {"_rels/.rels": rel("word/my%20doc.xml"), "word/my doc.xml": doc},
+		"macro_enabled": {
+			"[Content_Types].xml": `<Types><Override PartName="/word/main.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>`,
+			"word/main.xml":       doc,
+		},
+		"template": {
+			"[Content_Types].xml": `<Types><Override PartName="/word/main.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"/></Types>`,
+			"word/main.xml":       doc,
+		},
+	} {
+		got, _, err := docxText(zipOf(t, files))
+		if err != nil || got != "found me" {
+			t.Errorf("%s: got %q err=%v", name, got, err)
+		}
+	}
+	// the exact name wins over a normalized look-alike written later
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, f := range []struct{ name, body string }{{"word/document.xml", doc}, {"WORD/Document.XML", decoy}, {"word/document.xml", decoy}} {
+		w, _ := zw.CreateHeader(&zip.FileHeader{Name: f.name, Method: zip.Store})
+		w.Write([]byte(f.body))
+	}
+	zw.Close()
+	if got, _, err := docxText(buf.Bytes()); err != nil || got != "found me" {
+		t.Errorf("shadowed: got %q err=%v", got, err)
+	}
+	// a lone word/documentation-notes.xml is not a main part
+	if _, _, err := docxText(zipOf(t, map[string]string{"word/documentation-notes.xml": doc})); err != errDocxNoBody {
+		t.Errorf("loose prefix: err=%v", err)
+	}
+}
+
+// Malformed XML: the log and the note carry a fixed reason, never names from the file, and stay short.
+func TestDocxBadXMLNotEchoed(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	marker := "Patient_John_Doe_" + strings.Repeat("A", 200000)
+	bad := zipOf(t, map[string]string{"word/document.xml": `<` + marker + `></b>`})
+	data := "data:" + docxMime + ";base64," + base64.StdEncoding.EncodeToString(bad)
+	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":[`+
+		`{"type":"file","file":{"filename":"x.docx","file_data":"`+data+`"}}]}]}`, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	h.logs.mu.Lock()
+	logs := h.logs.buf.String()
+	h.logs.mu.Unlock()
+	up := string(h.f.requests("/chat/completions")[0].body)
+	if strings.Contains(logs, "Patient_John_Doe") || strings.Contains(up, "Patient_John_Doe") {
+		t.Fatal("document content echoed into the log or the note")
+	}
+	if !strings.Contains(logs, "the document XML is malformed") || len(logs) > 4096 {
+		t.Fatalf("log (%d bytes): %.300s", len(logs), logs)
+	}
+	if !strings.Contains(up, "could not be read: the document XML is malformed") {
+		t.Fatalf("note: %.400s", up)
+	}
+}
+
+// A mixed-case rels target finds its exact entry even when a case-shadow comes first.
+func TestDocxRelsTargetExactCase(t *testing.T) {
+	doc := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>found me</w:t></w:r></w:p></w:body></w:document>`
+	decoy := `<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>decoy</w:t></w:r></w:p></w:body></w:document>`
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, f := range []struct{ name, body string }{
+		{"_rels/.rels", `<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/Main.xml"/></Relationships>`},
+		{"WORD/MAIN.XML", decoy}, {"word/Main.xml", doc},
+	} {
+		w, _ := zw.Create(f.name)
+		w.Write([]byte(f.body))
+	}
+	zw.Close()
+	if got, _, err := docxText(buf.Bytes()); err != nil || got != "found me" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
