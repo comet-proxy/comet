@@ -74,6 +74,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "internal error", 500)
 		}
 	}()
+	w.Header().Set("X-Comet-Version", buildVersion)
 	if s.draining.Load() {
 		// shutting down: the client should open its next request on a new
 		// connection (another instance, or this one's successor)

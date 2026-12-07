@@ -484,7 +484,7 @@ func TestGeminiStreamTools(t *testing.T) {
 	}
 	calls := partsOf(evs[1])
 	if len(calls) != 2 {
-		t.Fatalf("parallel calls must share one chunk: %s", out)
+		t.Fatalf("calls completed by the same delta share one chunk: %s", out)
 	}
 	fc := calls[0]["functionCall"].(map[string]any)
 	if fc["name"] != "1st.tool" || fc["id"] != "call_a" || fc["args"].(map[string]any)["c"] != "a" || calls[0]["thoughtSignature"] != "OPQ1" {
@@ -507,6 +507,170 @@ func TestGeminiStreamTools(t *testing.T) {
 	var elems []map[string]any
 	if err := json.Unmarshal([]byte(arr), &elems); err != nil || len(elems) != 3 {
 		t.Fatalf("array form: %v %s", err, arr)
+	}
+}
+
+// upDelta is one chat delta carrying the given tool_calls JSON.
+func upDelta(extra, calls string) string {
+	return `data: {"id":"c9","model":"gemini-x","choices":[{"index":0,"delta":{` + extra + `"tool_calls":[` + calls + `]}}]}` + "\n\n"
+}
+
+// Copilot sends parallel calls one after another, seconds apart. Each call goes
+// to the client as soon as its arguments are complete, not at finish_reason.
+func TestGeminiStreamToolsSentWhenComplete(t *testing.T) {
+	deltas := []string{
+		upDelta(`"reasoning_opaque":"SIG",`, `{"index":0,"id":"call_0","type":"function","function":{"name":"put","arguments":"{\"s\":\"a}\\\"{\"}"}}`),
+		upDelta("", `{"index":1,"id":"call_1","type":"function","function":{"name":"put","arguments":"{\"s\":"}}`),
+		upDelta("", `{"index":1,"function":{"arguments":"\"b\"}"}}`),
+		upDelta("", `{"index":2,"id":"call_2","type":"function","function":{"name":"put","arguments":"{}"}}`),
+		"data: {\"id\":\"c9\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9}}\n\ndata: [DONE]\n\n",
+	}
+	f := newGemStream(&gemReq{}, false, "m", "r")
+	want := []string{"call_0", "", "call_1", "call_2", ""} // call sent by each delta
+	var all []byte
+	for i, d := range deltas {
+		out := f.feed([]byte(d))
+		all = append(all, out...)
+		evs := sseEvents(t, string(out))
+		var ids []string
+		for _, ev := range evs {
+			for _, p := range partsOf(ev) {
+				if fc, ok := p["functionCall"].(map[string]any); ok {
+					ids = append(ids, fc["id"].(string))
+				}
+			}
+		}
+		if got := strings.Join(ids, ","); got != want[i] {
+			t.Fatalf("delta %d sent %q, want %q:\n%s", i, got, want[i], out)
+		}
+	}
+	all = append(all, f.flush(nil)...)
+	evs := sseEvents(t, string(all))
+	if len(evs) != 4 {
+		t.Fatalf("want 3 call chunks + final: %s", all)
+	}
+	p0 := partsOf(evs[0])[0]
+	if p0["thoughtSignature"] != "SIG" || p0["functionCall"].(map[string]any)["args"].(map[string]any)["s"] != `a}"{` {
+		t.Fatalf("first call: %v", p0)
+	}
+	if _, ok := partsOf(evs[1])[0]["thoughtSignature"]; ok {
+		t.Fatal("only the first call carries the signature")
+	}
+	if a := partsOf(evs[1])[0]["functionCall"].(map[string]any)["args"].(map[string]any); a["s"] != "b" {
+		t.Fatalf("split args: %v", a)
+	}
+	last := evs[3]
+	if last["candidates"].([]any)[0].(map[string]any)["finishReason"] != "STOP" || last["usageMetadata"] == nil {
+		t.Fatalf("final: %v", last)
+	}
+	if _, ok := partsOf(last)[0]["thoughtSignature"]; ok {
+		t.Fatal("signature used twice")
+	}
+	// split anywhere, the client still gets the same calls in the same order
+	if got := checkSplits(t, strings.Join(deltas, ""), &gemReq{}, false); !strings.Contains(got, `"call_2"`) {
+		t.Fatal(got)
+	}
+}
+
+// Calls wait for finish_reason when their arguments never close, when an
+// earlier call is still open, and whenever web search may need the whole set.
+func TestGeminiStreamToolsHeld(t *testing.T) {
+	cases := []struct {
+		name  string
+		g     *gemReq
+		delta string
+	}{
+		{"garbage after object", &gemReq{}, upDelta("", `{"index":0,"id":"a","function":{"name":"f","arguments":"{} x"}}`)},
+		{"array args", &gemReq{}, upDelta("", `{"index":0,"id":"a","function":{"name":"f","arguments":"[1]"}}`)},
+		{"no name yet", &gemReq{}, upDelta("", `{"index":0,"id":"a","function":{"arguments":"{}"}}`)},
+		{"earlier call open", &gemReq{}, upDelta("", `{"index":0,"id":"a","function":{"name":"f","arguments":"{\"x\":"}},{"index":1,"id":"b","function":{"name":"f","arguments":"{}"}}`)},
+		{"web search on", &gemReq{searchName: "web_search"}, upDelta("", `{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}}`)},
+	}
+	for _, c := range cases {
+		f := newGemStream(c.g, false, "m", "r")
+		if out := f.feed([]byte(c.delta)); strings.Contains(string(out), "functionCall") {
+			t.Fatalf("%s: sent early: %s", c.name, out)
+		}
+	}
+}
+
+// Arguments cut into three deltas at every pair of positions: the call goes
+// out exactly once, in the delta holding the closing brace, with its args intact.
+func TestGeminiStreamToolsArgSplits(t *testing.T) {
+	args := `{"s":"a}\\\"{[","n":[1,{"k":"]"}],"u":"\u00e9"}`
+	var want map[string]any
+	if err := json.Unmarshal([]byte(args), &want); err != nil {
+		t.Fatal(err)
+	}
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	for i := 0; i <= len(args); i++ {
+		for j := i; j <= len(args); j++ {
+			parts := []string{args[:i], args[i:j], args[j:]}
+			f := newGemStream(&gemReq{}, false, "m", "r")
+			sentAt := -1
+			var out []byte
+			for k, p := range parts {
+				calls := `{"index":0,"function":{"arguments":` + q(p) + `}}`
+				if k == 0 {
+					calls = `{"index":0,"id":"c","function":{"name":"f","arguments":` + q(p) + `}}`
+				}
+				o := f.feed([]byte(upDelta("", calls)))
+				if strings.Contains(string(o), "functionCall") {
+					if sentAt >= 0 {
+						t.Fatalf("%d,%d: sent twice", i, j)
+					}
+					sentAt = k
+				}
+				out = append(out, o...)
+			}
+			last := 2
+			for last > 0 && parts[last] == "" {
+				last--
+			}
+			if sentAt != last {
+				t.Fatalf("%d,%d: sent in delta %d, want %d", i, j, sentAt, last)
+			}
+			fc := partsOf(sseEvents(t, string(out))[0])[0]["functionCall"].(map[string]any)
+			if got, _ := json.Marshal(fc["args"]); string(got) != func() string { b, _ := json.Marshal(want); return string(b) }() {
+				t.Fatalf("%d,%d: args %s", i, j, got)
+			}
+		}
+	}
+}
+
+// Held calls still come out at finish, after the ones already sent, in order.
+func TestGeminiStreamToolsHeldThenFlushed(t *testing.T) {
+	up := upDelta(`"reasoning_opaque":"S",`, `{"index":0,"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}}`) +
+		upDelta("", `{"index":1,"id":"b","function":{"name":"g","arguments":"{} junk"}}`) +
+		upDelta("", `{"index":2,"id":"c","function":{"name":"h","arguments":"{\"y\":2}"}}`) +
+		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
+	evs := sseEvents(t, runStream([]string{up}, &gemReq{}, false))
+	var got []string
+	for _, ev := range evs {
+		for _, p := range partsOf(ev) {
+			if fc, ok := p["functionCall"].(map[string]any); ok {
+				a, _ := json.Marshal(fc["args"])
+				got = append(got, fc["id"].(string)+string(a))
+			}
+		}
+	}
+	if strings.Join(got, " ") != `a{"x":1} b{} c{"y":2}` || len(evs) != 3 {
+		t.Fatalf("%v (%d events)", got, len(evs))
+	}
+}
+
+func TestGeminiCometVersion(t *testing.T) {
+	up := "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
+	for _, ev := range sseEvents(t, runStream([]string{up}, &gemReq{}, false)) {
+		if ev["cometVersion"] != buildVersion {
+			t.Fatalf("no cometVersion: %v", ev)
+		}
+	}
+	out, _, _ := gemConvertJSON(nil, []byte(`{"id":"r","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"content":"hi"}}]}`), &gemReq{}, "m", "r")
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil || m["cometVersion"] != buildVersion {
+		t.Fatalf("non-streaming: %v %s", err, out)
 	}
 }
 
