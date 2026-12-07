@@ -17,6 +17,15 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+// buildVersion and quotedVersion (as a JSON string) are version as built,
+// captured at init after -X has set it, so request handlers never read the
+// variable that update checks reassign. Sent as X-Comet-Version and as the
+// cometVersion member of Gemini responses.
+var (
+	buildVersion  = version
+	quotedVersion = quoteJSON(version)
+)
+
 // counterVec is a tiny labelled counter.
 type counterVec struct {
 	mu sync.Mutex

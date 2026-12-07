@@ -198,7 +198,7 @@ func appendTrailerX(out []byte, finish string, u *gemUsage, qModel, qID, extra [
 	out = append(out, qModel...)
 	out = append(out, `,"responseId":`...)
 	out = append(out, qID...)
-	return append(out, '}')
+	return appendVersionMember(out)
 }
 
 func appendPromptFeedback(out []byte, u gemUsage, model, id []byte) []byte {
@@ -211,6 +211,17 @@ func appendPromptFeedback(out []byte, u gemUsage, model, id []byte) []byte {
 	out = append(out, quoteJSON(string(model))...)
 	out = append(out, `,"responseId":`...)
 	out = append(out, quoteJSON(string(id))...)
+	return appendVersionMember(out)
+}
+
+// appendVersionMember closes a GenerateContentResponse with a cometVersion
+// member naming the build that produced it. Gateways in front of comet (for
+// example one that relays Gemini streams as received) keep body members but not
+// response headers, so this lets clients behind them see which comet answered.
+// Gemini clients ignore unknown members.
+func appendVersionMember(out []byte) []byte {
+	out = append(out, `,"cometVersion":`...)
+	out = append(out, quotedVersion...)
 	return append(out, '}')
 }
 
@@ -327,6 +338,56 @@ type gemCallAcc struct {
 	key      uint32
 	id, name string
 	args     []byte
+	sent     bool // already written to the client (sendReadyCalls)
+
+	// incremental scan of args: done once the top-level object has closed
+	depth         int
+	inStr, esc    bool
+	done, bad, ok bool
+}
+
+// scanArgs advances the scan over newly appended argument bytes. A call is
+// complete once its arguments form one closed JSON object: nothing valid can
+// follow the closing brace, so later deltas cannot extend it.
+func (a *gemCallAcc) scanArgs(b []byte) {
+	for _, c := range b {
+		switch {
+		case a.bad:
+			return
+		case a.done:
+			if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+				a.bad = true
+			}
+		case a.inStr:
+			if a.esc {
+				a.esc = false
+			} else if c == '\\' {
+				a.esc = true
+			} else if c == '"' {
+				a.inStr = false
+			}
+		case c == '"':
+			a.inStr = true
+		case c == '{' || c == '[':
+			a.depth++
+		case c == '}' || c == ']':
+			a.depth--
+			if a.depth == 0 {
+				a.done = true
+				t := bytes.TrimSpace(a.args)
+				a.ok = len(t) >= 2 && t[0] == '{' && json.Valid(t)
+			} else if a.depth < 0 {
+				a.bad = true
+			}
+		case a.depth == 0 && c != ' ' && c != '\t' && c != '\n' && c != '\r':
+			a.bad = true // must start with '{'
+		}
+	}
+}
+
+// ready: name known and arguments complete, so the call can be sent now.
+func (a *gemCallAcc) ready() bool {
+	return a.name != "" && a.done && a.ok && !a.bad
 }
 
 type gemStream struct {
@@ -593,6 +654,7 @@ func (t *gemStream) choice(b []byte, c span) {
 			before := len(acc.args)
 			acc.args, _ = appendUnquoted(acc.args, b[a.start:a.end])
 			t.argBytes += len(acc.args) - before
+			acc.scanArgs(acc.args[before:])
 		}
 		return true
 	})
@@ -600,6 +662,7 @@ func (t *gemStream) choice(b []byte, c span) {
 		t.fail(502, "upstream tool call arguments too large")
 		return
 	}
+	t.sendReadyCalls()
 	if f := mapFinish(strValue(b, field(b, c, "finish_reason"))); f != "" {
 		t.flushCalls()
 		t.finish = mergeFinish(t.finish, f)
@@ -607,9 +670,77 @@ func (t *gemStream) choice(b []byte, c span) {
 	}
 }
 
-// flushCalls emits all accumulated calls as complete functionCall parts in one chunk.
+// sendReadyCalls writes each call as soon as its arguments are complete,
+// instead of holding every call until finish_reason. Copilot sends parallel
+// calls one after another, seconds apart; holding them made the client wait
+// for the last one and left the stream silent meanwhile. Calls go out in
+// upstream order (a call waits for the ones before it), one chunk per delta.
+// Not for collected (non-streaming) output or web search, whose rounds need
+// the whole set of calls.
+func (t *gemStream) sendReadyCalls() {
+	if t.collect || t.g.searchName != "" || t.state == gsDone {
+		return
+	}
+	n := 0
+	for n < len(t.calls) && (t.calls[n].sent || t.calls[n].ready()) {
+		n++
+	}
+	var ready []*gemCallAcc
+	for i := 0; i < n; i++ {
+		if !t.calls[i].sent {
+			ready = append(ready, &t.calls[i])
+		}
+	}
+	if len(ready) == 0 {
+		return
+	}
+	t.writeCalls(ready)
+	for _, c := range ready {
+		t.argBytes -= len(c.args)
+		c.sent, c.args = true, nil
+	}
+}
+
+// writeCalls writes one chunk holding the given calls as functionCall parts.
+func (t *gemStream) writeCalls(calls []*gemCallAcc) {
+	t.begin()
+	pw := partWriter{out: appendCandidateOpen(t.out)}
+	for _, c := range calls {
+		if c.name == "" {
+			logEvent("dropped nameless tool call from upstream")
+			continue
+		}
+		var sig []byte
+		if !t.sigUsed && len(t.sig) > 0 {
+			sig, t.sigUsed = t.sig, true
+		}
+		id := c.id
+		if id == "" {
+			id = randCallID()
+		}
+		pw.call(id, t.g.clientName(c.name), validArgs(c.args), sig)
+	}
+	if pw.n == 0 {
+		pw.text([]byte(`""`), false, nil)
+	}
+	qm, qi := t.quotedIDs()
+	t.out = appendTrailerQ(pw.out, "", nil, qm, qi)
+	t.end()
+	t.emitted = true
+}
+
+// flushCalls emits the calls not sent yet as complete functionCall parts in one chunk.
 func (t *gemStream) flushCalls() {
+	k := 0
+	for _, c := range t.calls {
+		if !c.sent {
+			t.calls[k] = c
+			k++
+		}
+	}
+	t.calls = t.calls[:k]
 	if len(t.calls) == 0 {
+		t.argBytes = 0
 		return
 	}
 	if sn := t.g.searchName; sn != "" {
@@ -657,32 +788,11 @@ func (t *gemStream) flushCalls() {
 		t.argBytes = 0
 		return
 	}
-	t.begin()
-	pw := partWriter{out: appendCandidateOpen(t.out)}
-	{
-		for _, c := range t.calls {
-			if c.name == "" {
-				logEvent("dropped nameless tool call from upstream")
-				continue
-			}
-			var sig []byte
-			if !t.sigUsed && len(t.sig) > 0 {
-				sig, t.sigUsed = t.sig, true
-			}
-			id := c.id
-			if id == "" {
-				id = randCallID()
-			}
-			pw.call(id, t.g.clientName(c.name), validArgs(c.args), sig)
-		}
-		if pw.n == 0 {
-			pw.text([]byte(`""`), false, nil)
-		}
+	calls := make([]*gemCallAcc, len(t.calls))
+	for i := range t.calls {
+		calls[i] = &t.calls[i]
 	}
-	qm, qi := t.quotedIDs()
-	t.out = appendTrailerQ(pw.out, "", nil, qm, qi)
-	t.end()
-	t.emitted = true
+	t.writeCalls(calls)
 	t.calls = t.calls[:0]
 	t.argBytes = 0
 }

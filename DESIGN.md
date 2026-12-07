@@ -382,6 +382,7 @@ type streamState struct {
 ```
 
 - 拷贝循环：从池里取一个 32KB 缓冲，`Read`，`Write`，`Flush`，循环。不解析 SSE，不按行缓冲。
+- 每个响应都带 `X-Comet-Version`（构建时的版本号）。
 - 响应头：转发 `Content-Type`、`Content-Length`（非流式）、`x-request-id`、`x-github-request-id`、限流相关头；其余丢弃。SSE 时补 `Cache-Control: no-cache` 和 `X-Accel-Buffering: no`。
 - 事件边界只看每次写出的数据是否以 `\n\n` 结尾，这是一次两字节比较。
 - 每次写之前用 `ResponseController.SetWriteDeadline` 设 60 秒期限，清理读不动的客户端。
@@ -1311,6 +1312,7 @@ func (t *gemStream) flush(err error) []byte
 |---|---|
 | `id` | `responseId`；缺失用请求 id |
 | `model` | `modelVersion`；缺失用上游模型名 |
+| （无） | `cometVersion`：comet 的版本号，每个响应对象都带。前置网关会丢掉响应头，但原样转发响应体，下游靠它认出是哪个 comet 版本回的；Gemini 客户端忽略不认识的字段。`modelVersion` 不动，网关按它识别模型 |
 | `choices[*]` | 全部合并进 `candidates[0]`，`index:0`，`content.role:"model"` |
 | `message.content` 或 `delta.content` | `{"text":...}` |
 | `reasoning_text` | `{"text":...,"thought":true}`，仅当 `includeThoughts` |
@@ -1379,7 +1381,7 @@ func (t *gemStream) flush(err error) []byte
 | `gsOpen` | `delta.content` 非空 | 立即输出一个文本块，`emitted = true` | `gsOpen` |
 | `gsOpen` | `delta.reasoning_text` 非空 | `includeThoughts` 时输出 thought 块，否则丢弃 | `gsOpen` |
 | `gsOpen` | `delta.reasoning_opaque` 非空 | 存入 `sig` | `gsOpen` |
-| `gsOpen` | `delta.tool_calls[i]` | 按 `key` 找累加器：没有就新建并记 `id`、`name`；`function.arguments` 片段经 `appendUnquoted` 追加到 `args`。出现了新的 `key` 时，之前的累加器已经完整，冲刷它们 | `gsOpen` |
+| `gsOpen` | `delta.tool_calls[i]` | 按 `key` 找累加器：没有就新建并记 `id`、`name`；`function.arguments` 片段经 `appendUnquoted` 追加到 `args`，同时增量扫描括号深度（跳过字符串和转义）。处理完这个 delta 后，从头数起已经完整的调用立即发出（见下文「及时发出」） | `gsOpen` |
 | `gsOpen` | `finish_reason` 非空 | 冲刷全部累加器，记 `finish` | `gsFinished` |
 | `gsOpen`、`gsFinished` | 带 `usage` 的块 | 记 `usage` | 不变 |
 | `gsOpen`、`gsFinished` | 带 `error` 的块 | 输出错误事件（13.10） | `gsDone` |
@@ -1389,9 +1391,17 @@ func (t *gemStream) flush(err error) []byte
 | 任意未结束状态 | `flush(err)`，`err != nil` | 输出错误事件；`errIdle` 用 504 `DEADLINE_EXCEEDED`，其它用 502 `UNAVAILABLE` | `gsDone` |
 | `gsDone` | 任意 | 忽略 | `gsDone` |
 
-**冲刷累加器**：
+**及时发出**：
 
-- 所有待冲刷的调用放进同一个块的 `parts` 里。并行调用在原生 Gemini 里就在同一个 content 里。
+- Copilot 的并行调用是一个写完再写下一个，实测 gemini-4-carbon 三个调用间隔约 14 秒，每个调用的 `arguments` 在一个 delta 里给全，`reasoning_opaque` 和第一个调用在同一个 delta 里。原来要等 `finish_reason` 才把全部调用一起发出，客户端要等最后一个调用，中间整段流没有内容。
+- 调用完整的条件：已有名字，`args` 的顶层对象已经闭合，并且是合法的 JSON 对象。闭合后不能再有非空白字符，所以后面的 delta 不可能再延长它。
+- 处理完一个 delta 后，按上游顺序从头数，已经发出或已经完整的调用连成的前缀里，没发出的放进一个块里发出。某个调用还没写完时，排在它后面的调用即使完整也先等着，保证顺序。同一个 delta 里写完的几个调用仍然在同一个块里。
+- 收集模式（非流式客户端）和开了联网搜索的请求不提前发：搜索轮次要看到全部调用才能决定。
+- 发出后放掉它的 `args`，并从 4MiB 合计里扣掉。客户端（google-genai、gemini-cli，以及按 `id` 区分调用的网关）把同一轮的多个块拼成一个 content，原生 Gemini 也会分块发。
+
+**冲刷累加器**（`finish_reason`、`[DONE]` 或流结束时）：
+
+- 还没发出的调用放进同一个块的 `parts` 里。并行调用在原生 Gemini 里就在同一个 content 里。
 - 第一个调用带 `thoughtSignature`（若 `sig` 未用过），置 `sigUsed`。
 - 调用只以完整形态输出：`args` 必须是完整的 JSON 对象。comet 不会发出半截调用，所以 内部代理 `callmerge.go` 要修的那种拆分在这里不会产生。
 - 所有累加器的 `args` 合计上限 4MiB，超过按上游错误结束。
@@ -1400,7 +1410,7 @@ func (t *gemStream) flush(err error) []byte
 
 ```json
 {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP","index":0}],
- "usageMetadata":{...},"modelVersion":"...","responseId":"..."}
+ "usageMetadata":{...},"modelVersion":"...","responseId":"...","cometVersion":"v0.7.7"}
 ```
 
 `sig` 还没用过时，那个空文本 part 带上 `thoughtSignature`。上游没给 `usage` 时省略 `usageMetadata`。
