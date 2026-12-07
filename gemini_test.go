@@ -594,6 +594,71 @@ func TestGeminiStreamToolsHeld(t *testing.T) {
 	}
 }
 
+// Arguments cut into three deltas at every pair of positions: the call goes
+// out exactly once, in the delta holding the closing brace, with its args intact.
+func TestGeminiStreamToolsArgSplits(t *testing.T) {
+	args := `{"s":"a}\\\"{[","n":[1,{"k":"]"}],"u":"\u00e9"}`
+	var want map[string]any
+	if err := json.Unmarshal([]byte(args), &want); err != nil {
+		t.Fatal(err)
+	}
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	for i := 0; i <= len(args); i++ {
+		for j := i; j <= len(args); j++ {
+			parts := []string{args[:i], args[i:j], args[j:]}
+			f := newGemStream(&gemReq{}, false, "m", "r")
+			sentAt := -1
+			var out []byte
+			for k, p := range parts {
+				calls := `{"index":0,"function":{"arguments":` + q(p) + `}}`
+				if k == 0 {
+					calls = `{"index":0,"id":"c","function":{"name":"f","arguments":` + q(p) + `}}`
+				}
+				o := f.feed([]byte(upDelta("", calls)))
+				if strings.Contains(string(o), "functionCall") {
+					if sentAt >= 0 {
+						t.Fatalf("%d,%d: sent twice", i, j)
+					}
+					sentAt = k
+				}
+				out = append(out, o...)
+			}
+			last := 2
+			for last > 0 && parts[last] == "" {
+				last--
+			}
+			if sentAt != last {
+				t.Fatalf("%d,%d: sent in delta %d, want %d", i, j, sentAt, last)
+			}
+			fc := partsOf(sseEvents(t, string(out))[0])[0]["functionCall"].(map[string]any)
+			if got, _ := json.Marshal(fc["args"]); string(got) != func() string { b, _ := json.Marshal(want); return string(b) }() {
+				t.Fatalf("%d,%d: args %s", i, j, got)
+			}
+		}
+	}
+}
+
+// Held calls still come out at finish, after the ones already sent, in order.
+func TestGeminiStreamToolsHeldThenFlushed(t *testing.T) {
+	up := upDelta(`"reasoning_opaque":"S",`, `{"index":0,"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}}`) +
+		upDelta("", `{"index":1,"id":"b","function":{"name":"g","arguments":"{} junk"}}`) +
+		upDelta("", `{"index":2,"id":"c","function":{"name":"h","arguments":"{\"y\":2}"}}`) +
+		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
+	evs := sseEvents(t, runStream([]string{up}, &gemReq{}, false))
+	var got []string
+	for _, ev := range evs {
+		for _, p := range partsOf(ev) {
+			if fc, ok := p["functionCall"].(map[string]any); ok {
+				a, _ := json.Marshal(fc["args"])
+				got = append(got, fc["id"].(string)+string(a))
+			}
+		}
+	}
+	if strings.Join(got, " ") != `a{"x":1} b{} c{"y":2}` || len(evs) != 3 {
+		t.Fatalf("%v (%d events)", got, len(evs))
+	}
+}
+
 func TestGeminiCometVersion(t *testing.T) {
 	up := "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n" +
 		"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"

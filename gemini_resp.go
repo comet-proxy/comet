@@ -357,6 +357,9 @@ func (a *gemCallAcc) scanArgs(b []byte) {
 		case a.done:
 			if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 				a.bad = true
+				if a.sent {
+					logEvent("dropped tool call arguments after the call was sent", "id", a.id)
+				}
 			}
 		case a.inStr:
 			if a.esc {
