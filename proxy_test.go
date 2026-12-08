@@ -87,7 +87,8 @@ func TestMessagesModelRename(t *testing.T) {
 		t.Fatalf("status %d %s", resp.StatusCode, out)
 	}
 	r := h.f.requests("/v1/messages")[0]
-	want := strings.Replace(body, "claude-sonnet-4-5-20250929[1m]", "claude-sonnet-4.5", 1)
+	// renamed in place: the rest of the old name's span is spaces after the closing quote
+	want := strings.Replace(body, `"claude-sonnet-4-5-20250929[1m]"`, `"claude-sonnet-4.5"`+strings.Repeat(" ", 13), 1)
 	if string(r.body) != want {
 		t.Fatalf("upstream body\n%s\nwant\n%s", r.body, want)
 	}

@@ -157,23 +157,33 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	img, fit := imageMark(ep), s.cfg.ImageShrink || s.cfg.ImageTrim
 	mayImage := fit && ri.markers(bb.b)&img != 0
 	if len(edits) > 0 {
-		dst := getBuf(len(bb.b) + 256)
-		out := applyEdits(bb.b, edits, dst)
-		if cap(out) == cap(dst) {
-			bb.own(out)
-		} else {
-			putBuf(dst)
+		// Edits are written in place where they can be (inplace.go): one not
+		// longer than what it replaces (the model rename of every Claude Code
+		// request) is padded with spaces; one that grows the body (the
+		// prompt_cache_key member) uses the headroom readBody left in front
+		// of it. Same buffer either way. Otherwise copy. Either way the
+		// handler is the sole holder of the body (no reader exists yet).
+		if !bb.editInPlace(edits) {
+			dst := getBuf(len(bb.b) + 256)
+			out := applyEdits(bb.b, edits, dst)
+			if cap(out) != cap(dst) {
+				putBuf(dst)
+			}
+			// Nothing below uses spans of the old bytes: ri.modelSpan and
+			// ri.edits are done with, the edits' rep are copies, marksInEdits
+			// works on out. The old buffer goes back at once and the
+			// reservation follows len(out).
+			bb.replace(out)
 		}
-		bb.b = out
 		ri.marked = false
 		switch {
 		case !fit:
 		case mayImage:
 			// bodyscan: gated: a request with an image marker and edits: an edit may have removed the marker
-			mayImage = scanMarks(out, img) != 0
+			mayImage = scanMarks(bb.b, img) != 0
 		default: // no marker before: only the edits can have brought one
-			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits above sorted them)
-			mayImage = marksInEdits(out, edits, img) != 0
+			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits or editInPlace above sorted them)
+			mayImage = marksInEdits(bb.b, edits, img) != 0
 		}
 	}
 
@@ -277,7 +287,7 @@ retry:
 		if s.cfg.StripStale && !strippedStale {
 			strippedStale = true
 			if nb := stripEncryptedReasoning(bb.b); nb != nil {
-				bb.b, ri.marked = nb, false
+				bb, ri.marked = bb.swap(nb), false
 				s.stats.attempts.add("stale_reasoning")
 				goto retry
 			}
@@ -300,7 +310,7 @@ retry:
 		// a corrupt image or an ICC profile Copilot cannot handle
 		cleaned = true
 		if nb := s.cleanImages(bb.b, upEp); nb != nil {
-			bb.b, ri.marked = nb, false
+			bb, ri.marked = bb.swap(nb), false
 			s.stats.imageRetries.Add(1)
 			s.stats.attempts.add("image_clean")
 			goto retry
