@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -85,8 +86,7 @@ func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
 	}()
 	bb, err := s.readRequest(r.Context(), w, r)
 	if err != nil {
-		le.status = 400
-		s.writeError(w, epCount, 400, "invalid_request_error", "cannot read request body")
+		le.status = s.writeReadError(w, epCount, err)
 		return
 	}
 	defer bb.release()
@@ -99,11 +99,28 @@ func (s *server) handleCount(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// writeReadError answers a request body that could not be read, as
+// handleGenerate and handleGemini do, in the entry protocol's shape, and
+// returns the status for the access log.
+func (s *server) writeReadError(w http.ResponseWriter, ep endpoint, err error) int {
+	switch {
+	case errors.Is(err, errTooLarge):
+		s.writeError(w, ep, 413, "invalid_request_error", "request body too large")
+		return 413
+	case errors.Is(err, errBudget):
+		w.Header().Set("Retry-After", "5")
+		s.writeError(w, ep, 503, "overloaded_error", "server busy, retry later")
+		return 503
+	}
+	s.writeError(w, ep, 400, "invalid_request_error", "cannot read request body")
+	return 400
+}
+
 // estimateGeminiTokens: like estimateTokens for Gemini bodies; signatures are
 // not counted, inline data counts as one image (258), +4 per content.
 func estimateGeminiTokens(b []byte) int {
 	tokens, contents := 0, 0
-	lastKey := ""
+	var lastKey []byte // a slice of b: a string here allocated once per key
 	for i := 0; i < len(b); {
 		if b[i] != '"' {
 			i++
@@ -115,14 +132,14 @@ func estimateGeminiTokens(b []byte) int {
 		}
 		j := skipWS(b, end)
 		if j < len(b) && b[j] == ':' {
-			lastKey = string(b[i+1 : end-1])
-			if lastKey == "parts" {
+			lastKey = b[i+1 : end-1]
+			if string(lastKey) == "parts" {
 				contents++
 			}
 			i = end
 			continue
 		}
-		switch lastKey {
+		switch string(lastKey) {
 		case "thoughtSignature", "thought_signature", "mimeType", "mime_type", "role":
 		case "data":
 			tokens += 258

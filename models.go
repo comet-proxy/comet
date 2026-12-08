@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 )
 
 type modelRow struct {
@@ -19,12 +23,79 @@ type modelRow struct {
 	raw       json.RawMessage
 }
 
-// catalog is one client account's model list.
+// catalog is one client account's model list. What it points at is shared:
+// accounts whose list renders to the same bytes (accounts on the same Copilot
+// plan, usually) point at the same catData, see internCatalog.
 type catalog struct {
-	rendered atomic.Pointer[[]byte] // /v1/models body
-	masks    atomic.Pointer[map[string]uint8]
-	limits   atomic.Pointer[map[string]int64]
-	gem      atomic.Pointer[gemModels] // the list in Gemini's shape
+	rendered atomic.Pointer[[]byte] // /v1/models body: &data.body, read lock-free by serveModels
+	data     atomic.Pointer[catData]
+}
+
+// catData is one rendered model list and its indexes. Immutable once
+// published (gem is filled once, lazily), so any number of catalogs share it.
+type catData struct {
+	body   []byte
+	masks  map[string]uint8
+	limits map[string]int64
+	gem    atomic.Pointer[gemModels] // the list in Gemini's shape, see geminiModels
+}
+
+// catTable finds the catData already in use for a list. It holds weak
+// pointers only: a list no catalog points at any more is collected and its
+// entry removed by a cleanup, so evicted, swept or re-listed accounts leave
+// nothing behind.
+var catTable struct {
+	mu sync.Mutex
+	m  map[[sha256.Size]byte]weak.Pointer[catData]
+}
+
+type catTableKey struct {
+	sum [sha256.Size]byte
+	wp  weak.Pointer[catData]
+}
+
+func catTableDrop(k catTableKey) {
+	catTable.mu.Lock()
+	if catTable.m[k.sum] == k.wp { // not replaced by a newer copy meanwhile
+		delete(catTable.m, k.sum)
+	}
+	catTable.mu.Unlock()
+}
+
+// internCatalog returns the catData for body: the one in use if an account
+// already has the same list, otherwise a new one indexed from rows (sorted
+// by id, in body's order). On a hit nothing allocated here outlives the call.
+func internCatalog(body []byte, rows []modelRow) *catData {
+	sum := sha256.Sum256(body)
+	catTable.mu.Lock()
+	defer catTable.mu.Unlock()
+	if d := catTable.m[sum].Value(); d != nil && bytes.Equal(d.body, body) {
+		return d
+	}
+	d := &catData{body: body, masks: make(map[string]uint8, len(rows)), limits: make(map[string]int64, len(rows))}
+	for i, r := range rows {
+		if i > 0 && rows[i-1].id == r.id {
+			continue // a duplicate: the first one is listed
+		}
+		d.masks[r.id] = r.mask
+		if r.maxPrompt > 0 {
+			d.limits[r.id] = r.maxPrompt
+		}
+	}
+	if catTable.m == nil {
+		catTable.m = map[[sha256.Size]byte]weak.Pointer[catData]{}
+	}
+	wp := weak.Make(d)
+	catTable.m[sum] = wp
+	runtime.AddCleanup(d, catTableDrop, catTableKey{sum, wp})
+	return d
+}
+
+// catTableLen is the number of distinct lists in the table.
+func catTableLen() int {
+	catTable.mu.Lock()
+	defer catTable.mu.Unlock()
+	return len(catTable.m)
 }
 
 func endpointMask(eps []string) uint8 {
@@ -68,33 +139,30 @@ func parseModels(body []byte) ([]modelRow, error) {
 	return out, nil
 }
 
-// set replaces the list.
+// set replaces the list. rows are sorted in place.
 func (c *catalog) set(rows []modelRow) {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].id < rows[j].id })
-	masks := make(map[string]uint8, len(rows))
-	limits := make(map[string]int64, len(rows))
-	var buf bytes.Buffer
-	buf.WriteString(`{"object":"list","data":[`)
-	n := 0
+	// stable: of two rows with the same id, the first one Copilot sent is listed
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].id < rows[j].id })
+	const head = `{"object":"list","data":[`
+	size := len(head) + 2
 	for _, r := range rows {
-		if _, dup := masks[r.id]; dup {
+		size += len(r.raw) + 1
+	}
+	body := make([]byte, 0, size)
+	body = append(body, head...)
+	for i, r := range rows {
+		if i > 0 && rows[i-1].id == r.id {
 			continue
 		}
-		masks[r.id] = r.mask
-		if r.maxPrompt > 0 {
-			limits[r.id] = r.maxPrompt
+		if len(body) > len(head) {
+			body = append(body, ',')
 		}
-		if n > 0 {
-			buf.WriteByte(',')
-		}
-		n++
-		buf.Write(r.raw)
+		body = append(body, r.raw...)
 	}
-	buf.WriteString("]}")
-	out := buf.Bytes()
-	c.rendered.Store(&out)
-	c.masks.Store(&masks)
-	c.limits.Store(&limits)
+	body = append(body, "]}"...)
+	d := internCatalog(body, rows)
+	c.data.Store(d)
+	c.rendered.Store(&d.body)
 }
 
 // promptLimit is the catalog's max_prompt_tokens, 0 if unknown.
@@ -102,8 +170,8 @@ func (c *catalog) promptLimit(model string) int64 {
 	if c == nil {
 		return 0
 	}
-	if m := c.limits.Load(); m != nil {
-		return (*m)[model]
+	if d := c.data.Load(); d != nil {
+		return d.limits[model]
 	}
 	return 0
 }
@@ -114,25 +182,26 @@ func (c *catalog) lookup(model string) (mask uint8, known bool) {
 	if c == nil {
 		return 0, false
 	}
-	m := c.masks.Load()
-	if m == nil {
+	d := c.data.Load()
+	if d == nil {
 		return 0, false
 	}
-	mask, known = (*m)[model]
+	mask, known = d.masks[model]
 	return
 }
 
-func (c *catalog) loaded() bool { return c != nil && c.masks.Load() != nil }
+func (c *catalog) loaded() bool { return c != nil && c.data.Load() != nil }
 
 func (c *catalog) has() func(string) bool {
 	if c == nil {
 		return nil
 	}
-	m := c.masks.Load()
-	if m == nil {
+	d := c.data.Load()
+	if d == nil {
 		return nil
 	}
-	return func(id string) bool { _, ok := (*m)[id]; return ok }
+	m := d.masks
+	return func(id string) bool { _, ok := m[id]; return ok }
 }
 
 // fetchModelRows returns the account's model list: another instance's copy
