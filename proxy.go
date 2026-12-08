@@ -157,25 +157,32 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	img, fit := imageMark(ep), s.cfg.ImageShrink || s.cfg.ImageTrim
 	mayImage := fit && ri.markers(bb.b)&img != 0
 	if len(edits) > 0 {
-		dst := getBuf(len(bb.b) + 256)
-		out := applyEdits(bb.b, edits, dst)
-		if cap(out) != cap(dst) {
-			putBuf(dst)
+		// Edits that are not longer than what they replace (the model rename
+		// of every Claude Code request) are written in place, padded with
+		// spaces: same buffer, same length, same reservation. Others copy.
+		// Either way the handler is the sole holder of the body (no reader
+		// exists yet).
+		if !editInPlace(bb.b, edits) {
+			dst := getBuf(len(bb.b) + 256)
+			out := applyEdits(bb.b, edits, dst)
+			if cap(out) != cap(dst) {
+				putBuf(dst)
+			}
+			// Nothing below uses spans of the old bytes: ri.modelSpan and
+			// ri.edits are done with, the edits' rep are copies, marksInEdits
+			// works on out. The old buffer goes back at once and the
+			// reservation follows len(out).
+			bb.replace(out)
 		}
-		// Sole holder of the body (no reader exists yet), and nothing below
-		// uses spans of the old bytes: ri.modelSpan and ri.edits are done
-		// with, the edits' rep are copies, marksInEdits works on out. The old
-		// buffer goes back at once and the reservation follows len(out).
-		bb.replace(out)
 		ri.marked = false
 		switch {
 		case !fit:
 		case mayImage:
 			// bodyscan: gated: a request with an image marker and edits: an edit may have removed the marker
-			mayImage = scanMarks(out, img) != 0
+			mayImage = scanMarks(bb.b, img) != 0
 		default: // no marker before: only the edits can have brought one
-			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits above sorted them)
-			mayImage = marksInEdits(out, edits, img) != 0
+			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits or editInPlace above sorted them)
+			mayImage = marksInEdits(bb.b, edits, img) != 0
 		}
 	}
 
