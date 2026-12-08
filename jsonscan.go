@@ -373,6 +373,24 @@ func field(b []byte, sp span, key string) span {
 	return span{sp.start + m[0].value.start, sp.start + m[0].value.end}
 }
 
+// fieldsOf is field for several keys in one pass over the object at sp:
+// out[k].value is field(b, sp, keys[k]) (span{} when absent or when the
+// object is malformed), out[k].key the absolute index of that key.
+func fieldsOf(b []byte, sp span, out []member, keys ...string) {
+	if !sp.ok() || b[sp.start] != '{' || !scanTop(b[sp.start:sp.end], out, keys...) {
+		for k := range out {
+			out[k] = member{}
+		}
+		return
+	}
+	for k := range out {
+		if out[k].found() {
+			out[k].key += sp.start
+			out[k].value = span{sp.start + out[k].value.start, sp.start + out[k].value.end}
+		}
+	}
+}
+
 func isTrue(b []byte, sp span) bool {
 	return sp.end-sp.start == 4 && string(b[sp.start:sp.end]) == "true"
 }

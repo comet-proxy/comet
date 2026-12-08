@@ -82,9 +82,8 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	}
 	if ri.ep == epEmbeddings {
 		// Copilot's /embeddings only accepts an array input (a string is a bare 400).
-		var in [1]member
-		if scanTop(b, in[:], "input") && in[0].found() && b[in[0].value.start] == '"' {
-			sp := in[0].value
+		// (the scan above succeeded, so m[kInput] is what a scan for "input" alone finds)
+		if sp := m[kInput].value; sp.ok() && b[sp.start] == '"' {
 			rep := make([]byte, 0, sp.end-sp.start+2)
 			rep = append(append(append(rep, '['), b[sp.start:sp.end]...), ']')
 			ri.edits = append(ri.edits, edit{span: sp, rep: rep})
@@ -224,8 +223,10 @@ func initiator(b []byte, ep endpoint, m *[kCount]member, ends *[kCount]arrEnds) 
 		if n == 0 {
 			return "user"
 		}
-		if strEquals(b, field(b, last, "role"), "user") {
-			if t := field(b, last, "type"); !t.ok() || strEquals(b, t, "message") {
+		var lf [2]member // one pass over the last item, which can be large
+		fieldsOf(b, last, lf[:], "role", "type")
+		if strEquals(b, lf[0].value, "user") {
+			if t := lf[1].value; !t.ok() || strEquals(b, t, "message") {
 				return "user"
 			}
 		}
@@ -235,10 +236,12 @@ func initiator(b []byte, ep endpoint, m *[kCount]member, ends *[kCount]arrEnds) 
 		if n == 0 {
 			return "user"
 		}
-		if !strEquals(b, field(b, last, "role"), "user") {
+		var lf [2]member // one pass over the last message, which can be large
+		fieldsOf(b, last, lf[:], "role", "content")
+		if !strEquals(b, lf[0].value, "user") {
 			return "agent"
 		}
-		if c := field(b, last, "content"); c.ok() && c.end > c.start && b[c.start] == '[' &&
+		if c := lf[1].value; c.ok() && c.end > c.start && b[c.start] == '[' &&
 			scanMarks(b[c.start:c.end], mkToolResult) != 0 {
 			return "agent"
 		}

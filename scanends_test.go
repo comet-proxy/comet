@@ -56,6 +56,24 @@ func checkScanEquiv(t testing.TB, b []byte) bool {
 			return false
 		}
 	}
+	// fieldsOf against field, one key at a time, on the body and on the ends
+	// of its arrays
+	objs := []span{{0, len(b)}}
+	for _, k := range [2]int{kMessages, kInput} {
+		f, l, _ := refArrayEnds(b, rm[k].value)
+		objs = append(objs, f, l, rm[k].value)
+	}
+	for _, sp := range objs {
+		var fm [4]member
+		keys := [4]string{"role", "content", "type", "role"}
+		fieldsOf(b, sp, fm[:], keys[:]...)
+		for k, key := range keys {
+			if want := refField(b, sp, key); fm[k].value != want {
+				t.Errorf("fieldsOf(%q, %v)[%q] = %v, want %v", b, sp, key, fm[k].value, want)
+				return false
+			}
+		}
+	}
 	// the whole of scanRequest, per endpoint
 	for _, ep := range scanEndpoints {
 		for _, hdr := range [2]string{"", "sess-1"} {
