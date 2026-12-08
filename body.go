@@ -26,6 +26,8 @@ type reqInfo struct {
 	cacheKeyMissing bool    // responses: no prompt_cache_key from the client
 	compact         bool    // POST /responses/compact, forwarded as is
 	modelSpan       span    // value span of "model"
+	msgs            span    // chat: value span of "messages"
+	toolTurns       bool    // chat: some message is a tool result or carries tool calls
 	want            markSet // marker groups the pipeline asks for besides the image one
 	marks           markSet // result of the marker pass
 	marked          bool    // marks is valid for the current body
@@ -125,7 +127,14 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 		ri.sess = 1
 	}
 
-	ri.initiator = initiator(b, ri.ep, &m)
+	if ri.ep == epChat {
+		// the same walk over the messages also tells whether tool calling is
+		// involved, which gates the history repair (chathist.go)
+		ri.msgs = m[kMessages].value
+		ri.initiator, ri.toolTurns = chatTail(b, ri.msgs)
+	} else {
+		ri.initiator = initiator(b, ri.ep, &m)
+	}
 	ri.vision = ri.markers(b)&imageMark(ri.ep) != 0
 
 	switch ri.ep {
