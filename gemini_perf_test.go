@@ -85,7 +85,22 @@ func TestToolTextExtractCommutesWithQuoting(t *testing.T) {
 	}
 }
 
-// BenchmarkGeminiTranslateToolJSON: a tool history whose results are JSON
+// BenchmarkGeminiStreamSplit: BenchmarkGeminiStreamText with every event
+// arriving in two reads, the first ending mid-line.
+func BenchmarkGeminiStreamSplit(b *testing.B) {
+	ev := []byte("data: {\"id\":\"c\",\"model\":\"gemini-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", 120) + "\"}}]}\n\n")
+	a, c := ev[:70], ev[70:]
+	f := newGemStream(&gemReq{}, false, "m", "r")
+	f.feed(ev)
+	b.SetBytes(int64(len(ev)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f.feed(a)
+		f.feed(c)
+	}
+}
+
+// BenchmarkGeminiTranslateToolJSON:a tool history whose results are JSON
 // objects with several members (escaped into the tool message) and whose
 // calls carry arguments, about 1 MB.
 func BenchmarkGeminiTranslateToolJSON(b *testing.B) {
