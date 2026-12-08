@@ -343,12 +343,12 @@ func (p *lineFilter) flush(error) []byte {
 	return out
 }
 
-// spliceLine puts a rewritten JSON payload back into its SSE line.
-func spliceLine(line, js, fixed []byte, start int) []byte {
-	out := make([]byte, 0, len(line)-len(js)+len(fixed))
-	out = append(out, line[:start]...)
-	out = append(out, fixed...)
-	return append(out, line[start+len(js):]...)
+// spliceLine puts a rewritten JSON payload back into its SSE line, building
+// it in dst (reused from its start). js is line[start:start+len(js)].
+func spliceLine(dst, line, js, fixed []byte, start int) []byte {
+	dst = append(dst[:0], line[:start]...)
+	dst = append(dst, fixed...)
+	return append(dst, line[start+len(js):]...)
 }
 
 func (p *idPinner) fixLine(line []byte) []byte {
@@ -383,9 +383,7 @@ func (p *idPinner) fixLine(line []byte) []byte {
 		return line
 	}
 	p.fixed = applyEdits(js, p.edits, p.fixed)
-	p.line = append(p.line[:0], line[:start]...)
-	p.line = append(p.line, p.fixed...)
-	p.line = append(p.line, line[start+len(js):]...)
+	p.line = spliceLine(p.line, line, js, p.fixed, start)
 	return p.line
 }
 
