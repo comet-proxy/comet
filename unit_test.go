@@ -154,7 +154,7 @@ func TestChatEdits(t *testing.T) {
 
 func TestStripChatParts(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"input_audio","input_audio":{}}]},{"role":"user","content":[{"type":"file","file":{}}]}]}`)
-	if !mayHaveUnsupportedParts(body) {
+	if scanMarks(body, mkParts) == 0 {
 		t.Fatal("prefilter")
 	}
 	var m [1]member

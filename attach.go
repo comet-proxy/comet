@@ -119,20 +119,6 @@ type attachment struct {
 	url   bool // data holds "data:<mime>;base64,<payload>"
 }
 
-// attachmentMarkers gate the scan: a request without any of them is skipped
-// without parsing.
-var attachmentMarkers = [][]byte{[]byte("wordprocessingml"), []byte(`.docx"`), []byte("application/octet-stream"), []byte("application/zip")}
-
-// bodyscan: hot: one pass per marker (4) over a chat or messages body while a converter is on (COMET_DOCX_TEXT)
-func mayHaveAttachments(b []byte) bool {
-	for _, m := range attachmentMarkers {
-		if bytes.Contains(b, m) {
-			return true
-		}
-	}
-	return false
-}
-
 // findAttachments lists the file blocks of a chat or messages request.
 func findAttachments(b []byte, ep endpoint) []attachment {
 	var m [1]member
@@ -184,10 +170,17 @@ func parseDataURL(s string) (mime, payload string, ok bool) {
 	return lower(meta[:len(meta)-7]), s[i+1:], true
 }
 
+// wantsAttachments: is a converter on for this endpoint? Then the marker pass
+// also looks for mkAttach, and a request without it is not parsed for files.
+func (s *server) wantsAttachments(ep endpoint) bool {
+	return (ep == epChat || ep == epMessages) && len(s.converters()) > 0
+}
+
 // convertAttachments rewrites the file blocks of a chat or messages body that
 // a converter handles. It returns the new body, or nil when nothing changed.
+// The caller has seen mkAttach in the body.
 func (s *server) convertAttachments(b []byte, ep endpoint) []byte {
-	if (ep != epChat && ep != epMessages) || len(s.converters()) == 0 || !mayHaveAttachments(b) {
+	if !s.wantsAttachments(ep) {
 		return nil
 	}
 	var edits []edit

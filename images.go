@@ -206,11 +206,18 @@ func (s *server) fitImages(ctx context.Context, ep endpoint, b []byte) []byte {
 	if !s.cfg.ImageShrink && !s.cfg.ImageTrim {
 		return nil
 	}
-	limit := s.upstreamLimit(ep)
-	over := limit > 0 && int64(len(b)) > limit
-	if !hasImage(b, ep) {
+	// bodyscan: hot: one pass over a translated Gemini request
+	return s.fitImagesIf(ctx, ep, b, scanMarks(b, imageMark(ep)) != 0)
+}
+
+// fitImagesIf is fitImages for a caller that already knows whether b has the
+// image marker of ep (the proxy path: the request's marker pass).
+func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImage bool) []byte {
+	if !mayImage || (!s.cfg.ImageShrink && !s.cfg.ImageTrim) {
 		return nil
 	}
+	limit := s.upstreamLimit(ep)
+	over := limit > 0 && int64(len(b)) > limit
 	imgs := findImages(b)
 	if len(imgs) == 0 {
 		return nil
@@ -455,7 +462,8 @@ func boxResize(src *image.RGBA, nw, nh int) *image.RGBA {
 // cleanImages drops images that do not decode and strips JPEG ICC profiles.
 // nil: nothing to clean (the 400 had another cause).
 func (s *server) cleanImages(b []byte, ep endpoint) []byte {
-	if !hasImage(b, ep) {
+	// bodyscan: gated: runs after an upstream 400 about an image
+	if scanMarks(b, imageMark(ep)) == 0 {
 		return nil
 	}
 	var edits []edit

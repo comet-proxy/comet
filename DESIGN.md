@@ -299,7 +299,7 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, body *bod
 
 其它客户端头一律不转发，采用白名单而不是黑名单。版本字符串集中定义为常量，并各有一个环境变量可覆盖，因为它们会过时。
 
-### 5.3 请求体处理（`body.go`、`jsonscan.go`）
+### 5.3 请求体处理（`body.go`、`jsonscan.go`、`markers.go`）
 
 原则：请求体只读入内存一次，不做 `json.Unmarshal`，改写用字节片段拼接。
 
@@ -326,7 +326,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 | 模型名改写 | 全部 | 名字有变化才生成一条 edit | 一次拼接 |
 | 会话键 | 生成类 | 见 4.3 | 哈希最多 6KB |
 | `X-Initiator` | 生成类 | 见下 | 遍历消息数组的元素边界 |
-| vision 标记 | 生成类 | `bytes.Contains` 找 `"image_url"`、`"input_image"`、`"type":"image"` | 一遍 memchr |
+| vision 标记 | 生成类 | 标记扫描 `scanMarks` 找 `"image_url"`、`"input_image"`、`"type":"image"`（见 6.8） | 与另外两个预筛共用一遍，按引号走 |
 | `stop` 字符串改成列表 | chat | 顶层 `stop` 的值以引号开头时包一层方括号 | 一条 edit |
 | 去掉无 `tools` 时的 `tool_choice` | chat | 顶层有 `tool_choice` 而没有 `tools` 时删除该键 | 一条 edit |
 | 剔除不支持的内容块 | chat | 见下 | 仅在预筛命中时才深入遍历 |
@@ -339,7 +339,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 - 不提供「强制 agent」的开关，因为那是在规避计费。
 
 **剔除不支持的内容块**（chat 只收 `text` 和 `image_url`）：
-- 预筛：`bytes.Contains` 查 `"input_audio"`、`"audio_url"`、`"video_url"`、`"type":"file"`。绝大多数请求不命中，零额外成本。
+- 预筛：查 `"input_audio"`、`"audio_url"`、`"video_url"`、`"type":"file"`，与 vision 标记、附件标记在同一遍 `scanMarks` 里完成（6.8）。绝大多数请求不命中。
 - 命中才遍历 `messages[].content[]`，删除类型不是 `text` 或 `image_url` 的块；某条消息的内容因此变空时，放一个文本块 `[unsupported content omitted]`。
 - `COMET_STRIP_PARTS=0` 可关闭，关闭后由上游返回 400。
 
@@ -508,6 +508,9 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op |
 | `BenchmarkRelaySSE`（内存管道，每块 200 字节） | 每块 0 allocs |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 |
+| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 |
+| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 |
+| `BenchmarkMarkerGates`，分 `old`（原来的三个预筛，留在 `markers_test.go` 里）与 `new`（`scanMarks` 一遍） | `new` 在真实形状的请求体上快 4 到 50 倍（见 6.8） |
 
 另有 `scripts/soak.sh`：对假上游开 200 条慢速流持续 5 分钟，读 `/stats` 里的内存数字，超过 60MB 则失败。CI 里不跑它，发版前手动跑。
 
@@ -518,7 +521,8 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 **源码检查（`TestBodyScanAnnotations`）**。用 `go/ast` 扫描包里的非测试文件，找出会读完或拷贝整个操作数的调用：
 
 - `bytes.Contains`、`bytes.Index`、`bytes.LastIndex`、`bytes.Count`、`bytes.Split`、`bytes.Replace`、`bytes.ReplaceAll`；
-- `json.Unmarshal`、`json.Valid`、`json.NewDecoder`、`json.Marshal`、`json.Compact`、`json.Indent`。
+- `json.Unmarshal`、`json.Valid`、`json.NewDecoder`、`json.Marshal`、`json.Compact`、`json.Indent`；
+- comet 自己的整遍查找 `scanMarks`（`markers.go`，见下）。
 
 每一处都必须带一条 `// bodyscan: <类别>: <理由>` 注释，写在调用的上一行（或同一行），或者写在所在函数的文档注释里（覆盖整个函数）。没有注释就失败，报错里给出文件、行号和三种写法。类别只有三种：
 
@@ -530,21 +534,63 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 不接触请求体的文件整个豁免，名单是测试里的 `scanExempt`，每个文件带一句理由：凭据、目录、共享缓存、自更新、子进程输出，以及响应侧的 `stream.go`、`chatfix.go`、`gemini_resp.go`、`earlycommit.go`，还有默认关闭的 `search.go`。新文件默认要检查。没有覆盖到任何调用的注释也算失败，注释不会过期后留在原地。
 
-当前的 `hot` 预算（都是这次加守卫之前就有的）：
+`hot` 还有两条额外的规则，都是针对下面说的那次返工：
+
+- `hot` 的调用不能写在循环里（按标记循环就是每个标记一遍）。例外记在 `hotScanLoops` 里并写明理由，目前只有 `extractDataURLImages`（从上一次命中的位置接着找，合计一遍）。
+- `hot` 的 `bytes.Contains` / `Index` / `LastIndex` / `Count` 不能找以 `"` 开头的字面量，报错里指向 `scanMarks`。
+
+当前的 `hot` 预算：
 
 | 位置 | 调用数 | 实际成本 |
 |---|---|---|
-| `body.go:hasImage` | 4 | chat 与 responses 一遍，messages 两遍（`"type":"image"` 的两种写法）。`scanRequest` 与 `fitImages` 各调一次，所以实际是两倍 |
-| `body.go:mayHaveUnsupportedParts` | 1 | 循环 5 个标记，chat 请求体 5 遍（`COMET_STRIP_PARTS` 开着时） |
-| `attach.go:mayHaveAttachments` | 1 | 循环 4 个标记，chat 与 messages 请求体 4 遍（有转换器开着时） |
-| `body.go:initiator` | 1 | 仅 messages，只看最后一条消息的内容 |
+| `body.go:reqInfo.markers` | 1 | 每个请求唯一的一遍标记扫描：图片、不支持的内容块、附件三个预筛共用。`scanRequest` 与 `fitImages` 用同一个结果 |
+| `body.go:initiator` | 1 | 仅 messages，只看最后一条消息的内容（`"tool_result"`，同样走 `scanMarks`） |
+| `images.go:server.fitImages` | 1 | 仅 Gemini 入口：翻译后的请求体一遍 |
 | `gemini_req.go:extractDataURLImages` | 2 | Gemini 请求里每个工具结果的文本一遍，命中后再扫 |
 
-也就是说，一个不带图片的 chat 请求现在除了 `scanTop` 那一遍之外，还有约 11 遍全文查找：`hasImage` 2 遍、不支持内容块 5 遍、附件 4 遍。
+加守卫时（同一天稍早）这张表是 `hasImage` 4、`mayHaveUnsupportedParts` 1（循环 5 个标记）、`mayHaveAttachments` 1（循环 4 个标记）、`initiator` 1、`extractDataURLImages` 2：一个不带图片的 chat 请求除了 `scanTop` 那一遍之外还有 11 遍全文查找。现在是 1 遍（开着附件转换器时内部再加一遍，见下）。要多找一个标记，加进 `scanMarks` 并在 `reqInfo.want` 里要它，不增加遍数。
 
-实测（arm64，5MB 的纯文本 chat 请求体）：`scanRequest` 4.3 ms，其中 `scanTop` 加消息遍历不到 0.3 ms，其余都是 `hasImage` 那一遍；`mayHaveAttachments`、`mayHaveUnsupportedParts`、`hasImage` 三个预筛合计 22.7 ms。原因在标记的第一个字节：以 `"` 开头的标记（`"image_url"`、`"input_audio"` 等 6 个）每遍约 1.5 GB/s，不以 `"` 开头的附件标记每遍约 28 GB/s。`bytes.Index` 先用 `IndexByte` 找首字节，首字节对上而后面对不上的次数一多，就换成通用的子串查找；JSON 请求体一开头全是引号，于是剩下的整个请求体都走了慢的那条路。同一段 5MB 文本，前面不带那几十个字节的 JSON 开头时，找 `"image_url"` 是 0.18 ms，带上就是 3.6 ms（Go 1.27，arm64；其它架构没有测）。`BenchmarkScanRequest` 的 5MB 档看不到这一点，因为它的请求体里 `"image_url"` 出现在最前面。
+**标记扫描（`markers.go`，2026-12-08 加入）**
 
-这些预筛都是这次加守卫之前就有的，这里只记录，不在本次改动里重构。可行的方向：把按 part 类型的判断并进已有的消息遍历，或者让标记以不常见的字节开头；合并之后把表里的数字改小即可。
+原来的问题出在标记的第一个字节。`bytes.Index` 先用 `IndexByte` 找首字节，首字节对上而后面对不上的次数一多，就换成通用的子串查找，并且不再换回来。JSON 请求体一开头全是引号，所以以 `"` 开头的标记（`"image_url"`、`"input_audio"` 等）从头几十个字节起整个请求体都走慢的那条路，约 1.5 GB/s。同一段 5MB 文本，前面不带那几十个字节的 JSON 开头时找 `"image_url"` 是 0.18 ms，带上就是 3.6 ms（Go 1.27，arm64 Neoverse-N1；其它架构没有测）。不以 `"` 开头的附件标记在真实文本上也不快：三遍合计约 10 ms / 5MB，因为首字节 `a`、`w` 在正文里每十几到几十个字节就出现一次，每次都要重新进入 `IndexByte`（先前记下的 28 GB/s 是 `lorem ipsum` 这种不含 `a` 和 `w` 的文本）。
+
+`scanMarks(b, want)` 返回一个位集合（`markSet`），每一位是一组标记，含义与原来的 `bytes.Contains` 逐字节相同：
+
+| 位 | 标记 | 用途 |
+|---|---|---|
+| `mkImageURL` / `mkInputImage` / `mkTypeImage` | `"image_url"`；`"input_image"`；`"type":"image"`、`"type": "image"` | chat / responses / messages 的 vision 标记与 `fitImages` 的预筛 |
+| `mkParts` | `"input_audio"`、`"audio_url"`、`"video_url"`、`"type":"file"`、`"type": "file"` | 剔除不支持的内容块的预筛 |
+| `mkToolResult` | `"tool_result"` | messages 的 initiator |
+| `mkAttach` | `.docx"`、`wordprocessingml`、`application/octet-stream`、`application/zip` | 附件转换的预筛 |
+
+做法与等价性：
+
+- **按引号走一遍**。前三行的每个标记都以 `"` 开头，`.docx"` 以 `"` 结尾，所以任何一次出现都从（或到）某个引号的位置开始；逐个看请求体里的每个引号，在该位置比对全部标记（按下一个字节分支），找到的与 `bytes.Contains` 找到的完全相同，不多不少。它不依赖 JSON 是否合法，也不区分引号是否被转义，与原来一样是纯子串语义。引号之间的字节用 `IndexByte` 跳过，base64 负载因此是 memchr 的速度；引号密集的地方（JSON 结构）先 8 字节一组地看，32 字节内没有引号才调 `IndexByte`（进入一次约 15 ns，每个引号都付就太贵）。
+- **另外三个附件标记**不含引号，只在要 `mkAttach` 且 `.docx"` 没有命中时再走一遍（`attachWords`）：三个标记各有一个后面跟着特征字节的 `p`（`word-pr-ocessingml`、`a-pp-lication/`），于是只找 `p`，在每个 `p` 处核对前后文。每次出现都含这个 `p`，所以同样是精确的。三者共有的字母里 `p` 在正文中最少。
+- **一个请求只扫一遍**。`handleGenerate` 把要的位放进 `reqInfo.want`，`reqInfo.markers` 扫一次并记住结果；附件转换替换了请求体时结果作废，对新的字节重扫，所以每个预筛看到的仍是它原来看到的那份字节。
+- **改写之后的 `fitImages`**。原来对改写后的请求体再调一次 `hasImage`。现在：改写前没有图片标记时，只扫各条改写写入的字节及其两侧各 32 字节（`marksInEdits`）。标记若整个落在原样保留的字节里，改写前就已存在，与前提矛盾；所以新请求体里的任何标记必然碰到某条改写，32 不小于最长的标记，窗口一定盖住它。结果与整遍重扫相同。改写前有图片标记时（改写可能把它删掉），对新请求体整遍重扫。两种情况都与原来的结果相同，没有用「宁可多报」来换。
+- **没有改成按消息结构判断**。vision 标记决定 `Copilot-Vision-Request` 头，不只是预筛；标记也会出现在 `messages` 之外（比如工具定义里名叫 `image_url` 的参数）。按结构判断会改变现有行为，所以只换了查找的办法，没有换判断的内容。
+- **`extractDataURLImages` 没有动**。它找的 `data:image` 以 `d` 开头，实测 1.5 到 5 GB/s；换成按 `:` 找在 base64 和正文上更快，在代码和 JSON 文本上更慢，没有净收益。
+
+等价性由 `markers_test.go` 保证：原来的三个预筛原样留在测试文件里作参照，对每个输入、每一种 `want`（64 种）比对。输入包括每个标记放在缓冲区开头和结尾、被缓冲区末尾截短、自身重叠、与其它标记两两重叠、被填充字节（引号、反斜杠、`p`、base64）隔开；由标记碎片、转义和结构字节随机拼成的 6 万个请求体；真实形状的请求体在随机位置插入每个标记；`marksInEdits` 对随机改写与整遍重扫比对；另有模糊测试 `FuzzScanMarks`。
+
+实测（arm64，5MB 请求体，标记不出现；`old` 是原来三个预筛按请求实际调用的次数合计）：
+
+| 请求体 | 三个预筛 old | 标记扫描 new | 整个 `ServeHTTP` 改动前 | 改动后 |
+|---|---|---|---|---|
+| chat 纯文本 | 35.7 ms | 2.2 ms | 43.4 ms | 9.5 ms |
+| chat 带工具历史 | 35.4 ms | 3.9 ms | 49.4 ms | 17.4 ms |
+| chat，唯一的图片在最后一条消息 | 35.2 ms | 2.2 ms | 47.9 ms | 12.7 ms |
+| messages（`tool_use` / `tool_result`） | 24.5 ms | 4.2 ms | 38.5 ms | 17.4 ms |
+| responses（`function_call`） | 16.9 ms | 3.7 ms | 21.1 ms | 15.5 ms |
+| chat，一张 5MB 的 base64 图片在最前面 | 19.0 ms | 0.36 ms | | |
+| Gemini 带工具历史 | | | 51.5 ms | 51.2 ms（成本在翻译器，不在预筛） |
+
+100KB 的 chat 纯文本请求从 1.20 ms 降到 0.49 ms；2KB 的请求不变或略快（都在噪声范围内）。`scanRequest` 单独调用时，`BenchmarkScanRequest` 的 1KB 档慢了约 70 ns（2.28 → 2.35 µs）：标记在第 150 个字节、前面有二十多个引号时，逐个引号核对比原来略贵。
+
+已知的代价：成本现在取决于引号（和 `p`）的密度，每个候选位置约 7 到 15 ns（主要是分支预测失败和重新进入 `IndexByte`）。全是引号的 5MB 请求体（`"","",…`）25 ms，与原来的 26 ms 持平；`pxpx…` 这样每两个字节一个 `p` 的请求体 18 ms，原来 2 ms；`BenchmarkAttachmentGate5MB` 的 `lorem ipsum`（每 12 个字节一个 `p`，没有 `a` 和 `w`）从 0.74 ms 变成 3.8 ms。真实正文上附件那一遍是 1.4 到 2.2 ms，原来约 10 ms。都是线性的，没有退化成平方的输入。
+
+剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 仍要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。这是这次量出来的现状，没有在本次改动里处理；方向是把标记核对并进 `skipString` 已经在做的那一遍引号遍历。
 
 **运行时检查（`TestBodyAllocBudget`）**。对每种有代表性的请求，用约 600 KiB 的请求体直接调真实的 `ServeHTTP`（假上游读请求体但不保留），用 `runtime.MemStats.TotalAlloc` 量出处理一个请求时整个进程分配的字节数，取 9 次里的最小值（两次请求之间如果发生 GC，缓冲池被清空，下一个请求要重新分配，最小值不受影响），再与请求体大小相比。请求体小于 1MB，读入缓冲和改写缓冲都来自池，剩下的是与请求体大小无关的固定开销。只要有人对请求体做了 `json.Unmarshal`、整体拷贝，或者按消息数分配，这个比例就会到 100% 以上或明显上升。
 
@@ -573,7 +619,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 - 写在函数文档注释里的 `gated` / `bounded` 覆盖整个函数：以后往这个函数里加的调用自动被放行，注释里的理由未必还成立。评审改到这类函数时要重读那句理由；`hot` 不受影响，数量变了一定失败。
 - 名单里的 `json.Marshal` 多数是在编码与请求体无关的小值，注释是纯负担。没有按参数类型豁免：`go/ast` 不做类型检查，分不清参数是不是请求体。
 
-**两个测试都看不到的**：用 comet 自己的片段扫描原语（`scanTop`、`field`、`forEachElem`、`nextElem`）对请求体多走一遍，既不分配也不调用上面列的函数，两个测试都不会报。这类改动要靠评审和 6.7 的基准（`BenchmarkScanRequest` 的 5MB 档）。如果以后要自动拦，做法是在 `skipValue` 里加一个只在特定构建标签下生效的字节计数器，再按请求类型给「扫过的字节数 / 请求体大小」定预算。
+**两个测试都看不到的**：用 comet 自己的片段扫描原语（`scanTop`、`field`、`forEachElem`、`nextElem`）对请求体多走一遍，既不分配也不调用上面列的函数，两个测试都不会报。这类改动要靠评审和 6.7 的基准（`BenchmarkScanRequest` 的 5MB 档、`BenchmarkScanRequestReal`、`BenchmarkServeReal`）。如果以后要自动拦，做法是在 `skipValue` 里加一个只在特定构建标签下生效的字节计数器，再按请求类型给「扫过的字节数 / 请求体大小」定预算。
 
 ---
 
@@ -696,6 +742,7 @@ comet/
   headers.go              # 上游请求头
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
+  markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍，见 6.8
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
   chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
@@ -1859,7 +1906,7 @@ Copilot 实测的限制（2026-12）：
 | 截断的 PNG | 所有入口 400：`Could not process image`、`could not parse image`、`invalid request body`、`Bad Request` |
 
 - **找图**：只在 `messages` 和 `input` 里递归找，所以工具结果里的截图也算；system 不碰。识别三种块：chat 的 `image_url`（data URL）、messages 的 `image`（base64 source）、responses 的 `input_image`。按出现顺序就是从旧到新。
-- **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸只解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB。50 张截图的请求检查一遍约 1.3 ms，不带图的请求只多一次 `bytes.Contains`。
+- **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸只解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB。50 张截图的请求检查一遍约 1.3 ms，不带图的请求不多扫描：图片标记来自请求的那一遍标记扫描（6.8）。
 - **缩图**：DecodeConfig 先查像素数（上限 5000 万，防解码炸弹），铺白底，按面积平均缩小，JPEG 质量 85。结果按 sha256 缓存（64 MiB），同一张图每轮得到同样的字节。全局最多 2 个请求同时解码，每个请求 3 个 worker。
 - **裁图**：算出需要裁几张，再向上取整到 5 的倍数，从最早的开始换成对应协议的文字块（responses 用 `input_text`）。
 - **清洗**：只在 dispatch 收到 400、请求体里有图片时做一次。解不开的换成文字说明，JPEG 去掉 APP2 `ICC_PROFILE` 段。什么都没改就原样返回 400，不重试。

@@ -148,7 +148,7 @@ func BenchmarkAttachmentGate5MB(b *testing.B) {
 	b.SetBytes(int64(len(body)))
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if mayHaveAttachments(body) {
+		if scanMarks(body, mkAttach) != 0 {
 			b.Fatal("false positive")
 		}
 	}

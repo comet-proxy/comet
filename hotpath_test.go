@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -31,7 +32,12 @@ var scanPrimitives = map[string]bool{
 	"bytes.Split": true, "bytes.ReplaceAll": true, "bytes.Replace": true,
 	"json.Unmarshal": true, "json.Valid": true, "json.NewDecoder": true,
 	"json.Marshal": true, "json.Compact": true, "json.Indent": true,
+	// comet's own whole-operand searches (markers.go)
+	"scanMarks": true,
 }
+
+// substringSearch: the primitives that look for a needle.
+var substringSearch = map[string]bool{"bytes.Contains": true, "bytes.Index": true, "bytes.LastIndex": true, "bytes.Count": true}
 
 // scanExempt lists the files that never hold a client's request body.
 // Everything else, new files included, is checked.
@@ -49,15 +55,22 @@ var scanExempt = map[string]string{
 }
 
 // hotScanBudget is the number of scan primitives allowed under a
-// "// bodyscan: hot" annotation, per function. Each one costs every request
-// of some kind a pass over the body, so adding one means changing this table
-// and saying why in DESIGN.md 6.8.
+// "// bodyscan: hot" annotation, per function. Each one is a pass over the
+// body (or the stated part of it) that every request of some kind pays for,
+// so adding one means changing this table and saying why in DESIGN.md 6.8.
+// A marker to look for does not need a new pass: add it to scanMarks.
 var hotScanBudget = map[string]int{
-	"attach.go:mayHaveAttachments":       1, // looped over 4 markers
-	"body.go:hasImage":                   4, // 1 pass for chat and responses, 2 for messages
+	"body.go:reqInfo.markers":            1, // the request's one marker pass: image, unsupported parts, attachments
 	"body.go:initiator":                  1, // messages: content of the last message
-	"body.go:mayHaveUnsupportedParts":    1, // looped over 5 markers
+	"images.go:server.fitImages":         1, // the translated body of a Gemini request
 	"gemini_req.go:extractDataURLImages": 2, // per tool result text
+}
+
+// hotScanLoops lists the hot scans that may sit inside a loop. Anywhere else
+// a scan in a loop is one pass per iteration (the old gates looped over their
+// markers), and the test fails.
+var hotScanLoops = map[string]string{
+	"gemini_req.go:extractDataURLImages": "resumes where the previous hit ended: one pass in total",
 }
 
 const scanHelp = `
@@ -66,7 +79,9 @@ const scanHelp = `
   above it, or in the doc comment of its function:
       // bodyscan: bounded: <why the operand is small, or not a request body>
       // bodyscan: gated: <the cheap check or failure that must come first>
-      // bodyscan: hot: <why every request has to pay for this pass>`
+      // bodyscan: hot: <why every request has to pay for this pass>
+  To look for one more marker in a request body, add it to scanMarks
+  (markers.go) and ask for it in reqInfo.want: that costs no extra pass.`
 
 type scanNote struct {
 	class, where string
@@ -81,6 +96,20 @@ func parseScanNote(text string) (class, reason string, ok bool) {
 	}
 	class, reason, _ = strings.Cut(strings.TrimSpace(rest), ":")
 	return strings.TrimSpace(class), strings.TrimSpace(reason), true
+}
+
+// quoteLed: is e a literal needle that starts with a double quote, as in
+// []byte(`"image_url"`)?
+func quoteLed(e ast.Expr) bool {
+	if c, ok := e.(*ast.CallExpr); ok && len(c.Args) == 1 {
+		e = c.Args[0]
+	}
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	return err == nil && strings.HasPrefix(s, `"`)
 }
 
 func TestBodyScanAnnotations(t *testing.T) {
@@ -156,6 +185,24 @@ func TestBodyScanAnnotations(t *testing.T) {
 				}
 			}
 		}
+		var loops []ast.Node // loop bodies
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch l := n.(type) {
+			case *ast.ForStmt:
+				loops = append(loops, l.Body)
+			case *ast.RangeStmt:
+				loops = append(loops, l.Body)
+			}
+			return true
+		})
+		inLoop := func(pos token.Pos) bool {
+			for _, l := range loops {
+				if l.Pos() <= pos && pos < l.End() {
+					return true
+				}
+			}
+			return false
+		}
 		enclosing := func(pos token.Pos) *ast.FuncDecl {
 			for _, fd := range funcs {
 				if fd.Pos() <= pos && pos < fd.End() {
@@ -169,20 +216,25 @@ func TestBodyScanAnnotations(t *testing.T) {
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
+			var prim string
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				x, ok := fun.X.(*ast.Ident)
+				if !ok || x.Obj != nil || pkgs[x.Name] == "" {
+					return true
+				}
+				prim = pkgs[x.Name] + "." + fun.Sel.Name
+			case *ast.Ident: // comet's own
+				prim = fun.Name
 			}
-			x, ok := sel.X.(*ast.Ident)
-			if !ok || x.Obj != nil || pkgs[x.Name] == "" {
-				return true
-			}
-			prim := pkgs[x.Name] + "." + sel.Sel.Name
 			if !scanPrimitives[prim] {
 				return true
 			}
 			pos := fset.Position(call.Pos())
 			fd := enclosing(call.Pos())
+			if name == "markers.go" && fd != nil && fd.Name.Name == "scanMarks" {
+				return true // the primitive itself
+			}
 			note := lineNotes[pos.Line]
 			if note == nil {
 				note = lineNotes[pos.Line-1]
@@ -196,7 +248,17 @@ func TestBodyScanAnnotations(t *testing.T) {
 			}
 			note.used = true
 			if note.class == "hot" {
-				hot[name+":"+scanFuncName(fd)]++
+				key := name + ":" + scanFuncName(fd)
+				hot[key]++
+				if inLoop(call.Pos()) && hotScanLoops[key] == "" {
+					t.Errorf("%s: %s marked \"bodyscan: hot\" inside a loop: that is one pass over the body per iteration.\n"+
+						"  To look for several markers, add them to scanMarks (markers.go), which finds all of them in one pass.", pos, prim)
+				}
+				if substringSearch[prim] && len(call.Args) == 2 && quoteLed(call.Args[1]) {
+					t.Errorf("%s: %s for a needle that starts with '\"', marked \"bodyscan: hot\".\n"+
+						"  On a JSON body that search runs at a twentieth of its usual speed (DESIGN.md 6.8).\n"+
+						"  Add the needle to scanMarks (markers.go) instead.", pos, prim)
+				}
 			}
 			return true
 		})
@@ -209,6 +271,11 @@ func TestBodyScanAnnotations(t *testing.T) {
 			if !n.used {
 				t.Errorf("%s: \"// bodyscan:\" annotation on a function without scan primitives: remove it", n.where)
 			}
+		}
+	}
+	for key := range hotScanLoops {
+		if hotScanBudget[key] == 0 {
+			t.Errorf("hotScanLoops lists %s, which has no hot budget", key)
 		}
 	}
 	for name := range scanExempt {
@@ -232,7 +299,7 @@ func TestBodyScanAnnotations(t *testing.T) {
 		if hot[k] != hotScanBudget[k] {
 			t.Errorf("%s: %d scan primitives marked \"bodyscan: hot\", the budget is %d.\n"+
 				"  Every one is a pass over the body that each request of some kind pays for.\n"+
-				"  Prefer the walk scanRequest already does, or a cheap gate; if the pass has to stay,\n"+
+				"  Prefer the walk scanRequest already does, the marker pass (scanMarks) or a cheap gate; if the pass has to stay,\n"+
 				"  change hotScanBudget in hotpath_test.go and the table in DESIGN.md 6.8.", k, hot[k], hotScanBudget[k])
 		}
 	}
