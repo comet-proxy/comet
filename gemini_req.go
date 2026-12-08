@@ -438,8 +438,9 @@ func (t *gtr) contents(sp span) string {
 	initiator := "user"
 	ci := 0
 	forEachElem(b, sp, func(c span) bool {
-		role := strValue(b, field(b, c, "role"))
-		parts := field(b, c, "parts")
+		var cm [2]span
+		fields(b, c, cm[:], "role", "parts")
+		role, parts := strValue(b, cm[0]), cm[1]
 		if role == "model" {
 			t.model(parts)
 			initiator = "agent"
@@ -469,8 +470,19 @@ func (t *gtr) model(parts span) {
 	}
 	t.lastModel = true
 	forEachElem(b, parts, func(p span) bool {
-		sig := field2(b, p, "thoughtSignature", "thought_signature")
-		fc := field2(b, p, "functionCall", "function_call")
+		const (
+			kSig = iota
+			kSig2
+			kCall
+			kCall2
+			kThought
+			kText
+			kN
+		)
+		var pm [kN]span
+		fields(b, p, pm[:], "thoughtSignature", "thought_signature", "functionCall", "function_call", "thought", "text")
+		sig := either(pm[:], kSig, kSig2)
+		fc := either(pm[:], kCall, kCall2)
 		if fc.ok() {
 			t.modelCall(msg, fc)
 			if s := interior(b, sig); len(s) > 0 && (msg.opaque == nil || !msg.opqOnCall) {
@@ -481,10 +493,10 @@ func (t *gtr) model(parts span) {
 		if s := interior(b, sig); len(s) > 0 && msg.opaque == nil {
 			msg.opaque = s
 		}
-		if isTrue(b, field(b, p, "thought")) {
+		if isTrue(b, pm[kThought]) {
 			return true
 		}
-		if tx := field(b, p, "text"); isString(b, tx) {
+		if tx := pm[kText]; isString(b, tx) {
 			msg.text = append(msg.text, interior(b, tx))
 		}
 		return true
@@ -493,8 +505,10 @@ func (t *gtr) model(parts span) {
 
 func (t *gtr) modelCall(msg *cmsg, fc span) {
 	b := t.b
-	name := strValue(b, field(b, fc, "name"))
-	args := field(b, fc, "args")
+	var fm [3]span
+	fields(b, fc, fm[:], "name", "args", "id")
+	name := strValue(b, fm[0])
+	args := fm[1]
 	var argStr []byte
 	if isObject(b, args) {
 		argStr = appendQuoted(nil, b[args.start:args.end])
@@ -509,7 +523,7 @@ func (t *gtr) modelCall(msg *cmsg, fc span) {
 		return
 	}
 	up := t.names.get(name)
-	cid := strValue(b, field(b, fc, "id"))
+	cid := strValue(b, fm[2])
 	clientID := cid != ""
 	switch {
 	case cid != "":
@@ -588,14 +602,18 @@ func (t *gtr) user(parts span, ci int) bool {
 			up = append(up, rep...)
 			return true
 		}
-		if fr := field2(b, p, "functionResponse", "function_response"); fr.ok() {
+		var pm [kPartN]span
+		fields(b, p, pm[:], partKeys[:]...)
+		if fr := either(pm[:], kPartFR, kPartFR2); fr.ok() {
 			hasFR = true
-			name := strValue(b, field(b, fr, "name"))
+			var fm [4]span
+			fields(b, fr, fm[:], "name", "response", "parts", "id")
+			name := strValue(b, fm[0])
 			upName := ""
 			if name != "" {
 				upName = t.names.get(name)
 			}
-			content := frContent(b, fr)
+			content := frContent(b, fm[1])
 			var imgs, files []cpart
 			// screenshots a tool returned as data URL strings: images, not text
 			// (as text a 3 MB screenshot counts as ~2 million tokens)
@@ -603,7 +621,7 @@ func (t *gtr) user(parts span, ci int) bool {
 				content, imgs = nc, found
 				t.vision = true
 			}
-			forEachElem(b, field(b, fr, "parts"), func(q span) bool {
+			forEachElem(b, fm[2], func(q span) bool {
 				if rep, ok := t.o.media[q.start]; ok { // a rendered SVG
 					for _, c := range rep {
 						t.vision = t.vision || c.img
@@ -611,7 +629,9 @@ func (t *gtr) user(parts span, ci int) bool {
 					imgs = append(imgs, rep...)
 					return true
 				}
-				if p, ok := t.inline(q, ci, pi); ok {
+				var qm [kPartN]span
+				fields(b, q, qm[:], partKeys[:]...)
+				if p, ok := t.inline(&qm, ci, pi); ok {
 					if p.img || p.mime == svgMime {
 						imgs = append(imgs, p)
 					} else {
@@ -622,7 +642,7 @@ func (t *gtr) user(parts span, ci int) bool {
 				}
 				return t.err == nil
 			})
-			if pc, ok := t.pair(strValue(b, field(b, fr, "id")), upName); ok {
+			if pc, ok := t.pair(strValue(b, fm[3]), upName); ok {
 				tools = append(tools, cmsg{role: "tool", toolID: pc.id, text: [][]byte{content}, seq: pc.seq})
 			} else {
 				txt := appendQuoted(nil, []byte("[tool result "+name+"] "))
@@ -638,13 +658,13 @@ func (t *gtr) user(parts span, ci int) bool {
 			}
 			return true
 		}
-		if tx := field(b, p, "text"); isString(b, tx) {
+		if tx := pm[kPartText]; isString(b, tx) {
 			if len(interior(b, tx)) > 0 {
 				up = append(up, cpart{text: interior(b, tx)})
 			}
 			return true
 		}
-		if cp, ok := t.inline(p, ci, pi); ok {
+		if cp, ok := t.inline(&pm, ci, pi); ok {
 			up = append(up, cp)
 		}
 		return t.err == nil
@@ -658,9 +678,9 @@ func (t *gtr) user(parts span, ci int) bool {
 	return hasFR
 }
 
-// frContent: a single output/result/content string is used as is, else the whole response JSON.
-func frContent(b []byte, fr span) []byte {
-	resp := field(b, fr, "response")
+// frContent: a single output/result/content string is used as is, else the
+// whole response JSON. resp is the functionResponse's response member.
+func frContent(b []byte, resp span) []byte {
 	if !resp.ok() {
 		return []byte("{}")
 	}
@@ -683,12 +703,30 @@ func frContent(b []byte, fr span) []byte {
 	return appendQuoted(nil, b[resp.start:resp.end])
 }
 
-// inline converts inlineData / fileData parts. ok=false for parts that carry nothing.
-func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
+// The members of a user-side part the translator reads, fetched with one scan
+// (fields): the part kinds. inline reads the inlineData and fileData ones.
+var partKeys = [...]string{"functionResponse", "function_response", "text", "inlineData", "inline_data", "fileData", "file_data"}
+
+const (
+	kPartFR = iota
+	kPartFR2
+	kPartText
+	kPartInline
+	kPartInline2
+	kPartFile
+	kPartFile2
+	kPartN
+)
+
+// inline converts inlineData / fileData parts; pm holds the part's members
+// (partKeys). ok=false for parts that carry nothing.
+func (t *gtr) inline(pm *[kPartN]span, ci, pi int) (cpart, bool) {
 	b := t.b
-	if id := field2(b, p, "inlineData", "inline_data"); id.ok() {
-		mime := strings.ToLower(strValue(b, field2(b, id, "mimeType", "mime_type")))
-		data := field(b, id, "data")
+	if id := either(pm[:], kPartInline, kPartInline2); id.ok() {
+		var im [5]span
+		fields(b, id, im[:], "mimeType", "mime_type", "data", "displayName", "display_name")
+		mime := strings.ToLower(strValue(b, either(im[:], 0, 1)))
+		data := im[2]
 		if mime == "" || mime == "application/octet-stream" {
 			mime = sniffImageB64(interior(b, data), mime) // an image with no declared type is still an image
 		}
@@ -715,7 +753,7 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 			}
 		case t.o.attach != nil && t.o.attach.acceptsAttachment(mime):
 			if dec, err := base64.StdEncoding.DecodeString(strValue(b, data)); err == nil {
-				name := strValue(b, field2(b, id, "displayName", "display_name"))
+				name := strValue(b, either(im[:], 3, 4))
 				if text, ok := t.o.attach.attachmentText(mime, name, dec); ok {
 					return cpart{text: text}, true
 				}
@@ -723,8 +761,10 @@ func (t *gtr) inline(p span, ci, pi int) (cpart, bool) {
 		}
 		return t.unsupported(mime, ci, pi)
 	}
-	if fd := field2(b, p, "fileData", "file_data"); fd.ok() {
-		mime := strValue(b, field2(b, fd, "mimeType", "mime_type"))
+	if fd := either(pm[:], kPartFile, kPartFile2); fd.ok() {
+		var fm [2]span
+		fields(b, fd, fm[:], "mimeType", "mime_type")
+		mime := strValue(b, either(fm[:], 0, 1))
 		if mime == "" {
 			mime = "fileData"
 		}
@@ -1210,4 +1250,37 @@ func extractDataURLImages(text []byte) ([]byte, []cpart) {
 		return text, nil
 	}
 	return append(out, text[i:]...), imgs
+}
+
+// fields reads the members keys of the object at obj with one scan, as
+// absolute spans in out (len(out) == len(keys) <= 8). It gives what one
+// field(b, obj, key) call per key gives: the last occurrence of a key wins,
+// a missing key is an empty span, and when obj is not an object or is
+// malformed anywhere every key is empty, even the ones scanTop had already
+// found before it stopped.
+func fields(b []byte, obj span, out []span, keys ...string) {
+	for i := range out {
+		out[i] = span{}
+	}
+	if !obj.ok() || b[obj.start] != '{' {
+		return
+	}
+	var m [8]member
+	if !scanTop(b[obj.start:obj.end], m[:len(keys)], keys...) {
+		return
+	}
+	for i := range out {
+		if v := m[i].value; v.ok() {
+			out[i] = span{obj.start + v.start, obj.start + v.end}
+		}
+	}
+}
+
+// either is field2 over the spans fields returned: out[a] when key a is
+// present, else out[alt].
+func either(out []span, a, alt int) span {
+	if out[a].ok() {
+		return out[a]
+	}
+	return out[alt]
 }
