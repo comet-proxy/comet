@@ -1,0 +1,5 @@
+{"contents":[
+ {"role":"user","parts":[{"text":"weather in a and b?"}]},
+ {"role":"model","parts":[{"functionCall":{"name":"get","args":{"c":"a"}},"thoughtSignature":"SIG1"},{"functionCall":{"name":"get","args":{"c":"b"}}}]},
+ {"role":"user","parts":[{"functionResponse":{"name":"get","response":{"output":"sunny"}}},{"functionResponse":{"name":"get","response":{"t":1}}}]}
+]}
