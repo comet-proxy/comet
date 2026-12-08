@@ -9,7 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math/bits"
-	"sort"
+	"slices"
 	"strconv"
 )
 
@@ -419,11 +419,17 @@ func deleteMember(b []byte, m member) edit {
 }
 
 // applyEdits splices edits into b. Edits must not overlap. With no edits b is returned as is.
+// The edits are sorted by start in place. slices.SortFunc runs the same pdqsort
+// as sort.Slice did (both are generated from one template, with the same
+// comparisons and swaps), so edits with equal starts keep the order they had
+// before, without sort.Slice's allocation.
 func applyEdits(b []byte, edits []edit, dst []byte) []byte {
 	if len(edits) == 0 {
 		return b
 	}
-	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
+	if len(edits) > 1 {
+		slices.SortFunc(edits, func(x, y edit) int { return x.start - y.start })
+	}
 	n := len(b)
 	for _, e := range edits {
 		n += len(e.rep) - (e.end - e.start)
