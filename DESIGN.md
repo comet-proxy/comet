@@ -597,7 +597,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | 请求类型 | 入口与模型 | 实测 | 预算 |
 |---|---|---|---|
 | chat 文本 | `/chat/completions`，chat-m | 8% | 20% |
-| chat 带工具历史 | `/chat/completions`，gemini-x（走 14.10 的检查，历史合法） | 11% | 20% |
+| chat 带工具历史 | `/chat/completions`，gemini-x | 11% | 20% |
 | chat 图片 | `/chat/completions`，一张 600 KiB 的 data URL | 10% | 20% |
 | messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
 | responses（`function_call` 历史） | `/responses` | 8% | 20% |
