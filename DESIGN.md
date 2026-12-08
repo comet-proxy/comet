@@ -191,10 +191,12 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
 
 - 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
 - `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号放进请求的 context。之后的 `handleGenerate`、`handleGemini`、`/v1/models`、搜索都从 context 取账号（`client(ctx)`），`reqInfo.acct` 指向它。
+- `get` 的顺序：先用 `classifyToken` 查前缀，再在锁内查 map，只有没命中时才 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次 map 查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
 - 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
 - 上限 1024 个账号。满了再来新 token 时，淘汰最久没用的四分之一空闲账号（`inflight` 为 0 的，按 `lastUsed` 排序）；在途的账号不淘汰。
 - `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
 - 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
+- 没有处理的代价：`clientAccounts.get` 仍是一把全局互斥锁，所有请求在它上面串行；淘汰时 `evictLocked` 在这把锁内排序；`admit` 每个请求仍有两次分配。
 
 ### 4.2 每个账号的模型目录（`models.go`）
 
@@ -203,7 +205,9 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
 - 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。
 - 拉成功后每 10 分钟在后台刷新一次（失败后 30 秒再试），请求不等待，继续用旧目录。
 - 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
-- 目录保存端点位掩码（chat、responses、messages）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 排序去重，放进 `atomic.Pointer`，请求时直接写出）。Gemini 形状的列表在第一次用到时从它生成并缓存在同一个目录里（见 13.12）。
+- 目录保存端点位掩码（chat、responses、messages）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 稳定排序去重，请求时直接写出）。同一个 id 出现多次时取上游列表里的第一行（`sort.SliceStable`；以前是不稳定排序，取哪一行不确定）。Gemini 形状的列表在第一次用到时从它生成（见 13.12）。
+- 这些内容放在一个不可变的 `catData`（`body`、`masks`、`limits`、`gem`）里，`catalog` 只持有指向它的 `atomic.Pointer`。`internCatalog` 按渲染后响应体的 sha256 在一张弱指针表里查：已有账号用着同样的列表时直接共用那一份，后台刷新拿到相同字节时也继续用原来那份。表里只存 `weak.Pointer`，没有账号再指向的列表被回收后由 `runtime.AddCleanup` 删掉表项，所以被淘汰、丢弃或换了列表的账号不留下任何东西。同一个套餐的账号通常列表相同。
+- 实测（99.6 KB、40 个模型的列表，200 个账号）：每个账号的堆占用从 227 KB 降到约 0.9 KB（列表相同）；列表各不相同时为 124 KB。`TestCatalogHeapPerAccount` 断言列表相同时每个账号少于 16 KB。`BenchmarkCatalogLookup` 57 ns，0 allocs。
 - 目录已加载而其中没有请求的模型时，回 404，形状与各 SDK 的「模型不存在」一致（`writeModelNotFound`）。目录没加载时不拦，交给上游。
 
 ### 4.3 会话键
@@ -245,7 +249,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
   2. 并发与请求体预算检查；把请求体读进池化缓冲
   3. scanRequest：一遍顶层扫描，得到 model、stream、会话键、initiator、vision 和待改写的片段
   4. 模型名解析（用该账号的目录）；按端点位掩码校验协议
-  5. applyEdits：有改写才生成新缓冲，否则直接用原字节
+  5. 有改写时：能就地写就在原缓冲里写（editInPlace），否则 applyEdits 生成新缓冲；没有改写直接用原字节
   6. 目录已加载而其中没有该模型：回 404
   7. 用客户端的账号尝试：取凭据，构造请求头，发往上游，等响应头
        2xx：进入第 8 步
@@ -310,11 +314,16 @@ type spanEdit struct{ span; rep []byte }
 // 一遍扫描顶层对象，返回所关心的键的值片段。不分配，不解码字符串内容。
 func scanTop(buf []byte, keys ...string) (found [8]span, mask uint8, ok bool)
 
+// scanTop 加上：对 walk 选中的键（messages、input），在顶层扫描的同一遍里逐个元素读数组，
+// 记下第一个、最后一个元素和元素个数（arrEnds），结果与 arrayEnds 相同。
+func scanTopEnds(b []byte, out []member, ends []arrEnds, walk uint64, keys ...string) bool
+
 func skipWS(b []byte, i int) int
-func skipString(b []byte, i int) (int, bool)  // 用 bytes.IndexByte 找引号，大段 base64 很快
+func skipString(b []byte, i int) (int, bool)  // 先 8 字节一组找引号（最多 32 字节），找不到再交给 bytes.IndexByte，大段 base64 仍是 memchr 的速度
 func skipValue(b []byte, i int) (int, bool)
 
 func scanRequest(ep endpoint, buf []byte, ri *reqInfo) error
+func editInPlace(buf []byte, off int, edits []edit) (start int, ok bool) // inplace.go，见下
 func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为空时返回 buf 本身
 ```
 
@@ -325,7 +334,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 | 读 `model`、`stream` | 全部 | 顶层扫描 | 一遍 O(n) |
 | 模型名改写 | 全部 | 名字有变化才生成一条 edit | 一次拼接 |
 | 会话键 | 生成类 | 见 4.3 | 哈希最多 6KB |
-| `X-Initiator` | 生成类 | 见下 | 遍历消息数组的元素边界 |
+| `X-Initiator` | 生成类 | 见下 | 消息数组的首尾元素在顶层扫描时顺带记下（`scanTopEnds`）；最后一个元素的成员一遍读出（`fieldsOf`） |
 | vision 标记 | 生成类 | 标记扫描 `scanMarks` 找 `"image_url"`、`"input_image"`、`"type":"image"`（见 6.8） | 与另外两个预筛共用一遍，按引号走 |
 | `stop` 字符串改成列表 | chat | 顶层 `stop` 的值以引号开头时包一层方括号 | 一条 edit |
 | 去掉无 `tools` 时的 `tool_choice` | chat | 顶层有 `tool_choice` 而没有 `tools` 时删除该键 | 一条 edit |
@@ -342,6 +351,21 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 - 预筛：查 `"input_audio"`、`"audio_url"`、`"video_url"`、`"type":"file"`，与 vision 标记、附件标记在同一遍 `scanMarks` 里完成（6.8）。绝大多数请求不命中。
 - 命中才遍历 `messages[].content[]`，删除类型不是 `text` 或 `image_url` 的块；某条消息的内容因此变空时，放一个文本块 `[unsupported content omitted]`。
 - `COMET_STRIP_PARTS=0` 可关闭，关闭后由上游返回 400。
+
+**对话数组只读一遍**（2026-12-08）。原来 `scanRequest` 把 `messages` / `input` 走三遍：顶层扫描的 `skipValue` 跳过它，会话键与 initiator 再各调一次 `arrayEnds`。现在 `scanTopEnds` 在顶层扫描到这两个键时用 `walkArray` 逐个元素读，同时记下第一个、最后一个元素和个数（`arrEnds`），会话键和 initiator 都用这个结果；embeddings 的字符串 `input` 也直接用顶层扫描的结果，不再单独扫一次。凡是两种读法可能不一致的地方，退回原来的 `skipValue` 加 `arrayEnds`：逐元素读没有停在 `]`、某个元素嵌套到 256 层、某个标量元素里含 `"`、`[` 或 `{`。所以坏输入上的结果也与原来相同。initiator 读最后一个元素的 `role` 和 `type` / `content` 用一遍 `fieldsOf`，不再每个键扫一次。原来的实现留在 `scanref_test.go`，差分测试在 `scanends_test.go`、`skipstring_test.go`，模糊测试 `FuzzScanRequestEnds`、`FuzzSkipString`。
+
+`skipString` 在找下一个引号时先 8 字节一组地看，看满 32 字节（`swarHop`）还没有才调 `IndexByte`：转义多的字符串里引号很密，每个都进一次 `IndexByte` 太贵。`BenchmarkSkipString`：代码文本 3.78 → 4.66 GB/s，转义过的 JSON 0.41 → 0.85 GB/s，正文和 base64 不变。
+
+剩下的整遍：`scanTop`（带上面的逐元素读）一遍，然后是标记扫描一遍（6.8）。
+
+**就地改写**（`inplace.go`，2026-12-08）。原来有改写就把整个请求体拷进新缓冲（`applyEdits`）。每个 Claude Code 请求都要改模型名，Responses 请求要注入 `prompt_cache_key`，所以 5MB 的请求要多分配并拷贝 5MB。现在 `handleGenerate` 先试 `bodyBuf.editInPlace`：
+
+- 不比原片段长的改写写在片段开头，剩下的字节填空格。每条改写都替换完整的记号（一个值、一个连同逗号的成员，或在成员之间插入），空格落在 JSON 允许空白的位置，结果仍是合法且等价的 JSON。
+- 比原片段长的改写（插入 `prompt_cache_key` 成员，给字符串 `stop` 或 embeddings 的 `input` 加方括号）用 `readBody` 在每个请求体前面留出的 64 字节（`bodyHeadroom`，见 6.2）：最后一条变长的改写之前的字节往前挪，之后的字节不动。这些改写都在请求体开头附近，挪动的只是几十个字节。
+- 一组改写合计增长不超过 64 字节、合计填充不超过 256 字节（`maxInPlacePad`）时就地完成，否则仍用 `applyEdits` 拷贝。填充有上限，是为了 `stripChatParts` 删掉一大块内容时不把同样多的空格发给上游。
+- 效果：模型改名与 `prompt_cache_key` 注入不再拷贝，5MB 的 messages 请求处理时分配的字节从 10.6 MB 降到 5.3 MB（`BenchmarkRenameEdit`）。
+- **行为变化**：发往上游的请求体在改过名的模型值、删掉的 `tool_choice` 等位置后面多了空格，例如 `"claude-sonnet-4.5"             ,`。按 JSON 解析与客户端发来的等价，但不再逐字节相同；失败请求抽样（14.9）存下的就是这份带空格的请求体。
+- 改写成功后 `edits` 按位置排好序，每条的 `rep` 指向实际写下的字节（含空格），描述的正是新请求体，所以 6.8 的 `marksInEdits` 不用改，仍然精确。
 
 **模型名解析**（`modelid.go`）：
 
@@ -440,19 +464,33 @@ type streamState struct {
 2. **总量预算**：`COMET_BODY_BUDGET`，默认 128MiB。读请求体前按 `Content-Length` 申请额度，申请不到则等待最多 5 秒，然后回 503。没有 `Content-Length` 的请求（分块上传）先申请 16 KiB，缓冲区每次扩容时再补申请增量，读完后归还差额；以前是一次申请单个上限，8 个卡住的分块上传就能占满默认预算。读请求体时有 30 秒无进展超时（每读到数据就顺延），慢但在动的上传不受影响。Gemini 入口要多留一份翻译后的副本：有 `Content-Length` 时在读请求体之前一起申请，避免持有一份额度再等另一份。`fileData` 下载的内容也计入预算。这是防止少量大图请求把小内存机器撑爆的唯一手段。
 3. **尽早释放**：请求体缓冲用引用计数。处理函数持有一个引用，直到确定不再重试（收到 2xx 响应头）；每次尝试的 body reader 持有一个引用，直到 Transport 调它的 `Close`。计数归零就归还缓冲和额度。这样一条持续几分钟的流不会一直占着它的请求体。
 
+额度始终跟着实际要发出的那份请求体走：
+
+- 主路径上改写需要拷贝时（5.3 的就地改写做不到时），`bodyBuf.replace` 立即归还原来的缓冲，额度调整为新请求体的长度。此时还没有任何 reader，旧字节也不再被引用。
+- 就地改写让请求体在前面变长时（`extendFront`），多出的字节（最多 64）不等待地记入预算。
+- 重试前生成的新请求体（`stripEncryptedReasoning` 剥离旧 reasoning、`cleanImages` 清洗图片）用 `bodyBuf.swap`：新建一个 `bodyBuf` 持有新字节，不等待地按其长度记入同一预算，并放掉处理函数对旧 `bodyBuf` 的引用。旧的那份连同它的缓冲和额度一直活到之前各次尝试的 reader 都 `Close` 为止，因为 HTTP/2 可能在请求体发完之前就回了响应，Transport 还在读它。以前重试时直接改 `bb.b`，额度仍按原请求体计，新字节的大小不进预算。
+- 搜索循环每一轮的请求体（`search.go` 的 `newBodyBuf`）仍不计入预算。
+
 ```go
 type bodyBuf struct {
-    b    []byte
-    refs atomic.Int32
-    cost int64 // 占用的预算额度
+    b     []byte // 请求体；可能从缓冲中间开始
+    whole []byte // readBody 读进来的整个缓冲（前 room 字节是空位）；没有时为 nil
+    room  int    // b == whole[room:room+len(b)]
+    bufs  [][]byte // 要归还池的整块缓冲（按整块的容量找分级）
+    refs  atomic.Int32
+    cost  int64 // 占用的预算额度
 }
 func (s *server) readBody(r *http.Request) (*bodyBuf, error)
 func (b *bodyBuf) retain()
 func (b *bodyBuf) release()                 // 归零时归还池与预算
 func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
+func (b *bodyBuf) replace(out []byte)       // 换成 out，立即归还原缓冲，额度改为 len(out)
+func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb，旧的等 reader 关完再释放
 ```
 
-缓冲池按大小分级：16KB、64KB、256KB、1MB 各一个 `sync.Pool`。大于 1MB 的直接分配，用完不入池，避免池里长期滞留大块内存。
+`readBody` 把请求体读到缓冲的第 64 字节处（`bodyHeadroom`），前面留给就地改写（5.3）。预算只按请求体本身的字节计，不计这 64 字节。
+
+缓冲池按大小分级：16KB、64KB、256KB、1MB 各一个 `sync.Pool`。大于 1MB 的直接分配，用完不入池，避免池里长期滞留大块内存。因为多了 64 字节的空位，比某一级小不到 64 字节的请求体现在要用上一级的缓冲，1MiB−64 到 1MiB 之间的请求体不再入池。
 
 ### 6.3 上游 Transport
 
@@ -492,25 +530,37 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 ### 6.6 热路径上不分配的地方
 
-- 取账号：在请求头里找 GitHub token，查一次 `clientAccounts` 的 map。
+- 取账号：在请求头里找 GitHub token（候选凭据在栈上的定长数组里），查一次 `clientAccounts` 的 map；只有新 token 才建账号（4.1）。查模型目录是一次 map 查找（`BenchmarkCatalogLookup`，0 allocs）。
 - 扫描：`scanTop` 返回定长数组，不建 map。
+- 改写：放得下时在原缓冲里就地写，不拷贝请求体（5.3）。
+- 计数：`estimateGeminiTokens` 不随键的个数分配（13.12）。
 - 请求头：上游请求的 `http.Header` 预先按容量分配；静态头的值是常量切片，直接赋值而不调用 `Set`。
 - 访问日志：手写 logfmt，追加到池化的 `[]byte`，一次 `Write`。不用 `log/slog`，因为它每条记录都有分配。
 - 请求 id：`crypto/rand` 读 16 字节，手写十六进制编码到栈上数组。
 
 ### 6.7 基准测试（`bench_test.go`）
 
-| 基准 | 断言目标 |
-|---|---|
-| `BenchmarkScanRequest`，分 1KB、100KB、5MB（含 base64 图片）三档 | 0 allocs/op；5MB 档以 GB/s 计 |
-| `BenchmarkApplyEdits` | 1 alloc/op（目标缓冲来自池时为 0） |
-| `BenchmarkNormalizeClaudeID` | 0 allocs/op |
-| `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op |
-| `BenchmarkRelaySSE`（内存管道，每块 200 字节） | 每块 0 allocs |
-| `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 |
-| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 |
-| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 |
-| `BenchmarkMarkerGates`，分 `old`（原来的三个预筛，留在 `markers_test.go` 里）与 `new`（`scanMarks` 一遍） | `new` 在真实形状的请求体上快 4 到 50 倍（见 6.8） |
+本节和本文其它地方标了「2026-12-08 实测」或写成「改前 → 改后」的数字，测量条件都是：Go 1.27，linux/arm64，`GOMAXPROCS=4`，共享机器（有噪声，两次相差超过约 10% 的给出范围）。「改前」指 d845980。
+
+| 基准 | 断言目标 | 2026-12-08 实测 |
+|---|---|---|
+| `BenchmarkScanRequest`，分 1KB、100KB、5MB（含 base64 图片）三档 | 0 allocs/op；5MB 档以 GB/s 计 | 1KB 2.13 → 1.23 µs；100KB 12.1 → 4.6 µs；5MB 540 → 177–183 µs（约 29 GB/s，请求体几乎全是一个长字符串，是最好情况）；实测 1 alloc/op（24 B，与请求体大小无关），没有达到 0 |
+| `BenchmarkApplyEdits` | 1 alloc/op（目标缓冲来自池时为 0） | |
+| `BenchmarkNormalizeClaudeID` | 0 allocs/op | |
+| `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op | 635 ns / 104 B / 3 allocs → 198 ns / 0 B / 0 allocs |
+| `BenchmarkCatalogLookup`（`catalog_mem_test.go`，查账号目录） | 记录 allocs/op | 57 ns，0 allocs |
+| `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.04 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.5 µs，7 allocs / 432 B，见下 |
+| `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
+| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s） |
+| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，这四种都从分配 10.6 MB 降到 5.3 MB；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs |
+| `BenchmarkRenameEdit`（`inplace_bench_test.go`，5MB 的 Claude Code 形状 messages 请求，带日期的模型名要改名、短名不用改） | 两者之差是改写的成本 | 改名的请求处理时分配 10.6 MB → 5.3 MB，与不改名的相同 |
+| `BenchmarkSkipString`（`skipstring_test.go`，按文本类型） | 记录 GB/s | 代码 3.78 → 4.66 GB/s；转义过的 JSON 0.41 → 0.85 GB/s；正文、base64 不变 |
+| `BenchmarkEstimateGeminiTokens`（`count_bench_test.go`） | 记录 allocs/op | 100 µs / 1401 allocs → 59–67 µs / 0 allocs |
+| `BenchmarkMarkerGates`，分 `old`（原来的三个预筛，留在 `markers_test.go` 里）与 `new`（`scanMarks` 一遍） | `new` 在真实形状的请求体上快 4 到 50 倍（见 6.8） | |
+
+图片与附件的基准（`BenchmarkFitImagesMessages50`、`BenchmarkConvertAttachmentsRepeatedDocx`、`BenchmarkAttachmentTextRepeatedDocx`）见 14.6、14.7，Gemini 的见 13.13。
+
+`BenchmarkRelaySSE` 的 responses 档每块 7 次分配都在 `idPinner.fixLine` 里：`strValue` 把事件 `type` 转成 `string`（1 次），`quoteJSON` 经 `json.Marshal` 编码要写回的 id（3 次），`applyEdits` 以 nil 为目标生成新的 JSON（2 次），`spliceLine` 拼回 SSE 行（1 次）。只有开着 `COMET_PIN_ITEM_IDS`（默认开）的 Responses 流才走这条路径，5.4 已说明它不是零拷贝。测试用的 `ResponseWriter` 实现了 `SetWriteDeadline`，与 `net/http` 的一样；不实现时 `ResponseController` 每次都返回一个新包装的 `ErrNotSupported`，会多出每块 2 次分配。真实 socket 上设写期限的成本不在这个数字里。
 
 另有 `scripts/soak.sh`：对假上游开 200 条慢速流持续 5 分钟，读 `/stats` 里的内存数字，超过 60MB 则失败。CI 里不跑它，发版前手动跑。
 
@@ -590,7 +640,9 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 已知的代价：成本现在取决于引号（和 `p`）的密度，每个候选位置约 7 到 15 ns（主要是分支预测失败和重新进入 `IndexByte`）。全是引号的 5MB 请求体（`"","",…`）25 ms，与原来的 26 ms 持平。附件那一遍在 `p` 多于每 16 个字节一个时（正文、代码、base64 都到不了这个密度）改回三次 `bytes.Contains`，从放弃的那个 `p` 往前 32 字节处接着找，结果仍然精确：`pxpx…` 的请求体 0.7 ms（原来 1.9 ms），`BenchmarkAttachmentGate5MB` 的 `lorem ipsum`（每 12 个字节一个 `p`，没有 `a` 和 `w`）回到原来的水平。密度略低于 1/16 而又不含 `a`、`w` 的文本是剩下的最坏情形，约 3 ms 对原来的 0.7 ms。真实正文上附件那一遍是 1.4 到 2.2 ms，原来约 10 ms。都是线性的，没有退化成平方的输入。
 
-剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 仍要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。这是这次量出来的现状，没有在本次改动里处理；方向是把标记核对并进 `skipString` 已经在做的那一遍引号遍历。
+剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 当时要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。同日稍后的改动（5.3 的「对话数组只读一遍」与 `skipString` 的 8 字节查找）把它降到 4.8–5.1 ms（`BenchmarkScanRequestReal`，见 6.7）。现在每个请求剩两遍整遍：`scanTop`（顺带逐元素读对话数组），然后是标记扫描。把标记核对并进 `skipString` 的那一遍引号遍历、从而合成一遍，没有做。
+
+上表「整个 `ServeHTTP`」一列是标记扫描那次改动时量的；同日后续改动之后的数字见 6.7 的 `BenchmarkServeReal`。
 
 **运行时检查（`TestBodyAllocBudget`）**。对每种有代表性的请求，用约 600 KiB 的请求体直接调真实的 `ServeHTTP`（假上游读请求体但不保留），用 `runtime.MemStats.TotalAlloc` 量出处理一个请求时整个进程分配的字节数，测量期间关掉 GC（见下文），取 9 次里的最小值，再与请求体大小相比。请求体小于 1MB，读入缓冲和改写缓冲都来自池，剩下的是与请求体大小无关的固定开销。只要有人对请求体做了 `json.Unmarshal`、整体拷贝，或者按消息数分配，这个比例就会到 100% 以上或明显上升。
 
@@ -602,10 +654,10 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
 | responses（`function_call` 历史） | `/responses` | 8% | 20% |
 | Gemini 文本 | `generateContent` | 24% | 40% |
-| Gemini 带工具历史 | `generateContent` | 51% | 75% |
+| Gemini 带工具历史 | `generateContent` | 48%（13.5 的单次下降之前 51%） | 75% |
 | Gemini 图片 | `generateContent`，一张 600 KiB 的 `inlineData` | 10% | 20% |
 
-透传的几种约 50 KB，是 `net/http` 与转发的固定开销。Gemini 的两种历史类请求明显更高：翻译器为每条消息和每个工具结果建中间结构，工具结果的文本还被拷贝了一次，分配随历史长度增长。这是这次量出来的现状，预算按现状留了余量；要压下来得改翻译器，不在本次范围内。
+透传的几种约 50 KB，是 `net/http` 与转发的固定开销。Gemini 的两种历史类请求明显更高：翻译器为每条消息和每个工具结果建中间结构，分配随历史长度增长。工具结果与调用参数原来先转义进一个中间缓冲再拷进输出，2026-12-08 起在序列化时直接转义写入（13.5），带工具历史的一项因此从 51% 降到 48%；其余的中间结构还在，预算没有改。
 
 `TestBodyAllocBudgetCatchesDecode` 反过来验证守卫本身有效：给同一个 chat 请求加一个不支持的内容块，让它走 `stripChatParts` 的解码路径，分配量必须超过请求体大小，并且至少是干净请求的 4 倍。
 
@@ -742,6 +794,7 @@ comet/
   headers.go              # 上游请求头
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
+  inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位），见 5.3
   markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍，见 6.8
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
@@ -751,7 +804,7 @@ comet/
   ghuser.go               # /copilot_internal/user 透传
   account.go              # account、凭据交换与刷新、githubClient
   clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
-  models.go               # 单个账号的模型目录与 /v1/models
+  models.go               # 单个账号的模型目录与 /v1/models；相同的列表在账号间共用一份，见 4.2
   count.go                # count_tokens 本地估算
   stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
   bufpool.go              # 分级缓冲池、bodyBuf、预算
@@ -779,6 +832,7 @@ comet/
 - 遍历请求体里的字符串值（`system`、消息文本、工具声明、工具调用参数），不计 JSON 结构字符。
 - ASCII 文本按每 4 字节一个 token，非 ASCII 按每个字符一个 token；每条消息加 4；每张图片按固定值。
 - 返回 `{"input_tokens": N}`。README 里写明这是估算值，用途是让 Claude Code 的上下文管理能工作。
+- 读请求体失败时，两个计数入口（`handleCount`、`handleGeminiCount`）与生成类入口一样回应（`writeReadError`）：超过单个上限回 413，申请不到预算额度回 503 并带 `Retry-After: 5`，其余回 400。以前一律回 400。
 
 ### 9.3 测试策略
 
@@ -796,7 +850,7 @@ comet/
 |---|---|
 | 凭据 | OAuth 走交换；PAT 不走交换且用 `userInfo` 的 `endpoints.api`；交换 404 回客户端 401；并发请求只交换一次；到期前刷新；纯文本错误体不被当成 JSON 错误 |
 | 请求头 | 两种凭据都带 CLI 身份；三个 id 同值；客户端发的值优先；客户端凭据头不转发；白名单之外的头不转发 |
-| 请求体 | 模型改名后其余字节逐字不变；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
+| 请求体 | 模型改名后其余字节逐字不变（就地改名时新值后面补空格，补足原片段长度，见 5.3）；就地改写的结果等于把短于片段的 `rep` 补空格后再 `applyEdits` 的结果，拒绝时缓冲不变（`inplace_test.go`）；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
 | 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404 |
@@ -1117,6 +1171,7 @@ type gemResult struct {
     initiator string
     vision    bool
     sess      uint64
+    maxOut    int64  // 写进译文的输出上限（max_tokens 或 max_completion_tokens），没有时为 0
 }
 type gemError struct{ status int; msg string }
 
@@ -1132,6 +1187,15 @@ func translateGemini(in, dst []byte, o gemOpts) (out []byte, res gemResult, err 
   - `inlineData.data` 的 base64 原样拷贝进 data URL。片段里含反斜杠时才走解码的慢路径。
   - `thoughtSignature` 原样拷贝。
 - 只有小而结构化的部分才解码：`generationConfig`、`toolConfig`、`tools`（见 13.7）、`functionCall` 的 `name` 与 `id`。
+
+**`contents` 的单次下降**（2026-12-08）。每个 content 元素只读一遍：进入 parts、`functionCall`、`functionResponse` 及其 `response` 对象、`inlineData`，按 part 记下各键的片段（`partRec`），读完一个元素再翻译。所以「同名键取最后一个」「对象有语法错误时一个键都没有」「数组在坏元素之前的元素照常处理」都不变。正确性的依据：`contents` 已被顶层 `skipValue` 接受，其内部的容器若能解析，其结尾与 `skipValue` 给出的相同；唯一的例外是含 `{`、`[` 或 `"` 的裸记号（如 `t{`、`1"`），`skipValue` 在单独读它时当作标量，在跳过外层容器时却会计入其中的括号或引号。遇到这种记号时该元素改用原来的 `fields` / `forEachElem` / `eachMember` 重读（`readContentSkipping`，只有坏输入才会这样）。`fields`（按键取多个片段）建在 `jsonscan.go` 的 `fieldsOf` 上，一个对象只扫一遍。
+
+- 工具结果的 `response`（不是单键字符串时）与调用的 `args` 不再先转义进中间缓冲，而在序列化时直接转义写入（`cmsg.rawText`、`ccall.args`）。
+- `extractDataURLImages`（14.8）在原始 JSON 不含小于 0x20 的字节时直接在原始字节上找（`hasCtl`），结果与在转义后的文本上找相同，否则先转义。`COMET_TOOL_RESULT_IMAGES=0`（`keepToolURLs`）时整个查找不再运行，以前会照跑一遍再丢掉结果。
+- 调用 id 与函数名由构造保证只含 `[A-Za-z0-9_-]`，直接写成 JSON 字符串（`appendID`），不再经过 `json.Marshal`。
+- 会话键只读 `contents` 的第一个元素（13.11）。
+- 输出上限由翻译器在写 `max_tokens` / `max_completion_tokens` 时记进 `gemResult.maxOut`，`handleGemini` 用它填访问日志的 `max_out`，不再对译文再做一次顶层扫描（原来的 `maxOutOf` 只留在测试里作参照，`TestGeminiMaxOutMatchesScan` 比对两者）。
+- 等价性由 `testdata/gemini_golden` 的黄金输出（测试用到的全部请求体、手写变体与随机变异，四组选项，5768 条记录，约 1.6 MB）和 `TestWalkersMatchSkippingPrimitives` 保证。
 
 `jsonscan.go` 新增三个原语：
 
@@ -1221,7 +1285,7 @@ func appendUnquoted(dst, lit []byte) ([]byte, bool)                   // JSON �
   - 声明里的 `response`（输出 schema）丢弃。
   - schema 清洗见 13.7。
 - **内置工具**（`googleSearch`、`googleSearchRetrieval`、`codeExecution`、`urlContext`、`computerUse`、`fileSearch`、`googleMaps`）：
-  - 请求里只有内置工具、没有任何函数声明：400 `INVALID_ARGUMENT`，`tool "googleSearch" is not available via Copilot`。这种请求的全部目的就是那个内置工具，丢掉后模型会凭空作答。
+  - 请求里只有内置工具、没有任何函数声明：400 `INVALID_ARGUMENT`，`tool "googleSearch" is not available via Copilot`。这种请求的全部目的就是那个内置工具，丢掉后模型会凭空作答。报错里写哪个工具是确定的：第一个含内置工具的 tool 对象里，按名字字母序最前的那个。以前取决于 map 的遍历顺序，同一个请求两次可能报不同的名字；译文本身从来不受这个顺序影响（两种拼写归一成同一个键）。
   - 与函数声明并存：丢弃内置工具，agent 请求照常工作。
 - **函数名清洗**（`sanitizeToolName`）。内部 Gemini 代理 `toolname.go` 的教训，推广到 OpenAI 的名字规则 `[A-Za-z0-9_-]{1,64}`：
   - 规则之外的字符换成 `_`；数字开头的前面加 `_`；超过 64 字节截断；清洗后重名的追加 `_2`、`_3`。
@@ -1606,7 +1670,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 **模型列表**（`serveGeminiModels`）：
 
-- 惰性渲染。请求到来时比较该账号目录的 `rendered` 指针；变了才从目录的原始行重新生成 Gemini 形状的列表和按 id 的索引，存进同一个目录的 `atomic.Pointer`（`catalog.gem`）。没有 Gemini 客户端时不产生任何工作。
+- 惰性渲染，每个不同的列表只生成一次。Gemini 形状的列表和按 id 的索引存在共享的 `catData.gem` 里（见 4.2），用同一份列表的所有账号共用它；列表变了，账号指向新的 `catData`，自然重新生成。并发的第一次请求用 `CompareAndSwap` 决定留哪一份。按 id 的每一行是整份列表的子切片，不另存副本。没有 Gemini 客户端时不产生任何工作。
 - 只列出位掩码含 `bitChat` 的模型，因为只有它们能经本层使用。
 - 每行：
 
@@ -1628,7 +1692,8 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
   - `inlineData.data` 每个按 258 计（Gemini 单张图片的最低计数）。
   - 每个 content 加 4。
 - 请求体是 `{"contents":[...]}` 或 `{"generateContentRequest":{...}}` 两种形状都直接遍历。
-- 返回 `{"totalTokens":N}`。
+- 遍历时记下的上一个键是请求体的子切片，不转成 `string`，所以不随键的个数分配：`BenchmarkEstimateGeminiTokens` 从 100 µs / 1401 allocs 降到 59–67 µs / 0 allocs。
+- 返回 `{"totalTokens":N}`。读请求体失败时的状态码与 `countTokens` 以外的入口相同，见 9.2。
 
 ### 13.13 性能与内存
 
@@ -1638,7 +1703,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 | 项目 | 数字 |
 |---|---|
-| 遍历 | 大字段靠 `skipString` 的 `bytes.IndexByte` 跳过，嵌套四层就是四遍 memchr 加一次拷贝 |
+| 遍历 | 顶层 `scanTop` 跳过 `contents` 一遍，翻译时单次下降再读一遍（13.5），不再每层各扫一次；大字段靠 `skipString` 跳过，原样拷贝一次 |
 | 输出缓冲 | `getBuf(len(in) + len(in)/8 + 4096)`，不够时追加增长 |
 | 输出上限 | `2 × COMET_MAX_BODY`，超过回 413。最坏情况是全是需要转义的 `args`，输出接近输入的两倍 |
 | 峰值占用 | 翻译期间输入加输出两份，都记在 `COMET_BODY_BUDGET` 里；翻译结束立即归还输入 |
@@ -1650,18 +1715,21 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 | 项目 | 数字 |
 |---|---|
 | 每条 Gemini 流的额外内存 | 约 20KB：16KB 输出缓冲、半行缓冲、状态结构、工具调用累加器 |
-| 文本 delta | 零分配 |
+| 文本 delta | 零分配；每个 choice / delta / 工具调用对象只扫一遍（`fields`） |
+| 跨块的半行 | 留在 `gemStream.line` 里，不另分配（原来每次拷一份）；黄金输出 `testdata/gemini_golden/stream.txt` |
 | 写出 | 每次上游读取一次写出和一次 flush，与透传相同 |
 | 非流式 | 响应体读入一个池化缓冲，上限 `COMET_MAX_BODY` |
 
 **新增基准**（`bench_test.go`）：
 
-| 基准 | 断言目标 |
-|---|---|
-| `BenchmarkGeminiTranslate`，分 1KB、100KB、5MB（含 base64 图片）三档，不带工具 | 目标缓冲来自池时 0 allocs/op；5MB 档以 GB/s 计 |
-| `BenchmarkGeminiTranslateTools`（30 个函数声明） | 记录 allocs/op 作为基线 |
-| `BenchmarkGeminiStreamText`（每块 200 字节的文本 delta） | 每事件 0 allocs |
-| `BenchmarkRelaySSE`（既有） | 改接口后仍为每块 0 allocs |
+| 基准 | 断言目标 | 2026-12-08 实测（条件见 6.7） |
+|---|---|---|
+| `BenchmarkGeminiTranslate`，分 1KB、100KB、5MB（含 base64 图片）三档，不带工具 | 目标缓冲来自池时 0 allocs/op；5MB 档以 GB/s 计 | 1KB 9.99 → 8.4–8.9 µs（2136 B / 26 allocs → 4297 B / 28 allocs：每个请求多一个存 part 记录的临时切片）；100KB 58.0 → 27 µs；5MB 2.84 → 1.22–1.30 ms（约 4.2 GB/s，请求体几乎全是一张图片，是最好情况） |
+| `BenchmarkGeminiTranslateTools`（30 个函数声明） | 记录 allocs/op 作为基线 | 仓库里没有这个基准 |
+| `BenchmarkGeminiTranslateToolJSON`（`gemini_perf_test.go`，1MB，工具结果是多键 JSON 对象） | 记录 allocs/op 作为基线 | 11.9 ms / 4.35 MB / 16.5k allocs → 6.0–6.1 ms / 0.82 MB / 6.3k allocs |
+| `BenchmarkGeminiStreamText`（每块 200 字节的文本 delta） | 每事件 0 allocs | 1.09 → 0.67–0.71 µs，0 allocs |
+| `BenchmarkGeminiStreamSplit`（`gemini_perf_test.go`，事件跨两次上游读取） | 每事件 0 allocs | 1.21 µs / 1 alloc → 0.69 µs / 0 allocs |
+| `BenchmarkRelaySSE` | 改接口后透传仍为每块 0 allocs | 见 6.7 |
 
 ### 13.14 配置、日志、指标
 
@@ -1792,7 +1860,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
    - `proxy.go` 切出 `dispatch`。
    - `relay` 改用 `streamFilter`，`idPinner.flush` 加参数。
    - `streamState.ping`、`bodyBuf.replace`、`budget.resize`。
-   - 现有测试与基准全部通过，`BenchmarkRelaySSE` 仍为零分配。单独提交。
+   - 现有测试与基准全部通过，单独提交。（原计划在这里核对 `BenchmarkRelaySSE` 仍为零分配，但这个基准当时并不存在，2026-12-08 才补上，见 6.7。）
 2. **`jsonscan.go` 的新原语**：`eachMember`、`field2`、`appendQuoted`、`appendUnquoted`，带与 `encoding/json` 比对的模糊测试。
 3. **`gemini_schema.go`**：`onode` 的解析与输出，然后 A 层，然后 B 层，各带测试。
 4. **`gemini_req.go`**，按这个顺序：
@@ -1890,6 +1958,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - **chat 和 messages 的处理时机**：在 `scanRequest` 之前改写请求体（`bb.replace`），所以 model 等字段的 span 都基于新的请求体计算，不会和 `stripChatParts` 的整段改写冲突。
 - **门控**：请求体里不含 `wordprocessingml`、`.docx"`、`application/octet-stream`、`application/zip` 中任何一个时直接跳过。5 MB 的请求体扫一遍约 0.7 ms，零分配；端到端基准没有变化。
 - **data URL**：判断 MIME 前先把开头的 `\/` 还原成 `/`，因为有的 JSON 编码器会转义斜杠。
+- **转换结果缓存**（`convCache`，2026-12-08）：附件留在对话里，之后每一轮都会再发一次同一个文件。转换器对一个文件的结果按 sha256 缓存，16 MiB，先进先出，单项超过 4 MiB 不缓存。chat 和 messages 用请求体里原样的 base64 字符串（加上写法——裸 base64 还是 data URL——和 MIME）作键，命中时连反转义和解码都省掉；Gemini 和下载来的文件用解码后的字节作键，同一个文件以不同写法到来时各占一项。只缓存由文件字节决定的失败（`docxStableErr`）。计数和失败日志仍是每个请求一次，转出的文字逐字节相同。`BenchmarkConvertAttachmentsRepeatedDocx` 从 16 ms / 5.56 MB / 92,160 allocs 降到 0.17–0.24 ms / 616 KB / 18 allocs；`BenchmarkAttachmentTextRepeatedDocx` 从 15.6 ms 降到 0.05 ms。
 - **实测**：gpt-4.1 走 chat 的 `file` part、claude-haiku-4.5 走 messages 的 `document`，都正确读出了内容。关掉转换时，Copilot 对 messages 入口的 docx 返回 400 `media_type must be application/pdf`。
 
 ### 14.7 图片（images.go）
@@ -1905,9 +1974,10 @@ Copilot 实测的限制（2026-12）：
 | Claude 图片一边超过 8000 px | 400，messages 和 chat 入口都一样；GPT、Gemini 接受 |
 | 截断的 PNG | 所有入口 400：`Could not process image`、`could not parse image`、`invalid request body`、`Bad Request` |
 
-- **找图**：只在 `messages` 和 `input` 里递归找，所以工具结果里的截图也算；system 不碰。识别三种块：chat 的 `image_url`（data URL）、messages 的 `image`（base64 source）、responses 的 `input_image`。按出现顺序就是从旧到新。
-- **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸只解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB。50 张截图的请求检查一遍约 1.3 ms，不带图的请求不多扫描：图片标记来自请求的那一遍标记扫描（6.8）。
-- **缩图**：DecodeConfig 先查像素数（上限 5000 万，防解码炸弹），铺白底，按面积平均缩小，JPEG 质量 85。结果按 sha256 缓存（64 MiB），同一张图每轮得到同样的字节。全局最多 2 个请求同时解码，每个请求 3 个 worker。
+- **找图**：只在 `messages` 和 `input` 里递归找，所以工具结果里的截图也算；system 不碰。识别三种块：chat 的 `image_url`（data URL）、messages 的 `image`（base64 source）、responses 的 `input_image`。按出现顺序就是从旧到新。找图是一遍解析（`imgWalk`）：每个值只解析一次，对象的成员读一遍，同时得到「是不是图片块」和 `imageBlock` 要的成员。遇到格式错误或含 `"`、`{`、`[` 的标量时退回原来的遍历（`walkImages`），所以结果与原来相同。
+- **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸时，PNG 和 GIF 在前 4096 个字符全是 base64 字母时只解开头 32 个字符（`sideHeader`，零分配），结果与原来逐字节相同；其余情况仍解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB（`sideDecode`）。JPEG 还没有做到不解码就读尺寸。50 张截图的请求检查一遍从 1.18 ms / 386 KB / 359 allocs 降到 0.29 ms / 19 KB / 160 allocs（`BenchmarkFitImagesMessages50`）。不带图的请求不多扫描：图片标记来自请求的那一遍标记扫描（6.8）。
+- **缩图**：DecodeConfig 先查像素数（上限 5000 万，防解码炸弹），铺白底，按面积平均缩小，JPEG 质量 85。结果按 sha256 缓存（64 MiB），同一张图每轮得到同样的字节。全局最多 2 个请求同时解码（`imgSem`），每个请求 3 个 worker。`imgSem` 在第一张两级缓存（本进程、实例间共享）都没命中、要真正解码的图片处才占用（`imgSlot`），一直占到请求结束；不需要处理或全部命中缓存的请求不再排在正在缩大图的请求后面。等待 `imgSem` 时请求的 context 结束，整个请求不做任何改动，缩图和裁图的计数在最后才加，所以放弃等待的请求不计数。
+- **缩图、裁图后仍拷贝**：`fitImagesIf` 把缩小的图或换成文字块的旧图写回请求体时仍用 `applyEdits` 生成一份新请求体，不走 5.3 的就地改写。
 - **裁图**：算出需要裁几张，再向上取整到 5 的倍数，从最早的开始换成对应协议的文字块（responses 用 `input_text`）。
 - **清洗**：只在 dispatch 收到 400、请求体里有图片时做一次。解不开的换成文字说明，JPEG 去掉 APP2 `ICC_PROFILE` 段。什么都没改就原样返回 400，不重试。
 - **实测**：8.7 MB 的大图在 chat（gpt-4.1、claude-haiku-4.5）、messages、Gemini 入口原来分别是 413 或 400，开启后都是 200；9000 px 宽的图在 messages 和 Claude 的 chat 上原来是 400，现在是 200；截断的 PNG 在四个入口都是清洗后重发成功。
@@ -1933,7 +2003,7 @@ Copilot 实测的限制（2026-12）：
 
 - **访问日志补字段**：`finish`（结束原因）、`max_out`（请求设定的输出上限）、`cached_tok`、`reason_tok`。`finish` 加 `max_out` 用来判断回答是否写满上限被截断；`truncated_outputs` 计数器统计这类请求。
   - 不改转发热路径，仍然只看已有的 2 KiB 尾窗口（`readTail`）。实测 Copilot 输出的 JSON 键按字母序排列，所以 Responses 的事件 `type`（`response.incomplete`）、顶层 `status` 和 `usage` 都在末尾，回答再长也在窗口里。chat 取最后一个非 null 的 `finish_reason`，messages 取 `stop_reason`。
-  - `max_out` 来自请求的 `max_tokens`、`max_completion_tokens` 或 `max_output_tokens`，在 `scanRequest` 那一遍顶层扫描里顺带读出；Gemini 读翻译后的 chat 请求。
+  - `max_out` 来自请求的 `max_tokens`、`max_completion_tokens` 或 `max_output_tokens`，在 `scanRequest` 那一遍顶层扫描里顺带读出；Gemini 用翻译器写进译文的值（`gemResult.maxOut`，见 13.5），不再扫描译文。
   - Responses 的 `incomplete` 也可能是内容过滤导致的，原因字段 `incomplete_details` 在对象开头、窗口之外，所以计数器把它一并算作截断。
   - 内部代理的按模型首字时间分布没有移植：comet 的 `ttfb_ms` 本来就是上游响应头的真实时间，不受提前提交影响，从日志统计即可。
 - **失败请求抽样（capture.go，`COMET_CAPTURE_DIR`，默认关）**：
