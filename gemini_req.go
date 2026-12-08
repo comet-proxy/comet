@@ -334,7 +334,7 @@ func (c *cmsg) appendJSON(out []byte) []byte {
 	case "system", "tool":
 		if c.role == "tool" {
 			out = append(out, `,"tool_call_id":`...)
-			out = append(out, quoteJSON(c.toolID)...)
+			out = appendID(out, c.toolID)
 		}
 		out = append(out, `,"content":"`...)
 		for _, t := range c.text {
@@ -383,9 +383,9 @@ func (c *cmsg) appendJSON(out []byte) []byte {
 					out = append(out, ',')
 				}
 				out = append(out, `{"id":`...)
-				out = append(out, quoteJSON(k.id)...)
+				out = appendID(out, k.id)
 				out = append(out, `,"type":"function","function":{"name":`...)
-				out = append(out, quoteJSON(k.name)...)
+				out = appendID(out, k.name)
 				out = append(out, `,"arguments":"`...)
 				out = append(out, k.args...)
 				out = append(out, `"}}`...)
@@ -1283,4 +1283,21 @@ func either(out []span, a, alt int) span {
 		return out[a]
 	}
 	return out[alt]
+}
+
+// appendID appends a call id or an upstream function name as a JSON string.
+// Both are made of [A-Za-z0-9_-] by construction (normCallID, the synthetic
+// call_<name>_<n>, sanitizeToolName), which need no escaping, so they are
+// appended as they are; anything else goes through quoteJSON as before
+// (json.Marshal also escapes <, >, &, U+2028, U+2029 and invalid UTF-8,
+// which appendQuoted does not).
+func appendID(out []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(isLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return append(out, quoteJSON(s)...)
+		}
+	}
+	out = append(out, '"')
+	out = append(out, s...)
+	return append(out, '"')
 }
