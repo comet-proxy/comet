@@ -263,16 +263,26 @@ func usageFromTail(b []byte) (in, out int64) {
 // every later event. A compaction item keeps the ciphertext output_item.done
 // carried, which Copilot may rewrap in the snapshot. Only complete lines that
 // mention "output_index" or "response" are inspected.
+//
+// A rewritten line costs no allocation once the stream is under way: each
+// pinned id is kept with its JSON literal (quoteJSON of it, the bytes written
+// in its place), and the edited payload and the line are built in two
+// buffers the pinner reuses. The line fixLine returns is valid until its next
+// call; lineFilter.feed copies it out at once.
 type idPinner struct {
 	lineFilter
-	ids    map[int64]string
-	ckpt   map[int64][]byte // compaction encrypted_content from output_item.done
-	respID string
-	edits  []edit
+	ids     map[int64]string
+	quoted  map[int64][]byte // quoteJSON(ids[idx])
+	ckpt    map[int64][]byte // compaction encrypted_content from output_item.done
+	respID  string
+	respLit []byte // quoteJSON(respID)
+	edits   []edit
+	fixed   []byte // the payload with edits applied
+	line    []byte // the rewritten line
 }
 
 func newIDPinner() *idPinner {
-	p := &idPinner{ids: map[int64]string{}}
+	p := &idPinner{ids: map[int64]string{}, quoted: map[int64][]byte{}}
 	p.lineFilter = lineFilter{want: pinnable, fix: p.fixLine}
 	return p
 }
@@ -356,22 +366,27 @@ func (p *idPinner) fixLine(line []byte) []byte {
 		p.pinResponse(js, resp)
 	}
 	if idx, ok := intValue(js, m[1].value); ok {
-		typ := strValue(js, m[0].value)
+		added := strEquals(js, m[0].value, "response.output_item.added")
+		done := !added && strEquals(js, m[0].value, "response.output_item.done")
 		switch {
-		case typ == "response.output_item.added" || typ == "response.output_item.done":
+		case added || done:
 			if isObject(js, m[3].value) {
-				p.pinItem(js, m[3].value, idx, typ == "response.output_item.done")
+				p.pinItem(js, m[3].value, idx, done)
 			}
 		case m[2].found():
 			if want, known := p.ids[idx]; known && isString(js, m[2].value) && !strEquals(js, m[2].value, want) {
-				p.edits = append(p.edits, edit{span: m[2].value, rep: quoteJSON(want)})
+				p.edits = append(p.edits, edit{span: m[2].value, rep: p.quoted[idx]})
 			}
 		}
 	}
 	if len(p.edits) == 0 {
 		return line
 	}
-	return spliceLine(line, js, applyEdits(js, p.edits, nil), start)
+	p.fixed = applyEdits(js, p.edits, p.fixed)
+	p.line = append(p.line[:0], line[:start]...)
+	p.line = append(p.line, p.fixed...)
+	p.line = append(p.line, line[start+len(js):]...)
+	return p.line
 }
 
 // pinResponse keeps the first response id and pins the snapshot's output items.
@@ -380,8 +395,9 @@ func (p *idPinner) pinResponse(js []byte, resp span) {
 		switch {
 		case p.respID == "":
 			p.respID = strValue(js, id)
+			p.respLit = quoteJSON(p.respID)
 		case !strEquals(js, id, p.respID):
-			p.edits = append(p.edits, edit{span: id, rep: quoteJSON(p.respID)})
+			p.edits = append(p.edits, edit{span: id, rep: p.respLit})
 		}
 	}
 	var i int64
@@ -404,14 +420,16 @@ func (p *idPinner) pinItem(js []byte, item span, idx int64, done bool) {
 			want = "oi_" + strconv.FormatInt(idx, 10) + "_" + strings.ReplaceAll(newUUID(), "-", "")[:16]
 		}
 		p.ids[idx] = want
+		p.quoted[idx] = quoteJSON(want)
 	}
+	lit := p.quoted[idx]
 	switch {
 	case id.ok():
 		if !strEquals(js, id, want) {
-			p.edits = append(p.edits, edit{span: id, rep: quoteJSON(want)})
+			p.edits = append(p.edits, edit{span: id, rep: lit})
 		}
 	default:
-		rep := append([]byte(`"id":`), quoteJSON(want)...)
+		rep := append([]byte(`"id":`), lit...)
 		if j := skipWS(js, item.start+1); j < item.end && js[j] != '}' {
 			rep = append(rep, ',')
 		}
