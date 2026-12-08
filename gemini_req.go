@@ -184,6 +184,7 @@ type gtr struct {
 	jsonHint   []byte
 	searchName string
 	err        *gemError
+	parts      []partRec // the parts of the content being translated (readContent)
 }
 
 var (
@@ -231,8 +232,11 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	if sys.ok() {
 		h = fnvAdd(h, in[sys.start:min(sys.end, sys.start+2048)])
 	}
-	if first, _, n := arrayEnds(in, contents); n > 0 {
-		h = fnvAdd(h, in[first.start:min(first.end, first.start+4096)])
+	if isArray(in, contents) {
+		// the first element (arrayEnds walked them all to find the last as well)
+		if first, _, ok := nextElem(in[:contents.end], contents.start+1); ok {
+			h = fnvAdd(h, in[first.start:min(first.end, first.start+4096)])
+		}
 	}
 	if h == 0 {
 		h = 1
@@ -442,15 +446,46 @@ func (t *gtr) system(sp span) {
 }
 
 // contents walks the conversation; returns the initiator.
+//
+// Single descent (DESIGN 13.5): each content element is read once, entering
+// its parts, their functionCall / functionResponse / inlineData objects and
+// the response object, instead of skipping each value and reading it again
+// one level down. What is read is collected first (readContent) and only
+// then translated, so field's and forEachElem's semantics hold: the last
+// occurrence of a key wins, a malformed object has no keys, an array yields
+// the elements before a malformed one.
 func (t *gtr) contents(sp span) string {
-	b := t.b
 	initiator := "user"
 	ci := 0
-	forEachElem(b, sp, func(c span) bool {
+	arr := t.b[:sp.end] // bounded like forEachElem
+	i := sp.start + 1
+	for {
+		// nextElem, entering the element instead of skipping it
+		i = skipWS(arr, i)
+		if i < len(arr) && arr[i] == ',' {
+			i = skipWS(arr, i+1)
+		}
+		if i >= len(arr) || arr[i] == ']' {
+			break
+		}
 		var cm [2]span
-		fields(b, c, cm[:], "role", "parts")
-		role, parts := strValue(b, cm[0]), cm[1]
-		if role == "model" {
+		d := descent{b: arr}
+		end, ok := t.readContent(&d, i, &cm)
+		if d.odd {
+			// a bare token holding a bracket or a quote: the descent may not
+			// match the skipping primitives, use them (malformed input only)
+			if end, ok = skipValue(arr, i); ok {
+				t.readContentSkipping(span{i, end}, &cm)
+			}
+		}
+		if !ok {
+			break
+		}
+		var parts []partRec
+		if isArray(arr, cm[1]) {
+			parts = t.parts
+		}
+		if strValue(arr, cm[0]) == "model" {
 			t.model(parts)
 			initiator = "agent"
 		} else {
@@ -462,12 +497,188 @@ func (t *gtr) contents(sp span) string {
 			}
 		}
 		ci++
-		return t.err == nil
-	})
+		if t.err != nil {
+			break
+		}
+		i = end
+	}
 	return initiator
 }
 
-func (t *gtr) model(parts span) {
+// The members of a part the translator reads: the part kinds (user side)
+// and the model side's.
+var partKeys = [...]string{"functionResponse", "function_response", "text", "inlineData", "inline_data", "fileData", "file_data",
+	"thoughtSignature", "thought_signature", "functionCall", "function_call", "thought"}
+
+const (
+	kPartFR = iota
+	kPartFR2
+	kPartText
+	kPartInline
+	kPartInline2
+	kPartFile
+	kPartFile2
+	kPartSig
+	kPartSig2
+	kPartCall
+	kPartCall2
+	kPartThought
+	kPartN
+)
+
+var (
+	contentKeys = [...]string{"role", "parts"}
+	callKeys    = [...]string{"name", "args", "id"}
+	frKeys      = [...]string{"name", "response", "parts", "id"}
+	inlineKeys  = [...]string{"mimeType", "mime_type", "data", "displayName", "display_name"}
+)
+
+// partRec is what is read from one element of a content's parts. The nested
+// records belong to the last occurrence of their key and mean something only
+// while that key is present in m.
+type partRec struct {
+	sp   span
+	m    [kPartN]span // members (partKeys); all empty when the part is malformed
+	call [2][3]span   // functionCall, function_call members (callKeys)
+	fr   [2]frRec     // functionResponse, function_response
+	inl  [2][5]span   // inlineData, inline_data members (inlineKeys)
+}
+
+// frRec: a functionResponse's members, and what frContent needs to know of
+// its response object: the number of members and the last one, as
+// eachMember counts them (up to a malformed member).
+type frRec struct {
+	m    [4]span // frKeys
+	n    int
+	key  []byte
+	last span
+}
+
+// pick returns the record of key a when a is present, else that of alt
+// (field2's preference, as either).
+func pick[T any](m *[kPartN]span, recs *[2]T, a int) *T {
+	if m[a].ok() {
+		return &recs[0]
+	}
+	return &recs[1]
+}
+
+// readContent reads the content element at d.b[i] into cm (contentKeys) and
+// its parts into t.parts. end and ok are what skipValue gives for the
+// element, unless d.odd is set.
+func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
+	b := d.b
+	t.parts = t.parts[:0]
+	if b[i] != '{' {
+		return d.skip(i)
+	}
+	return d.obj(i, contentKeys[:], cm[:], func(k, v int) (int, bool, bool) {
+		if k != 1 {
+			return 0, false, false
+		}
+		t.parts = t.parts[:0] // a later "parts" replaces an earlier one
+		if b[v] != '[' {
+			return 0, false, false
+		}
+		end, ok := d.arr(v, func(at int) (int, bool) {
+			t.parts = append(t.parts, partRec{})
+			end, ok := d.part(at, &t.parts[len(t.parts)-1])
+			if !ok {
+				t.parts = t.parts[:len(t.parts)-1]
+			}
+			return end, ok
+		})
+		return end, ok, true
+	})
+}
+
+// part reads the part at d.b[at] into r.
+func (d *descent) part(at int, r *partRec) (int, bool) {
+	b := d.b
+	if b[at] != '{' {
+		end, ok := d.skip(at)
+		r.sp = span{at, end}
+		return end, ok
+	}
+	end, ok := d.obj(at, partKeys[:], r.m[:], func(k, v int) (int, bool, bool) {
+		switch k {
+		case kPartCall, kPartCall2:
+			rec := &r.call[k-kPartCall]
+			*rec = [3]span{}
+			if b[v] == '{' {
+				end, ok := d.obj(v, callKeys[:], rec[:], nil)
+				return end, ok, true
+			}
+		case kPartFR, kPartFR2:
+			rec := &r.fr[k-kPartFR]
+			*rec = frRec{}
+			if b[v] == '{' {
+				end, ok := d.obj(v, frKeys[:], rec.m[:], func(k, v int) (int, bool, bool) {
+					if k != 1 { // response
+						return 0, false, false
+					}
+					rec.n, rec.key, rec.last = 0, nil, span{}
+					if b[v] != '{' {
+						return 0, false, false
+					}
+					// eachMember's count: the members before a malformed one count
+					end, ok := d.members(v, func(key []byte, at int) (int, bool) {
+						ve, ok := d.skip(at)
+						if ok {
+							rec.n++
+							rec.key, rec.last = key, span{at, ve}
+						}
+						return ve, ok
+					})
+					if !ok {
+						end, ok = skipValue(b, v)
+					}
+					return end, ok, true
+				})
+				return end, ok, true
+			}
+		case kPartInline, kPartInline2:
+			rec := &r.inl[k-kPartInline]
+			*rec = [5]span{}
+			if b[v] == '{' {
+				end, ok := d.obj(v, inlineKeys[:], rec[:], nil)
+				return end, ok, true
+			}
+		}
+		return 0, false, false
+	})
+	r.sp = span{at, end}
+	return end, ok
+}
+
+// readContentSkipping fills cm and t.parts as readContent does, with the
+// skipping primitives the translator used before the single descent.
+func (t *gtr) readContentSkipping(c span, cm *[2]span) {
+	b := t.b
+	t.parts = t.parts[:0]
+	fields(b, c, cm[:], contentKeys[:]...)
+	forEachElem(b, cm[1], func(p span) bool {
+		t.parts = append(t.parts, partRec{sp: p})
+		r := &t.parts[len(t.parts)-1]
+		fields(b, p, r.m[:], partKeys[:]...)
+		for j := range 2 {
+			fields(b, r.m[kPartCall+j], r.call[j][:], callKeys[:]...)
+			fields(b, r.m[kPartInline+j], r.inl[j][:], inlineKeys[:]...)
+			fr := &r.fr[j]
+			fields(b, r.m[kPartFR+j], fr.m[:], frKeys[:]...)
+			if resp := fr.m[1]; isObject(b, resp) {
+				eachMember(b, resp, func(k []byte, v span) bool {
+					fr.n++
+					fr.key, fr.last = k, v
+					return true
+				})
+			}
+		}
+		return true
+	})
+}
+
+func (t *gtr) model(parts []partRec) {
 	b := t.b
 	var msg *cmsg
 	if t.lastModel && len(t.msgs) > 0 && t.msgs[len(t.msgs)-1].role == "assistant" {
@@ -478,44 +689,31 @@ func (t *gtr) model(parts span) {
 		msg = &t.msgs[len(t.msgs)-1]
 	}
 	t.lastModel = true
-	forEachElem(b, parts, func(p span) bool {
-		const (
-			kSig = iota
-			kSig2
-			kCall
-			kCall2
-			kThought
-			kText
-			kN
-		)
-		var pm [kN]span
-		fields(b, p, pm[:], "thoughtSignature", "thought_signature", "functionCall", "function_call", "thought", "text")
-		sig := either(pm[:], kSig, kSig2)
-		fc := either(pm[:], kCall, kCall2)
-		if fc.ok() {
-			t.modelCall(msg, fc)
+	for i := range parts {
+		r := &parts[i]
+		sig := either(r.m[:], kPartSig, kPartSig2)
+		if fc := either(r.m[:], kPartCall, kPartCall2); fc.ok() {
+			t.modelCall(msg, pick(&r.m, &r.call, kPartCall))
 			if s := interior(b, sig); len(s) > 0 && (msg.opaque == nil || !msg.opqOnCall) {
 				msg.opaque, msg.opqOnCall = s, true
 			}
-			return true
+			continue
 		}
 		if s := interior(b, sig); len(s) > 0 && msg.opaque == nil {
 			msg.opaque = s
 		}
-		if isTrue(b, pm[kThought]) {
-			return true
+		if isTrue(b, r.m[kPartThought]) {
+			continue
 		}
-		if tx := pm[kText]; isString(b, tx) {
+		if tx := r.m[kPartText]; isString(b, tx) {
 			msg.text = append(msg.text, interior(b, tx))
 		}
-		return true
-	})
+	}
 }
 
-func (t *gtr) modelCall(msg *cmsg, fc span) {
+// modelCall adds a functionCall; fm holds its members (callKeys).
+func (t *gtr) modelCall(msg *cmsg, fm *[3]span) {
 	b := t.b
-	var fm [3]span
-	fields(b, fc, fm[:], "name", "args", "id")
 	name := strValue(b, fm[0])
 	var args []byte // escaped only when written (appendJSON)
 	if a := fm[1]; isObject(b, a) {
@@ -591,36 +789,32 @@ func (t *gtr) pair(id, name string) (pendCall, bool) {
 }
 
 // user handles a user-side content; reports whether it carried function responses.
-func (t *gtr) user(parts span, ci int) bool {
+func (t *gtr) user(parts []partRec, ci int) bool {
 	b := t.b
 	t.lastModel = false
 	var tools []cmsg
 	var up []cpart
 	hasFR := false
-	pi := 0
-	forEachElem(b, parts, func(p span) bool {
-		defer func() { pi++ }()
-		if rep, ok := t.o.media[p.start]; ok {
+	for pi := range parts {
+		r := &parts[pi]
+		if rep, ok := t.o.media[r.sp.start]; ok {
 			for _, c := range rep {
 				if c.img {
 					t.vision = true
 				}
 			}
 			up = append(up, rep...)
-			return true
+			continue
 		}
-		var pm [kPartN]span
-		fields(b, p, pm[:], partKeys[:]...)
-		if fr := either(pm[:], kPartFR, kPartFR2); fr.ok() {
+		if fr := either(r.m[:], kPartFR, kPartFR2); fr.ok() {
 			hasFR = true
-			var fm [4]span
-			fields(b, fr, fm[:], "name", "response", "parts", "id")
-			name := strValue(b, fm[0])
+			rec := pick(&r.m, &r.fr, kPartFR)
+			name := strValue(b, rec.m[0])
 			upName := ""
 			if name != "" {
 				upName = t.names.get(name)
 			}
-			content, raw := frContent(b, fm[1])
+			content, raw := frContent(b, rec)
 			var imgs, files []cpart
 			// screenshots a tool returned as data URL strings: images, not text
 			// (as text a 3 MB screenshot counts as ~2 million tokens)
@@ -635,7 +829,8 @@ func (t *gtr) user(parts span, ci int) bool {
 					t.vision = true
 				}
 			}
-			forEachElem(b, fm[2], func(q span) bool {
+			// files the tool returned: rare, read the usual way
+			forEachElem(b, rec.m[2], func(q span) bool {
 				if rep, ok := t.o.media[q.start]; ok { // a rendered SVG
 					for _, c := range rep {
 						t.vision = t.vision || c.img
@@ -645,7 +840,7 @@ func (t *gtr) user(parts span, ci int) bool {
 				}
 				var qm [kPartN]span
 				fields(b, q, qm[:], partKeys[:]...)
-				if p, ok := t.inline(&qm, ci, pi); ok {
+				if p, ok := t.inline(&qm, nil, ci, pi); ok {
 					if p.img || p.mime == svgMime {
 						imgs = append(imgs, p)
 					} else {
@@ -656,7 +851,7 @@ func (t *gtr) user(parts span, ci int) bool {
 				}
 				return t.err == nil
 			})
-			if pc, ok := t.pair(strValue(b, fm[3]), upName); ok {
+			if pc, ok := t.pair(strValue(b, rec.m[3]), upName); ok {
 				tools = append(tools, cmsg{role: "tool", toolID: pc.id, text: [][]byte{content}, rawText: raw, seq: pc.seq})
 			} else {
 				txt := appendQuoted(nil, []byte("[tool result "+name+"] "))
@@ -675,19 +870,21 @@ func (t *gtr) user(parts span, ci int) bool {
 				up = append(up, cpart{text: appendQuoted(nil, []byte("[image from tool "+name+"]"))})
 				up = append(up, imgs...)
 			}
-			return true
+			continue // even after an error in its files, as forEachElem did
 		}
-		if tx := pm[kPartText]; isString(b, tx) {
+		if tx := r.m[kPartText]; isString(b, tx) {
 			if len(interior(b, tx)) > 0 {
 				up = append(up, cpart{text: interior(b, tx)})
 			}
-			return true
+			continue
 		}
-		if cp, ok := t.inline(&pm, ci, pi); ok {
+		if cp, ok := t.inline(&r.m, pick(&r.m, &r.inl, kPartInline), ci, pi); ok {
 			up = append(up, cp)
 		}
-		return t.err == nil
-	})
+		if t.err != nil {
+			break
+		}
+	}
 	sort.SliceStable(tools, func(i, j int) bool { return tools[i].seq < tools[j].seq })
 	t.msgs = append(t.msgs, tools...)
 	if len(up) > 0 {
@@ -698,24 +895,17 @@ func (t *gtr) user(parts span, ci int) bool {
 }
 
 // frContent: a single output/result/content string is used as is, else the
-// whole response JSON. resp is the functionResponse's response member. With
-// raw set, text is that JSON as the client sent it, to be escaped when it is
-// written (appendQuoted), not copied here; otherwise it is escaped already.
-func frContent(b []byte, resp span) (text []byte, raw bool) {
+// whole response JSON. With raw set, text is that JSON as the client sent it,
+// to be escaped when it is written (appendQuoted), not copied here; otherwise
+// it is escaped already.
+func frContent(b []byte, fr *frRec) (text []byte, raw bool) {
+	resp := fr.m[1]
 	if !resp.ok() {
 		return []byte("{}"), false
 	}
 	if isObject(b, resp) {
-		n := 0
-		var only span
-		var key string
-		eachMember(b, resp, func(k []byte, v span) bool {
-			n++
-			only, key = v, string(k)
-			return true
-		})
-		if n == 1 && (key == "output" || key == "result" || key == "content") && isString(b, only) {
-			return interior(b, only), false
+		if key := string(fr.key); fr.n == 1 && (key == "output" || key == "result" || key == "content") && isString(b, fr.last) {
+			return interior(b, fr.last), false
 		}
 	}
 	if isString(b, resp) {
@@ -745,28 +935,16 @@ func hasCtl(raw []byte) bool {
 	return false
 }
 
-// The members of a user-side part the translator reads, fetched with one scan
-// (fields): the part kinds. inline reads the inlineData and fileData ones.
-var partKeys = [...]string{"functionResponse", "function_response", "text", "inlineData", "inline_data", "fileData", "file_data"}
-
-const (
-	kPartFR = iota
-	kPartFR2
-	kPartText
-	kPartInline
-	kPartInline2
-	kPartFile
-	kPartFile2
-	kPartN
-)
-
 // inline converts inlineData / fileData parts; pm holds the part's members
-// (partKeys). ok=false for parts that carry nothing.
-func (t *gtr) inline(pm *[kPartN]span, ci, pi int) (cpart, bool) {
+// (partKeys), im the inlineData object's (inlineKeys), nil: read them here.
+// ok=false for parts that carry nothing.
+func (t *gtr) inline(pm *[kPartN]span, im *[5]span, ci, pi int) (cpart, bool) {
 	b := t.b
 	if id := either(pm[:], kPartInline, kPartInline2); id.ok() {
-		var im [5]span
-		fields(b, id, im[:], "mimeType", "mime_type", "data", "displayName", "display_name")
+		if im == nil {
+			im = new([5]span)
+			fields(b, id, im[:], inlineKeys[:]...)
+		}
 		mime := strings.ToLower(strValue(b, either(im[:], 0, 1)))
 		data := im[2]
 		if mime == "" || mime == "application/octet-stream" {
@@ -1295,7 +1473,7 @@ func extractDataURLImages(text []byte) ([]byte, []cpart) {
 }
 
 // fields reads the members keys of the object at obj with one scan, as
-// absolute spans in out (len(out) == len(keys) <= 8). It gives what one
+// absolute spans in out (len(out) == len(keys) <= 16). It gives what one
 // field(b, obj, key) call per key gives: the last occurrence of a key wins,
 // a missing key is an empty span, and when obj is not an object or is
 // malformed anywhere every key is empty, even the ones scanTop had already
@@ -1307,7 +1485,7 @@ func fields(b []byte, obj span, out []span, keys ...string) {
 	if !obj.ok() || b[obj.start] != '{' {
 		return
 	}
-	var m [8]member
+	var m [16]member
 	if !scanTop(b[obj.start:obj.end], m[:len(keys)], keys...) {
 		return
 	}
@@ -1342,4 +1520,151 @@ func appendID(out []byte, s string) []byte {
 	out = append(out, '"')
 	out = append(out, s...)
 	return append(out, '"')
+}
+
+// --- single descent (contents) ---
+
+// descent reads values inside the contents array the way the skipping
+// primitives do (skipValue, scanTop through fields, eachMember, nextElem
+// through forEachElem) and gives the same results, while letting the caller
+// enter the values it needs instead of skipping them and reading them again.
+//
+// The top-level scanTop has already skipped the contents array with
+// skipValue, so inside it strings end and brackets balance within 256
+// levels. There an object or array that parses ends where skipValue says it
+// ends: skipValue counts brackets outside strings, and the descent meets the
+// same strings and brackets, except in a bare token. skipValue reads a token
+// such as t{ or 1" as a scalar where a value stands (as the descent does),
+// but counts its '{' or '"' when it skips an enclosing container. Such a
+// token sets odd, and the caller reads the element again with the skipping
+// primitives. Without one, the descent never reads past the span skipValue
+// gives, so the members and elements it finds are those that scanTop,
+// eachMember and forEachElem find on that span. A container that does not
+// parse is skipped with skipValue for its end.
+type descent struct {
+	b   []byte
+	odd bool // met a bare token holding '{', '[' or '"'
+}
+
+// skip is skipValue, noting an odd token.
+func (d *descent) skip(at int) (int, bool) {
+	end, ok := skipValue(d.b, at)
+	if ok && !d.odd {
+		if c := d.b[at]; c != '"' && c != '{' && c != '[' {
+			for _, c := range d.b[at:end] {
+				if c == '{' || c == '[' || c == '"' {
+					d.odd = true
+					break
+				}
+			}
+		}
+	}
+	return end, ok
+}
+
+// members reads the members of the object at b[i] ('{') as scanTop does,
+// calling member with each key's raw interior and the start of its value;
+// member returns the value's end and false where skipValue fails. The
+// result is the object's end and whether it is well formed.
+func (d *descent) members(i int, member func(key []byte, at int) (int, bool)) (int, bool) {
+	b := d.b
+	i = skipWS(b, i+1)
+	if i < len(b) && b[i] == '}' {
+		return i + 1, true
+	}
+	for i < len(b) {
+		if b[i] != '"' {
+			return i, false
+		}
+		ke, ok := skipString(b, i)
+		if !ok {
+			return i, false
+		}
+		key := b[i+1 : ke-1]
+		i = skipWS(b, ke)
+		if i >= len(b) || b[i] != ':' {
+			return i, false
+		}
+		i = skipWS(b, i+1)
+		if i >= len(b) {
+			return i, false // skipValue fails there
+		}
+		ve, ok := member(key, i)
+		if !ok {
+			return i, false
+		}
+		i = skipWS(b, ve)
+		if i >= len(b) {
+			return i, false
+		}
+		if b[i] == '}' {
+			return i + 1, true
+		}
+		if b[i] != ',' {
+			return i, false
+		}
+		i = skipWS(b, i+1)
+	}
+	return i, false
+}
+
+// obj reads the object at b[i] ('{') like fields: out[k] is the value of
+// the last occurrence of keys[k], all empty when the object is malformed.
+// enter, when not nil, may read the value of key k itself and return its
+// end and skipValue's ok (handled), or leave it to skip. The result is what
+// skipValue gives for the object.
+func (d *descent) obj(i int, keys []string, out []span, enter func(k, at int) (end int, ok, handled bool)) (int, bool) {
+	clear(out)
+	end, ok := d.members(i, func(key []byte, at int) (int, bool) {
+		k := -1
+		for j, want := range keys {
+			if string(key) == want {
+				k = j
+				break
+			}
+		}
+		var ve int
+		var ok, handled bool
+		if k >= 0 && enter != nil {
+			ve, ok, handled = enter(k, at)
+		}
+		if !handled {
+			ve, ok = d.skip(at)
+		}
+		if ok && k >= 0 {
+			out[k] = span{at, ve}
+		}
+		return ve, ok
+	})
+	if ok {
+		return end, true
+	}
+	clear(out)
+	return skipValue(d.b, i)
+}
+
+// arr reads the array at b[i] ('[') as forEachElem does, with elem reading
+// each element and returning its end (false where skipValue fails, which
+// ends the walk). The result is what skipValue gives for the array.
+func (d *descent) arr(i int, elem func(at int) (int, bool)) (int, bool) {
+	b := d.b
+	j := i + 1
+	for {
+		j = skipWS(b, j)
+		if j < len(b) && b[j] == ',' {
+			j = skipWS(b, j+1)
+		}
+		if j >= len(b) || b[j] == ']' {
+			break
+		}
+		e, ok := elem(j)
+		if !ok {
+			return skipValue(b, i)
+		}
+		j = e
+	}
+	if j < len(b) {
+		return j + 1, true
+	}
+	return skipValue(b, i)
 }
