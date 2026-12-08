@@ -17,10 +17,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -30,6 +32,7 @@ type textConverter struct {
 	accepts func(mime string) bool                 // cheap check before decoding
 	match   func(mime string, raw []byte) bool     // confirm on the bytes
 	text    func(raw []byte) (string, bool, error) // text, truncated, error
+	stable  func(err error) bool                   // text's error follows from the bytes: may be cached
 	ok      *atomic.Uint64
 	failed  *atomic.Uint64
 }
@@ -44,6 +47,7 @@ func (s *server) converters() []textConverter {
 			},
 			match:  isDocx,
 			text:   docxText,
+			stable: docxStableErr,
 			ok:     &s.stats.docxConverted,
 			failed: &s.stats.docxFailed,
 		})
@@ -65,39 +69,164 @@ func (s *server) acceptsAttachment(mime string) bool {
 // JSON string interior, ok=false when no converter applies. A file that
 // matches but cannot be read yields a short note instead of failing the request.
 func (s *server) attachmentText(mime, name string, raw []byte) ([]byte, bool) {
+	return s.convertCached(mime, name, convRaw, raw, func() ([]byte, bool) { return raw, true })
+}
+
+// --- conversion cache ---
+//
+// An attachment stays in the conversation, so every later turn sends the same
+// file again. What a converter made of it is kept by content hash, like
+// imgCache: the file is read once, the text comes back byte for byte the same,
+// and the counters and the failure log line still count per request.
+
+const convCacheMaxBytes = 16 << 20
+
+// Kinds of content a cache key is taken from. A key from the base64 as it
+// stands in the body lets a hit skip unescaping and decoding as well; the
+// same file arriving decoded (Gemini, downloads) or in another encoding gets
+// its own entry.
+const (
+	convRaw     byte = 'r' // the file's bytes
+	convB64     byte = 'b' // a JSON string interior holding the base64
+	convDataURL byte = 'u' // a JSON string interior holding a data URL
+)
+
+// convOutcome is what one converter made of one file, without the file name.
+type convOutcome struct {
+	matched bool
+	failed  bool
+	rest    []byte // the note after "[<label> <name>", as a JSON string interior
+	reason  string // for the failure log
+	size    int    // file bytes, for the failure log
+	head    string // first file bytes in hex, for the failure log
+}
+
+type convKey struct {
+	sum   [32]byte
+	label string
+}
+
+var convCache = struct {
+	sync.Mutex
+	m     map[convKey]convOutcome
+	order []convKey
+	bytes int
+}{m: map[convKey]convOutcome{}}
+
+func (o convOutcome) cost() int { return len(o.rest) + len(o.reason) + len(o.head) + 128 }
+
+// convertCached is attachmentText for content that is the file (convRaw) or
+// stands for it in the body; raw decodes it, on a miss only (ok=false: it
+// does not decode, nothing is converted).
+func (s *server) convertCached(mime, name string, kind byte, content []byte, raw func() ([]byte, bool)) ([]byte, bool) {
+	var sum [32]byte
+	hashed := false
+	var file []byte
+	decoded := false
 	for _, c := range s.converters() {
-		if !c.accepts(mime) || !c.match(mime, raw) {
+		if !c.accepts(mime) {
 			continue
 		}
-		head := "[" + c.label
-		if name != "" {
-			head += " " + name
+		if !hashed {
+			h := sha256.New()
+			h.Write([]byte{kind})
+			h.Write([]byte(mime))
+			h.Write([]byte{0})
+			h.Write(content)
+			h.Sum(sum[:0])
+			hashed = true
 		}
-		text, cut, err := c.text(raw)
-		if err != nil || text == "" {
-			c.failed.Add(1)
-			// size and file signature only (no content): D0CF11E0 = OLE (legacy
-			// .doc or an encrypted .docx), 504B0304 = zip. Converter errors carry
-			// fixed text; the cap guards against one that does not.
-			reason := "empty"
-			if err != nil {
-				reason = capReason(err.Error())
+		k := convKey{sum, c.label}
+		convCache.Lock()
+		o, hit := convCache.m[k]
+		convCache.Unlock()
+		if !hit {
+			if !decoded {
+				var ok bool
+				if file, ok = raw(); !ok {
+					return nil, false
+				}
+				decoded = true
 			}
-			logEvent(c.label+" conversion failed", "bytes", strconv.Itoa(len(raw)),
-				"head", fmt.Sprintf("%X", raw[:min(len(raw), 8)]), "err", reason)
-			msg := head + " could not be read"
-			if err != nil {
-				msg += ": " + reason
+			var keep bool
+			o, keep = c.convert(mime, file)
+			if keep {
+				convPut(k, o)
 			}
-			return appendQuoted(nil, []byte(msg+"]")), true
 		}
-		c.ok.Add(1)
-		if cut {
-			text += "\n[truncated at 1 MiB]"
+		if !o.matched {
+			continue
 		}
-		return appendQuoted(nil, []byte(head+", converted to plain text; images and formatting are not included]\n"+text)), true
+		return c.render(o, name), true
 	}
 	return nil, false
+}
+
+func convPut(k convKey, o convOutcome) {
+	if o.cost() > convCacheMaxBytes/4 {
+		return
+	}
+	convCache.Lock()
+	defer convCache.Unlock()
+	if _, dup := convCache.m[k]; dup {
+		return
+	}
+	convCache.m[k] = o
+	convCache.order = append(convCache.order, k)
+	convCache.bytes += o.cost()
+	for convCache.bytes > convCacheMaxBytes && len(convCache.order) > 0 {
+		old := convCache.order[0]
+		convCache.order = convCache.order[1:]
+		convCache.bytes -= convCache.m[old].cost()
+		delete(convCache.m, old)
+	}
+}
+
+// convert runs the converter on one file. keep: the outcome follows from the
+// bytes alone (a failure the converter calls stable, or none), so it may be
+// served again.
+func (c textConverter) convert(mime string, raw []byte) (o convOutcome, keep bool) {
+	if !c.match(mime, raw) {
+		return convOutcome{}, true
+	}
+	o = convOutcome{matched: true, size: len(raw), head: fmt.Sprintf("%X", raw[:min(len(raw), 8)])}
+	text, cut, err := c.text(raw)
+	if err != nil || text == "" {
+		// size and file signature only (no content): D0CF11E0 = OLE (legacy
+		// .doc or an encrypted .docx), 504B0304 = zip. Converter errors carry
+		// fixed text; the cap guards against one that does not.
+		o.failed, o.reason = true, "empty"
+		msg := " could not be read"
+		if err != nil {
+			o.reason = capReason(err.Error())
+			msg += ": " + o.reason
+		}
+		o.rest = appendQuoted(nil, []byte(msg+"]"))
+		return o, err == nil || (c.stable != nil && c.stable(err))
+	}
+	if cut {
+		text += "\n[truncated at 1 MiB]"
+	}
+	o.rest = appendQuoted(nil, []byte(", converted to plain text; images and formatting are not included]\n"+text))
+	return o, true
+}
+
+// render counts and logs one use of an outcome and returns the block text.
+// appendQuoted escapes byte by byte, so quoting the head and the cached rest
+// apart gives the bytes of quoting them together.
+func (c textConverter) render(o convOutcome, name string) []byte {
+	if o.failed {
+		c.failed.Add(1)
+		logEvent(c.label+" conversion failed", "bytes", strconv.Itoa(o.size), "head", o.head, "err", o.reason)
+	} else {
+		c.ok.Add(1)
+	}
+	head := "[" + c.label
+	if name != "" {
+		head += " " + name
+	}
+	out := appendQuoted(make([]byte, 0, len(head)+len(o.rest)), []byte(head))
+	return append(out, o.rest...)
 }
 
 // capReason bounds an error text that reaches the log or the model's note.
@@ -186,7 +315,7 @@ func (s *server) convertAttachments(b []byte, ep endpoint) []byte {
 	var edits []edit
 	for _, a := range findAttachments(b, ep) {
 		mime := a.mime
-		var payload string
+		kind := convB64
 		if a.url {
 			// look at the data URL's header before unescaping the payload
 			head := interior(b, a.data)
@@ -196,19 +325,24 @@ func (s *server) convertAttachments(b []byte, ep endpoint) []byte {
 			if !ok || !s.acceptsAttachment(mt) {
 				continue
 			}
-			_, payload, _ = parseDataURL(strValue(b, a.data))
-			mime = mt
-		} else {
-			if !s.acceptsAttachment(mime) {
-				continue
-			}
-			payload = strValue(b, a.data)
-		}
-		raw, err := base64.StdEncoding.DecodeString(payload)
-		if err != nil {
+			mime, kind = mt, convDataURL
+		} else if !s.acceptsAttachment(mime) {
 			continue
 		}
-		text, ok := s.attachmentText(mime, a.name, raw)
+		// the payload is unescaped and decoded only on a cache miss; the
+		// key is the string as it stands, which (with the kind and mime)
+		// determines the file
+		decode := func() ([]byte, bool) {
+			var payload string
+			if a.url {
+				_, payload, _ = parseDataURL(strValue(b, a.data))
+			} else {
+				payload = strValue(b, a.data)
+			}
+			raw, err := base64.StdEncoding.DecodeString(payload)
+			return raw, err == nil
+		}
+		text, ok := s.convertCached(mime, a.name, kind, interior(b, a.data), decode)
 		if !ok {
 			continue
 		}

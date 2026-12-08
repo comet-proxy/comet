@@ -33,6 +33,13 @@ var (
 	errDocxReadPart = errors.New("the document part cannot be decoded")
 )
 
+// docxStableErr: docxText reads only the bytes it is given, so each of its
+// errors follows from the file and a failed conversion may be cached.
+func docxStableErr(err error) bool {
+	return errors.Is(err, errDocxNotZip) || errors.Is(err, errDocxNoBody) ||
+		errors.Is(err, errDocxBadXML) || errors.Is(err, errDocxReadPart)
+}
+
 // bodyscan: bounded: the first 4 KiB of a decoded file
 func isDocx(mime string, data []byte) bool {
 	if mime == docxMime {

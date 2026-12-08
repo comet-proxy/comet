@@ -81,12 +81,213 @@ func findImages(b []byte) []imgRef {
 	var out []imgRef
 	for _, mm := range m {
 		if isArray(b, mm.value) {
+			w := imgWalk{b: b, out: out}
+			if end, _, ok := w.value(mm.value.start, 0); ok && end == mm.value.end {
+				out = w.out
+				continue
+			}
+			// not plain enough for the one-pass walk (out is as it was before
+			// it): the old walk decides
 			walkImages(b, mm.value, 0, &out)
 		}
 	}
 	return out
 }
 
+// imgWalk is findImages in one pass: each value is parsed once, and an
+// object's members are read once for both questions the old walk asked
+// with separate scans (is it an image block, which values to descend into).
+//
+// It gives what walkImages gives, or fails and leaves the decision to
+// walkImages. The old walk takes spans from skipValue, which counts
+// brackets and skips strings; field and eachMember then parse an object's
+// members. This walk parses everything as eachMember and nextElem do, and
+// fails on a scalar that holds '"', '{' or '[' (skipValue would read those
+// as a string or a bracket). Without such a scalar, both see the same
+// strings and brackets, so every value ends where skipValue ends it, an
+// object parses here exactly when field's scan of it succeeds, and the last
+// member with a key here is the one field returns. Nesting deeper than
+// skipValue allows cannot occur: scanTop has skipped the whole array.
+//
+// The depth limit is kept: refs are added only at depth 64 or less, as
+// walkImages does not look further, but deeper values are still parsed
+// (their ends and members are needed above). Images found inside an object
+// that turns out to be an image block itself are dropped again, as
+// walkImages does not descend into image blocks.
+type imgWalk struct {
+	b   []byte
+	out []imgRef
+}
+
+// imgMembers are the last members of an object, by key, that imageBlock
+// reads from it when it is the image block's image_url or source object.
+type imgMembers struct {
+	typ, url, data, mediaType span
+}
+
+// value parses the value at i and returns its end; for an object, also its
+// members of interest.
+func (w *imgWalk) value(i, depth int) (int, imgMembers, bool) {
+	b := w.b
+	if i >= len(b) {
+		return i, imgMembers{}, false
+	}
+	switch b[i] {
+	case '"':
+		e, ok := skipString(b, i)
+		return e, imgMembers{}, ok
+	case '{':
+		return w.object(i, depth)
+	case '[':
+		e, ok := w.array(i, depth)
+		return e, imgMembers{}, ok
+	}
+	// a number or literal, as skipValue reads one
+	j := i
+	for ; j < len(b); j++ {
+		switch b[j] {
+		case ',', '}', ']', ' ', '\t', '\n', '\r':
+			return j, imgMembers{}, j > i
+		case '"', '{', '[':
+			return j, imgMembers{}, false
+		}
+	}
+	return j, imgMembers{}, false
+}
+
+// array parses the array at i as forEachElem reads it.
+func (w *imgWalk) array(i, depth int) (int, bool) {
+	b := w.b
+	i++
+	for {
+		i = skipWS(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipWS(b, i+1)
+		}
+		if i >= len(b) {
+			return i, false
+		}
+		if b[i] == ']' {
+			return i + 1, true
+		}
+		e, _, ok := w.value(i, depth+1)
+		if !ok {
+			return e, false
+		}
+		i = e
+	}
+}
+
+// object parses the object at i as eachMember reads it, and decides whether
+// it is an image block.
+func (w *imgWalk) object(i, depth int) (int, imgMembers, bool) {
+	b := w.b
+	start, n := i, len(w.out)
+	var mine imgMembers
+	var imageURL, source span
+	var imageURLm, sourcem imgMembers
+	i = skipWS(b, i+1)
+	if i < len(b) && b[i] == '}' {
+		return i + 1, mine, true
+	}
+	for {
+		if i >= len(b) || b[i] != '"' {
+			return i, mine, false
+		}
+		ke, ok := skipString(b, i)
+		if !ok {
+			return ke, mine, false
+		}
+		key := b[i+1 : ke-1]
+		i = skipWS(b, ke)
+		if i >= len(b) || b[i] != ':' {
+			return i, mine, false
+		}
+		i = skipWS(b, i+1)
+		ve, m, ok := w.value(i, depth+1)
+		if !ok {
+			return ve, mine, false
+		}
+		v := span{i, ve}
+		switch string(key) {
+		case "type":
+			mine.typ = v
+		case "url":
+			mine.url = v
+		case "data":
+			mine.data = v
+		case "media_type":
+			mine.mediaType = v
+		case "image_url":
+			imageURL, imageURLm = v, m
+		case "source":
+			source, sourcem = v, m
+		}
+		i = skipWS(b, ve)
+		if i >= len(b) {
+			return i, mine, false
+		}
+		if b[i] == '}' {
+			break
+		}
+		if b[i] != ',' {
+			return i, mine, false
+		}
+		i = skipWS(b, i+1)
+	}
+	end := i + 1
+	if depth > 64 {
+		return end, mine, true
+	}
+	obj := span{start, end}
+	if r, ok := imageBlockOf(b, obj, mine.typ, imageURL, imageURLm, source, sourcem); ok {
+		w.out = append(w.out[:n], r)
+	}
+	return end, mine, true
+}
+
+// imageBlockOf is imageBlock on members already found: typ, image_url and
+// source of obj, and the members of those two when they are objects.
+func imageBlockOf(b []byte, obj, t, imageURL span, iu imgMembers, src span, sm imgMembers) (imgRef, bool) {
+	if !isString(b, t) {
+		return imgRef{}, false
+	}
+	var typ string
+	switch {
+	case strEquals(b, t, "image_url"):
+		typ = "image_url"
+	case strEquals(b, t, "input_image"):
+		typ = "input_image"
+	case strEquals(b, t, "image"):
+		if !isObject(b, src) || !strEquals(b, sm.typ, "base64") {
+			return imgRef{}, false
+		}
+		d, mt := sm.data, sm.mediaType
+		if !isString(b, d) || !isString(b, mt) {
+			return imgRef{}, false
+		}
+		return imgRef{part: obj, ptype: "image", data: d, mtype: mt, mime: lower(strValue(b, mt))}, true
+	default:
+		return imgRef{}, false
+	}
+	u := imageURL
+	if isObject(b, u) {
+		u = iu.url
+	}
+	if !isString(b, u) {
+		return imgRef{}, false
+	}
+	head := interior(b, u)
+	// bodyscan: bounded: the first 128 bytes of a URL
+	head = bytes.ReplaceAll(head[:min(len(head), 128)], []byte(`\/`), []byte("/"))
+	mt, _, ok := parseDataURL(string(head))
+	if !ok || !strings.HasPrefix(mt, "image/") {
+		return imgRef{}, false
+	}
+	return imgRef{part: obj, ptype: typ, data: u, url: true, mime: mt}, true
+}
+
+// walkImages is the walk findImages falls back on when imgWalk fails.
 func walkImages(b []byte, sp span, depth int, out *[]imgRef) {
 	if depth > 64 {
 		return
@@ -222,12 +423,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	if len(imgs) == 0 {
 		return nil
 	}
-	select {
-	case imgSem <- struct{}{}:
-		defer func() { <-imgSem }()
-	case <-ctx.Done():
-		return nil
-	}
+	// imgSem is taken at the first image that must really be decoded (a cache
+	// miss), not here: most requests with images need no work, and they must
+	// not queue behind one that is shrinking large images.
+	slot := imgSlot{ctx: ctx}
+	defer slot.release()
 
 	// per image: the bytes it will take, and its edits
 	size := make([]int, len(imgs))
@@ -236,6 +436,7 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	for i, r := range imgs {
 		size[i] = r.part.end - r.part.start
 	}
+	shrunk, trimmed := 0, 0
 	setShrunk := func(i int, b64 string) {
 		es := imgs[i].replaceData(b64)
 		delta := 0
@@ -245,7 +446,7 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 		edits[i] = es
 		size[i] += delta
 		total += delta
-		s.stats.imagesShrunk.Add(1)
+		shrunk++
 	}
 
 	if s.cfg.ImageShrink {
@@ -256,7 +457,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 				// cheap checks on the raw bytes first; the payload is copied only to shrink
 				big := r.data.end-r.data.start > imgHardBase64 && len(r.payload(b)) > imgHardBase64
 				if big || r.side(b) > imgHardSide {
-					if out, ok := shrinkCached(r.payload(b), s.cfg.ImageMaxSide, false); ok {
+					out, ok, canceled := shrinkCachedIn(&slot, r.payload(b), s.cfg.ImageMaxSide, false)
+					if canceled {
+						return nil
+					}
+					if ok {
 						setShrunk(i, out)
 					}
 				}
@@ -265,8 +470,8 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 		// body limit: every sizeable image, in parallel
 		if over && int64(total) > limit {
 			type res struct {
-				out string
-				ok  bool
+				out          string
+				ok, canceled bool
 			}
 			results := make([]res, len(imgs))
 			var wg sync.WaitGroup
@@ -280,7 +485,8 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 						if len(p)*3/4 < imgMinShrink {
 							continue
 						}
-						results[i].out, results[i].ok = shrinkCached(p, s.cfg.ImageMaxSide, true)
+						r := &results[i]
+						r.out, r.ok, r.canceled = shrinkCachedIn(&slot, p, s.cfg.ImageMaxSide, true)
 					}
 				}()
 			}
@@ -291,6 +497,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 			}
 			close(work)
 			wg.Wait()
+			for _, r := range results {
+				if r.canceled {
+					return nil
+				}
+			}
 			for i, r := range results {
 				if r.ok {
 					setShrunk(i, r.out)
@@ -310,9 +521,12 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 			rep := imgs[i].textBlock(imgTrimmedNote)
 			total -= size[i] - len(rep)
 			edits[i] = []edit{{span: imgs[i].part, rep: rep}}
-			s.stats.imagesTrimmed.Add(1)
+			trimmed++
 		}
 	}
+	// counted only here: a request that gave up waiting for imgSem changed nothing
+	s.stats.imagesShrunk.Add(uint64(shrunk))
+	s.stats.imagesTrimmed.Add(uint64(trimmed))
 
 	var all []edit
 	for _, es := range edits {
@@ -327,10 +541,94 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	return applyEdits(b, all, make([]byte, 0, total+64))
 }
 
-// imageSide returns the longer side of an image from its header, 0 if unknown.
 // side returns the longer side of the image, 0 if unknown. PNG and GIF keep
 // the size in the first bytes; a JPEG may need more (EXIF comes first).
 func (r imgRef) side(b []byte) int {
+	if n, ok := r.sideHeader(b); ok {
+		return n
+	}
+	return r.sideDecode(b)
+}
+
+// sideHeader is side for a PNG or GIF payload whose first 4 KiB are plain
+// base64, without decoding or copying them: the size is in the first 24
+// bytes. ok=false: anything else, left to sideDecode.
+//
+// It gives what sideDecode gives. That decodes the first 4096 characters
+// (fewer if the payload is shorter; escaped slashes undone) and returns 0 on
+// a decoding error. Characters from the alphabet alone, L of them, always
+// decode, to L/4*3 bytes, and leave nothing to undo. Then:
+//   - PNG: pngHeaderOK reads bytes 8..24 only, so the first 32 characters
+//     settle it;
+//   - GIF (exact GIF87a / GIF89a header, which image.DecodeConfig hands to
+//     image/gif): DecodeConfig reads the 13-byte screen descriptor and the
+//     global colour table, if the flag in byte 10 says there is one, and
+//     fails (side 0) when the decoded prefix is shorter than that.
+func (r imgRef) sideHeader(b []byte) (int, bool) {
+	in := interior(b, r.data)
+	if r.url {
+		if i := bytes.IndexByte(in[:min(len(in), 256)], ','); i >= 0 {
+			in = in[i+1:]
+		}
+	}
+	in = in[:min(len(in), 4<<10)]
+	if len(in) < 32 || !b64Plain(in[:32]) {
+		return 0, false
+	}
+	var h [24]byte
+	if n, err := base64.StdEncoding.Decode(h[:], in[:32]); err != nil || n != len(h) {
+		return 0, false
+	}
+	var side, need int
+	switch {
+	case pngHeaderOK(h[:]):
+		side = int(max(binary.BigEndian.Uint32(h[16:20]), binary.BigEndian.Uint32(h[20:24])))
+	case string(h[:6]) == "GIF87a" || string(h[:6]) == "GIF89a":
+		side = max(int(h[6])+int(h[7])<<8, int(h[8])+int(h[9])<<8)
+		need = 13
+		if h[10]&0x80 != 0 {
+			need += 3 << (1 + h[10]&7)
+		}
+	default:
+		return 0, false
+	}
+	if !b64Plain(in[32:]) {
+		return 0, false
+	}
+	if len(in)/4*3 < need {
+		return 0, true // a GIF cut short in its colour table: DecodeConfig fails
+	}
+	return side, true
+}
+
+// b64Std marks the characters of the standard base64 alphabet (no padding).
+var b64Std = func() (t [256]bool) {
+	for _, c := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+		t[c] = true
+	}
+	return
+}()
+
+// b64Plain reports whether s holds only base64 alphabet characters.
+func b64Plain(s []byte) bool {
+	for len(s) >= 8 {
+		if !b64Std[s[0]] || !b64Std[s[1]] || !b64Std[s[2]] || !b64Std[s[3]] ||
+			!b64Std[s[4]] || !b64Std[s[5]] || !b64Std[s[6]] || !b64Std[s[7]] {
+			return false
+		}
+		s = s[8:]
+	}
+	for _, c := range s {
+		if !b64Std[c] {
+			return false
+		}
+	}
+	return true
+}
+
+// sideDecode is side by decoding: the first 4 KiB of base64, and up to 256
+// KiB for a JPEG whose frame header comes after them.
+func (r imgRef) sideDecode(b []byte) int {
 	for _, n := range []int{4 << 10, 256 << 10} {
 		b64 := r.head(b, n)
 		head, err := base64.StdEncoding.DecodeString(b64[:len(b64)/4*4])
@@ -361,10 +659,57 @@ var imgCache = struct {
 	bytes int
 }{m: map[[32]byte]string{}}
 
+// imgSlot is one request's place in imgSem: taken at the first image that
+// must really be decoded and kept until the request is done, so at most
+// cap(imgSem) requests decode at once, each with its own workers, as before.
+type imgSlot struct {
+	ctx      context.Context
+	mu       sync.Mutex
+	held     bool
+	canceled bool
+}
+
+// acquire waits for imgSem; false once the request's context has ended.
+func (g *imgSlot) acquire() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held {
+		return true
+	}
+	if g.canceled {
+		return false
+	}
+	select {
+	case imgSem <- struct{}{}:
+		g.held = true
+		return true
+	case <-g.ctx.Done():
+		g.canceled = true
+		return false
+	}
+}
+
+func (g *imgSlot) release() {
+	g.mu.Lock()
+	if g.held {
+		<-imgSem
+		g.held = false
+	}
+	g.mu.Unlock()
+}
+
 // shrinkCached downscales one base64 image to JPEG. With onlySmaller the
 // result must be smaller than the input. "" results are cached too, here and
 // in the instances' shared cache (imgshared.go).
 func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
+	v, ok, _ := shrinkCachedIn(nil, b64, side, onlySmaller)
+	return v, ok
+}
+
+// shrinkCachedIn is shrinkCached for a request: a miss in both caches first
+// takes the request's slot in imgSem (nil: none to take). canceled: the
+// request's context ended while waiting for it; nothing was computed.
+func shrinkCachedIn(slot *imgSlot, b64 string, side int, onlySmaller bool) (v string, ok, canceled bool) {
 	h := sha256.New()
 	var hdr [9]byte
 	binary.BigEndian.PutUint32(hdr[:4], uint32(side))
@@ -380,7 +725,7 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	imgCache.Unlock()
 	if hit {
 		imgCacheHits.Add(1)
-		return v, v != ""
+		return v, v != "", false
 	}
 	t := imgToolsCur.Load()
 	enc := "go"
@@ -391,11 +736,14 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	if v, hit = sh.get(k, enc); hit {
 		imgCacheShared.Add(1)
 	} else {
+		if slot != nil && !slot.acquire() {
+			return "", false, true
+		}
 		imgCacheComputed.Add(1)
 		var cacheable bool
 		v, _, cacheable = shrinkImageWith(t, b64, side, onlySmaller)
 		if !cacheable {
-			return v, v != "" // a stand-in result: not to be served again
+			return v, v != "", false // a stand-in result: not to be served again
 		}
 		sh.put(k, enc, v)
 	}
@@ -412,7 +760,7 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 		}
 	}
 	imgCache.Unlock()
-	return v, v != ""
+	return v, v != "", false
 }
 
 // shrinkImage: long side at most side, JPEG, transparency on white; through
