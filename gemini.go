@@ -241,7 +241,8 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	if nb := s.fitImages(ctx, epChat, bb.b); nb != nil {
 		bb.replace(nb)
 	}
-	le.init, le.upIn, le.maxOut = ri.initiator, int64(len(bb.b)), maxOutOf(bb.b)
+	// the limit the translator wrote: no second scan of the translated body for it
+	le.init, le.upIn, le.maxOut = ri.initiator, int64(len(bb.b)), res.maxOut
 	held = false
 	s.dispatch(w, r, ri, bb, &le, start)
 }

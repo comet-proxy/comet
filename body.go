@@ -149,20 +149,6 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	return nil
 }
 
-// maxOutOf reads the output limit of a chat / responses / messages body.
-func maxOutOf(b []byte) int64 {
-	var m [3]member
-	if !scanTop(b, m[:], "max_tokens", "max_completion_tokens", "max_output_tokens") {
-		return 0
-	}
-	for i := range m {
-		if v, ok := intValue(b, m[i].value); ok {
-			return v
-		}
-	}
-	return 0
-}
-
 func isNullOrEmptyArray(b []byte, sp span) bool {
 	v := bytes.TrimSpace(b[sp.start:sp.end])
 	if string(v) == "null" {

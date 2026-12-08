@@ -49,6 +49,7 @@ type gemResult struct {
 	initiator string
 	vision    bool
 	sess      uint64
+	maxOut    int64 // the output limit written to the body (what maxOutOf reads from it), 0 if none
 }
 
 type gemError struct {
@@ -185,6 +186,7 @@ type gtr struct {
 	searchName string
 	err        *gemError
 	parts      []partRec // the parts of the content being translated (readContent)
+	maxOut     int64     // maxOutputTokens as written by genConfig
 }
 
 var (
@@ -304,7 +306,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	}
 	out = append(out, '}')
 
-	res.vision = t.vision
+	res.vision, res.maxOut = t.vision, t.maxOut
 	res.g.includeThoughts = inclThoughts
 	res.g.searchName = t.searchName
 	if len(t.names.rev) > 0 {
@@ -1082,6 +1084,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 	var decls []decl
 	seen := map[string]bool{}
 	forEachElem(b, toolsSp, func(tool span) bool {
+		named := "" // this tool object's built-in tool: the map's order must not pick it
 		for k, v := range normMembers(b, tool) {
 			if k == "functiondeclarations" {
 				forEachElem(b, v, func(d span) bool {
@@ -1117,10 +1120,13 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 				if k == "googlesearch" || k == "googlesearchretrieval" {
 					searchTool = true
 				}
-				if builtin == "" {
-					builtin = bn
+				if named == "" || bn < named {
+					named = bn
 				}
 			}
+		}
+		if builtin == "" {
+			builtin = named
 		}
 		return true
 	})
@@ -1245,6 +1251,9 @@ func (t *gtr) genConfig(sp span) (out []byte, includeThoughts bool, gerr *gemErr
 			out = append(out, `,"max_tokens":`...)
 		}
 		out = append(out, v...)
+		if n, ok := intValue(v, span{0, len(v)}); ok {
+			t.maxOut = n
+		}
 	}
 	if v, ok := g["stopsequences"]; ok {
 		switch {
@@ -1472,27 +1481,17 @@ func extractDataURLImages(text []byte) ([]byte, []cpart) {
 	return append(out, text[i:]...), imgs
 }
 
-// fields reads the members keys of the object at obj with one scan, as
-// absolute spans in out (len(out) == len(keys) <= 16). It gives what one
-// field(b, obj, key) call per key gives: the last occurrence of a key wins,
-// a missing key is an empty span, and when obj is not an object or is
-// malformed anywhere every key is empty, even the ones scanTop had already
-// found before it stopped.
+// fields is fieldsOf (jsonscan.go) giving the values only: the members keys
+// of the object at obj with one scan, as absolute spans in out (len(out) ==
+// len(keys) <= 16). It gives what one field(b, obj, key) call per key gives:
+// the last occurrence of a key wins, a missing key is an empty span, and
+// when obj is not an object or is malformed anywhere every key is empty,
+// even the ones the scan had already found before it stopped.
 func fields(b []byte, obj span, out []span, keys ...string) {
-	for i := range out {
-		out[i] = span{}
-	}
-	if !obj.ok() || b[obj.start] != '{' {
-		return
-	}
 	var m [16]member
-	if !scanTop(b[obj.start:obj.end], m[:len(keys)], keys...) {
-		return
-	}
+	fieldsOf(b, obj, m[:len(keys)], keys...)
 	for i := range out {
-		if v := m[i].value; v.ok() {
-			out[i] = span{obj.start + v.start, obj.start + v.end}
-		}
+		out[i] = m[i].value
 	}
 }
 
