@@ -222,12 +222,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	if len(imgs) == 0 {
 		return nil
 	}
-	select {
-	case imgSem <- struct{}{}:
-		defer func() { <-imgSem }()
-	case <-ctx.Done():
-		return nil
-	}
+	// imgSem is taken at the first image that must really be decoded (a cache
+	// miss), not here: most requests with images need no work, and they must
+	// not queue behind one that is shrinking large images.
+	slot := imgSlot{ctx: ctx}
+	defer slot.release()
 
 	// per image: the bytes it will take, and its edits
 	size := make([]int, len(imgs))
@@ -236,6 +235,7 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	for i, r := range imgs {
 		size[i] = r.part.end - r.part.start
 	}
+	shrunk, trimmed := 0, 0
 	setShrunk := func(i int, b64 string) {
 		es := imgs[i].replaceData(b64)
 		delta := 0
@@ -245,7 +245,7 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 		edits[i] = es
 		size[i] += delta
 		total += delta
-		s.stats.imagesShrunk.Add(1)
+		shrunk++
 	}
 
 	if s.cfg.ImageShrink {
@@ -256,7 +256,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 				// cheap checks on the raw bytes first; the payload is copied only to shrink
 				big := r.data.end-r.data.start > imgHardBase64 && len(r.payload(b)) > imgHardBase64
 				if big || r.side(b) > imgHardSide {
-					if out, ok := shrinkCached(r.payload(b), s.cfg.ImageMaxSide, false); ok {
+					out, ok, canceled := shrinkCachedIn(&slot, r.payload(b), s.cfg.ImageMaxSide, false)
+					if canceled {
+						return nil
+					}
+					if ok {
 						setShrunk(i, out)
 					}
 				}
@@ -265,8 +269,8 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 		// body limit: every sizeable image, in parallel
 		if over && int64(total) > limit {
 			type res struct {
-				out string
-				ok  bool
+				out          string
+				ok, canceled bool
 			}
 			results := make([]res, len(imgs))
 			var wg sync.WaitGroup
@@ -280,7 +284,8 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 						if len(p)*3/4 < imgMinShrink {
 							continue
 						}
-						results[i].out, results[i].ok = shrinkCached(p, s.cfg.ImageMaxSide, true)
+						r := &results[i]
+						r.out, r.ok, r.canceled = shrinkCachedIn(&slot, p, s.cfg.ImageMaxSide, true)
 					}
 				}()
 			}
@@ -291,6 +296,11 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 			}
 			close(work)
 			wg.Wait()
+			for _, r := range results {
+				if r.canceled {
+					return nil
+				}
+			}
 			for i, r := range results {
 				if r.ok {
 					setShrunk(i, r.out)
@@ -310,9 +320,12 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 			rep := imgs[i].textBlock(imgTrimmedNote)
 			total -= size[i] - len(rep)
 			edits[i] = []edit{{span: imgs[i].part, rep: rep}}
-			s.stats.imagesTrimmed.Add(1)
+			trimmed++
 		}
 	}
+	// counted only here: a request that gave up waiting for imgSem changed nothing
+	s.stats.imagesShrunk.Add(uint64(shrunk))
+	s.stats.imagesTrimmed.Add(uint64(trimmed))
 
 	var all []edit
 	for _, es := range edits {
@@ -361,10 +374,57 @@ var imgCache = struct {
 	bytes int
 }{m: map[[32]byte]string{}}
 
+// imgSlot is one request's place in imgSem: taken at the first image that
+// must really be decoded and kept until the request is done, so at most
+// cap(imgSem) requests decode at once, each with its own workers, as before.
+type imgSlot struct {
+	ctx      context.Context
+	mu       sync.Mutex
+	held     bool
+	canceled bool
+}
+
+// acquire waits for imgSem; false once the request's context has ended.
+func (g *imgSlot) acquire() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held {
+		return true
+	}
+	if g.canceled {
+		return false
+	}
+	select {
+	case imgSem <- struct{}{}:
+		g.held = true
+		return true
+	case <-g.ctx.Done():
+		g.canceled = true
+		return false
+	}
+}
+
+func (g *imgSlot) release() {
+	g.mu.Lock()
+	if g.held {
+		<-imgSem
+		g.held = false
+	}
+	g.mu.Unlock()
+}
+
 // shrinkCached downscales one base64 image to JPEG. With onlySmaller the
 // result must be smaller than the input. "" results are cached too, here and
 // in the instances' shared cache (imgshared.go).
 func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
+	v, ok, _ := shrinkCachedIn(nil, b64, side, onlySmaller)
+	return v, ok
+}
+
+// shrinkCachedIn is shrinkCached for a request: a miss in both caches first
+// takes the request's slot in imgSem (nil: none to take). canceled: the
+// request's context ended while waiting for it; nothing was computed.
+func shrinkCachedIn(slot *imgSlot, b64 string, side int, onlySmaller bool) (v string, ok, canceled bool) {
 	h := sha256.New()
 	var hdr [9]byte
 	binary.BigEndian.PutUint32(hdr[:4], uint32(side))
@@ -380,7 +440,7 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	imgCache.Unlock()
 	if hit {
 		imgCacheHits.Add(1)
-		return v, v != ""
+		return v, v != "", false
 	}
 	t := imgToolsCur.Load()
 	enc := "go"
@@ -391,11 +451,14 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 	if v, hit = sh.get(k, enc); hit {
 		imgCacheShared.Add(1)
 	} else {
+		if slot != nil && !slot.acquire() {
+			return "", false, true
+		}
 		imgCacheComputed.Add(1)
 		var cacheable bool
 		v, _, cacheable = shrinkImageWith(t, b64, side, onlySmaller)
 		if !cacheable {
-			return v, v != "" // a stand-in result: not to be served again
+			return v, v != "", false // a stand-in result: not to be served again
 		}
 		sh.put(k, enc, v)
 	}
@@ -412,7 +475,7 @@ func shrinkCached(b64 string, side int, onlySmaller bool) (string, bool) {
 		}
 	}
 	imgCache.Unlock()
-	return v, v != ""
+	return v, v != "", false
 }
 
 // shrinkImage: long side at most side, JPEG, transparency on white; through
