@@ -57,10 +57,13 @@ var topKeys = [kCount]string{"model", "stream", "messages", "input", "system", "
 var errBadJSON = errors.New("request body is not a JSON object")
 
 // scanRequest makes one pass over the top-level object and fills ri. It never
-// decodes large values: message arrays are only walked by element boundaries.
+// decodes large values: message arrays are only walked by element boundaries,
+// once, by the top-level scan itself (ends holds what arrayEnds would return
+// for messages and input).
 func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	var m [kCount]member
-	if !scanTop(b, m[:], topKeys[:]...) {
+	var ends [kCount]arrEnds
+	if !scanTopEnds(b, m[:], ends[:], 1<<kMessages|1<<kInput, topKeys[:]...) {
 		return errBadJSON
 	}
 	ri.modelSpan = m[kModel].value
@@ -105,14 +108,13 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 				h = fnvAdd(h, b[sp.start:min(sp.end, sp.start+2048)])
 			}
 		}
-		conv := m[kMessages].value
-		if !conv.ok() {
-			conv = m[kInput].value
+		ck := kMessages
+		if !m[ck].value.ok() {
+			ck = kInput
 		}
-		if conv.ok() {
+		if conv := m[ck].value; conv.ok() {
 			if b[conv.start] == '[' {
-				first, _, _ := arrayEnds(b, conv)
-				if first.ok() {
+				if first := ends[ck].first; first.ok() {
 					h = fnvAdd(h, b[first.start:min(first.end, first.start+4096)])
 				}
 			} else {
@@ -125,7 +127,7 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 		ri.sess = 1
 	}
 
-	ri.initiator = initiator(b, ri.ep, &m)
+	ri.initiator = initiator(b, ri.ep, &m, &ends)
 	ri.vision = ri.markers(b)&imageMark(ri.ep) != 0
 
 	switch ri.ep {
@@ -200,11 +202,12 @@ func hashBytes(b []byte) uint64 { return fnvAdd(fnvOffset, b) }
 
 // initiator: "agent" when the turn continues tool work rather than being typed
 // by the user (Copilot does not bill agent turns as premium requests).
+// ends is arrayEnds of messages and input, from scanTopEnds.
 // bodyscan: hot: messages only, and only the content of the last message
-func initiator(b []byte, ep endpoint, m *[kCount]member) string {
+func initiator(b []byte, ep endpoint, m *[kCount]member, ends *[kCount]arrEnds) string {
 	switch ep {
 	case epChat:
-		_, last, n := arrayEnds(b, m[kMessages].value)
+		last, n := ends[kMessages].last, ends[kMessages].n
 		if n == 0 {
 			return "user"
 		}
@@ -217,7 +220,7 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 		if !sp.ok() || b[sp.start] == '"' {
 			return "user"
 		}
-		_, last, n := arrayEnds(b, sp)
+		last, n := ends[kInput].last, ends[kInput].n
 		if n == 0 {
 			return "user"
 		}
@@ -228,7 +231,7 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 		}
 		return "agent"
 	case epMessages:
-		_, last, n := arrayEnds(b, m[kMessages].value)
+		last, n := ends[kMessages].last, ends[kMessages].n
 		if n == 0 {
 			return "user"
 		}
