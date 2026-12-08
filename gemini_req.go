@@ -71,13 +71,14 @@ type cpart struct {
 
 type ccall struct {
 	id, name string
-	args     []byte
+	args     []byte // the args object as the client sent it, escaped when written; nil: {}
 	seq      int
 }
 
 type cmsg struct {
 	role      string // system, user, assistant, tool
 	text      [][]byte
+	rawText   bool // text holds raw JSON (a tool result object), escaped when written
 	parts     []cpart
 	calls     []ccall
 	opaque    []byte
@@ -338,7 +339,11 @@ func (c *cmsg) appendJSON(out []byte) []byte {
 		}
 		out = append(out, `,"content":"`...)
 		for _, t := range c.text {
-			out = append(out, t...)
+			if c.rawText {
+				out = appendQuoted(out, t)
+			} else {
+				out = append(out, t...)
+			}
 		}
 		out = append(out, '"')
 	case "user":
@@ -387,7 +392,11 @@ func (c *cmsg) appendJSON(out []byte) []byte {
 				out = append(out, `,"type":"function","function":{"name":`...)
 				out = appendID(out, k.name)
 				out = append(out, `,"arguments":"`...)
-				out = append(out, k.args...)
+				if k.args == nil {
+					out = append(out, "{}"...)
+				} else {
+					out = appendQuoted(out, k.args)
+				}
 				out = append(out, `"}}`...)
 			}
 			out = append(out, ']')
@@ -508,17 +517,15 @@ func (t *gtr) modelCall(msg *cmsg, fc span) {
 	var fm [3]span
 	fields(b, fc, fm[:], "name", "args", "id")
 	name := strValue(b, fm[0])
-	args := fm[1]
-	var argStr []byte
-	if isObject(b, args) {
-		argStr = appendQuoted(nil, b[args.start:args.end])
-	} else {
-		argStr = []byte("{}")
+	var args []byte // escaped only when written (appendJSON)
+	if a := fm[1]; isObject(b, a) {
+		args = b[a.start:a.end]
 	}
 	if name == "" {
-		// a nameless fragment right after an argument-less call belongs to it
-		if n := len(msg.calls); n > 0 && string(msg.calls[n-1].args) == "{}" && isObject(b, args) {
-			msg.calls[n-1].args = argStr
+		// a nameless fragment right after an argument-less call belongs to it;
+		// argument-less is what is written as {} (raw {} escapes to itself)
+		if n := len(msg.calls); n > 0 && (msg.calls[n-1].args == nil || string(msg.calls[n-1].args) == "{}") && args != nil {
+			msg.calls[n-1].args = args
 		}
 		return
 	}
@@ -533,7 +540,7 @@ func (t *gtr) modelCall(msg *cmsg, fc span) {
 	}
 	t.nameCount[up]++
 	t.seq++
-	msg.calls = append(msg.calls, ccall{id: cid, name: up, args: argStr, seq: t.seq})
+	msg.calls = append(msg.calls, ccall{id: cid, name: up, args: args, seq: t.seq})
 	t.pending = append(t.pending, pendCall{id: cid, name: up, clientID: clientID, seq: t.seq})
 }
 
@@ -613,13 +620,20 @@ func (t *gtr) user(parts span, ci int) bool {
 			if name != "" {
 				upName = t.names.get(name)
 			}
-			content := frContent(b, fm[1])
+			content, raw := frContent(b, fm[1])
 			var imgs, files []cpart
 			// screenshots a tool returned as data URL strings: images, not text
 			// (as text a 3 MB screenshot counts as ~2 million tokens)
-			if nc, found := extractDataURLImages(content); len(found) > 0 && !t.o.keepToolURLs {
-				content, imgs = nc, found
-				t.vision = true
+			if !t.o.keepToolURLs {
+				if raw && hasCtl(content) {
+					// only on raw bytes without control characters does the
+					// search give what it gives on the escaped text (toolText)
+					content, raw = appendQuoted(nil, content), false
+				}
+				if nc, found := extractDataURLImages(content); len(found) > 0 {
+					content, imgs = nc, found
+					t.vision = true
+				}
 			}
 			forEachElem(b, fm[2], func(q span) bool {
 				if rep, ok := t.o.media[q.start]; ok { // a rendered SVG
@@ -643,10 +657,15 @@ func (t *gtr) user(parts span, ci int) bool {
 				return t.err == nil
 			})
 			if pc, ok := t.pair(strValue(b, fm[3]), upName); ok {
-				tools = append(tools, cmsg{role: "tool", toolID: pc.id, text: [][]byte{content}, seq: pc.seq})
+				tools = append(tools, cmsg{role: "tool", toolID: pc.id, text: [][]byte{content}, rawText: raw, seq: pc.seq})
 			} else {
 				txt := appendQuoted(nil, []byte("[tool result "+name+"] "))
-				up = append(up, cpart{text: append(txt, content...)})
+				if raw {
+					txt = appendQuoted(txt, content)
+				} else {
+					txt = append(txt, content...)
+				}
+				up = append(up, cpart{text: txt})
 			}
 			if len(files) > 0 {
 				up = append(up, cpart{text: appendQuoted(nil, []byte("[file from tool "+name+"]"))})
@@ -679,10 +698,12 @@ func (t *gtr) user(parts span, ci int) bool {
 }
 
 // frContent: a single output/result/content string is used as is, else the
-// whole response JSON. resp is the functionResponse's response member.
-func frContent(b []byte, resp span) []byte {
+// whole response JSON. resp is the functionResponse's response member. With
+// raw set, text is that JSON as the client sent it, to be escaped when it is
+// written (appendQuoted), not copied here; otherwise it is escaped already.
+func frContent(b []byte, resp span) (text []byte, raw bool) {
 	if !resp.ok() {
-		return []byte("{}")
+		return []byte("{}"), false
 	}
 	if isObject(b, resp) {
 		n := 0
@@ -694,13 +715,34 @@ func frContent(b []byte, resp span) []byte {
 			return true
 		})
 		if n == 1 && (key == "output" || key == "result" || key == "content") && isString(b, only) {
-			return interior(b, only)
+			return interior(b, only), false
 		}
 	}
 	if isString(b, resp) {
-		return interior(b, resp)
+		return interior(b, resp), false
 	}
-	return appendQuoted(nil, b[resp.start:resp.end])
+	return b[resp.start:resp.end], true
+}
+
+// hasCtl reports whether raw holds a byte below 0x20.
+//
+// toolText: extractDataURLImages run on raw JSON R, with the text it returns
+// escaped afterwards, gives the same bytes as when it is run on
+// appendQuoted(R), provided R has no such byte. Escaping then only turns
+// '"' into \" and '\' into \\. The search skips backslashes and stops at
+// '"' in both forms, its "data:image" contains neither, and the trailing
+// backslashes it gives back before a '"' are the escaped run plus the
+// escape of the quote, so every cut falls on the image of the same raw
+// position. A control byte becomes letters (\n, \u001d) that the escaped
+// search reads as part of a media type or payload, or as the 'd' of
+// "data:image"; those results are kept by escaping first, as before.
+func hasCtl(raw []byte) bool {
+	for _, c := range raw {
+		if c < 0x20 {
+			return true
+		}
+	}
+	return false
 }
 
 // The members of a user-side part the translator reads, fetched with one scan
