@@ -81,12 +81,213 @@ func findImages(b []byte) []imgRef {
 	var out []imgRef
 	for _, mm := range m {
 		if isArray(b, mm.value) {
+			w := imgWalk{b: b, out: out}
+			if end, _, ok := w.value(mm.value.start, 0); ok && end == mm.value.end {
+				out = w.out
+				continue
+			}
+			// not plain enough for the one-pass walk (out is as it was before
+			// it): the old walk decides
 			walkImages(b, mm.value, 0, &out)
 		}
 	}
 	return out
 }
 
+// imgWalk is findImages in one pass: each value is parsed once, and an
+// object's members are read once for both questions the old walk asked
+// with separate scans (is it an image block, which values to descend into).
+//
+// It gives what walkImages gives, or fails and leaves the decision to
+// walkImages. The old walk takes spans from skipValue, which counts
+// brackets and skips strings; field and eachMember then parse an object's
+// members. This walk parses everything as eachMember and nextElem do, and
+// fails on a scalar that holds '"', '{' or '[' (skipValue would read those
+// as a string or a bracket). Without such a scalar, both see the same
+// strings and brackets, so every value ends where skipValue ends it, an
+// object parses here exactly when field's scan of it succeeds, and the last
+// member with a key here is the one field returns. Nesting deeper than
+// skipValue allows cannot occur: scanTop has skipped the whole array.
+//
+// The depth limit is kept: refs are added only at depth 64 or less, as
+// walkImages does not look further, but deeper values are still parsed
+// (their ends and members are needed above). Images found inside an object
+// that turns out to be an image block itself are dropped again, as
+// walkImages does not descend into image blocks.
+type imgWalk struct {
+	b   []byte
+	out []imgRef
+}
+
+// imgMembers are the last members of an object, by key, that imageBlock
+// reads from it when it is the image block's image_url or source object.
+type imgMembers struct {
+	typ, url, data, mediaType span
+}
+
+// value parses the value at i and returns its end; for an object, also its
+// members of interest.
+func (w *imgWalk) value(i, depth int) (int, imgMembers, bool) {
+	b := w.b
+	if i >= len(b) {
+		return i, imgMembers{}, false
+	}
+	switch b[i] {
+	case '"':
+		e, ok := skipString(b, i)
+		return e, imgMembers{}, ok
+	case '{':
+		return w.object(i, depth)
+	case '[':
+		e, ok := w.array(i, depth)
+		return e, imgMembers{}, ok
+	}
+	// a number or literal, as skipValue reads one
+	j := i
+	for ; j < len(b); j++ {
+		switch b[j] {
+		case ',', '}', ']', ' ', '\t', '\n', '\r':
+			return j, imgMembers{}, j > i
+		case '"', '{', '[':
+			return j, imgMembers{}, false
+		}
+	}
+	return j, imgMembers{}, false
+}
+
+// array parses the array at i as forEachElem reads it.
+func (w *imgWalk) array(i, depth int) (int, bool) {
+	b := w.b
+	i++
+	for {
+		i = skipWS(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipWS(b, i+1)
+		}
+		if i >= len(b) {
+			return i, false
+		}
+		if b[i] == ']' {
+			return i + 1, true
+		}
+		e, _, ok := w.value(i, depth+1)
+		if !ok {
+			return e, false
+		}
+		i = e
+	}
+}
+
+// object parses the object at i as eachMember reads it, and decides whether
+// it is an image block.
+func (w *imgWalk) object(i, depth int) (int, imgMembers, bool) {
+	b := w.b
+	start, n := i, len(w.out)
+	var mine imgMembers
+	var imageURL, source span
+	var imageURLm, sourcem imgMembers
+	i = skipWS(b, i+1)
+	if i < len(b) && b[i] == '}' {
+		return i + 1, mine, true
+	}
+	for {
+		if i >= len(b) || b[i] != '"' {
+			return i, mine, false
+		}
+		ke, ok := skipString(b, i)
+		if !ok {
+			return ke, mine, false
+		}
+		key := b[i+1 : ke-1]
+		i = skipWS(b, ke)
+		if i >= len(b) || b[i] != ':' {
+			return i, mine, false
+		}
+		i = skipWS(b, i+1)
+		ve, m, ok := w.value(i, depth+1)
+		if !ok {
+			return ve, mine, false
+		}
+		v := span{i, ve}
+		switch string(key) {
+		case "type":
+			mine.typ = v
+		case "url":
+			mine.url = v
+		case "data":
+			mine.data = v
+		case "media_type":
+			mine.mediaType = v
+		case "image_url":
+			imageURL, imageURLm = v, m
+		case "source":
+			source, sourcem = v, m
+		}
+		i = skipWS(b, ve)
+		if i >= len(b) {
+			return i, mine, false
+		}
+		if b[i] == '}' {
+			break
+		}
+		if b[i] != ',' {
+			return i, mine, false
+		}
+		i = skipWS(b, i+1)
+	}
+	end := i + 1
+	if depth > 64 {
+		return end, mine, true
+	}
+	obj := span{start, end}
+	if r, ok := imageBlockOf(b, obj, mine.typ, imageURL, imageURLm, source, sourcem); ok {
+		w.out = append(w.out[:n], r)
+	}
+	return end, mine, true
+}
+
+// imageBlockOf is imageBlock on members already found: typ, image_url and
+// source of obj, and the members of those two when they are objects.
+func imageBlockOf(b []byte, obj, t, imageURL span, iu imgMembers, src span, sm imgMembers) (imgRef, bool) {
+	if !isString(b, t) {
+		return imgRef{}, false
+	}
+	var typ string
+	switch {
+	case strEquals(b, t, "image_url"):
+		typ = "image_url"
+	case strEquals(b, t, "input_image"):
+		typ = "input_image"
+	case strEquals(b, t, "image"):
+		if !isObject(b, src) || !strEquals(b, sm.typ, "base64") {
+			return imgRef{}, false
+		}
+		d, mt := sm.data, sm.mediaType
+		if !isString(b, d) || !isString(b, mt) {
+			return imgRef{}, false
+		}
+		return imgRef{part: obj, ptype: "image", data: d, mtype: mt, mime: lower(strValue(b, mt))}, true
+	default:
+		return imgRef{}, false
+	}
+	u := imageURL
+	if isObject(b, u) {
+		u = iu.url
+	}
+	if !isString(b, u) {
+		return imgRef{}, false
+	}
+	head := interior(b, u)
+	// bodyscan: bounded: the first 128 bytes of a URL
+	head = bytes.ReplaceAll(head[:min(len(head), 128)], []byte(`\/`), []byte("/"))
+	mt, _, ok := parseDataURL(string(head))
+	if !ok || !strings.HasPrefix(mt, "image/") {
+		return imgRef{}, false
+	}
+	return imgRef{part: obj, ptype: typ, data: u, url: true, mime: mt}, true
+}
+
+// walkImages is the walk findImages falls back on when imgWalk fails.
 func walkImages(b []byte, sp span, depth int, out *[]imgRef) {
 	if depth > 64 {
 		return
