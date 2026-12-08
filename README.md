@@ -62,9 +62,9 @@ GitHub token, and comet uses that token's Copilot subscription.
 |---|---|
 | Binary | one static file, 7.8 MB (3.3 MB compressed); no libc, no runtime dependencies |
 | Memory | about 14 MB RSS when idle. A soak test with 200 concurrent streams peaks at 55 MiB heap, and that figure includes the fake upstream and the client running in the same process |
-| Request scanning | about 9.9 GB/s with 1 allocation per request. Bodies are scanned at the byte level and never fully decoded; edits splice byte spans |
+| Request scanning | about 29 GB/s at best (a 5 MB body that is mostly one base64 image); about 1.1–4.1 GB/s on real-shaped 5 MB conversations (1.1 with tool history, 4.1 for plain text). 1 allocation per request. Bodies are scanned at the byte level and never fully decoded; edits splice byte spans, in place when they fit |
 | Proxy overhead | about 0.1 ms per request end to end in the benchmark (client → comet → upstream over loopback HTTP) |
-| Gemini translation | about 1.6 GB/s for request translation; 0 allocations per streamed text event when converting the response |
+| Gemini translation | about 4.2 GB/s for request translation at best (a 5 MB body that is mostly one inline image), about 0.17 GB/s for tool history with large structured tool results; 0 allocations per streamed text event when converting the response |
 | Streaming | responses are flushed as they arrive. Upstream uses HTTP/2 keep-alive without compression; keepalive pings are sent only at event boundaries |
 | Memory safety | a global budget for request bodies, pooled buffers, a concurrency cap, and size limits on every download, video and attachment |
 
