@@ -1,0 +1,4 @@
+{"contents":[{"parts":[{"text":"x"}]}],
+	 "tools":[{"functionDeclarations":[{"name":"1st.tool","description":"d","parameters":{"type":"OBJECT","properties":{"a":{"type":"STRING","nullable":true}},"required":["a","zz"]}},
+	   {"name":"b","parametersJsonSchema":{"type":"object","properties":{"q":{"type":"string"}}}},{"name":"c"},{"name":"b"}]}],
+	 "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["1st.tool","b"]}}}

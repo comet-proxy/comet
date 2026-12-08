@@ -1,0 +1,4 @@
+{"contents":[
+	 {"role":"user","parts":[{"text":"go"}]},
+	 {"role":"model","parts":[{"functionCall":{"id":"a.1","name":"f","args":{"n":1}}},{"functionCall":{"id":"a.2","name":"g","args":{"n":2}}}]},
+	 {"role":"user","parts":[{"functionResponse":{"id":"a.2","name":"g","response":{"output":"RESULT-G"}}},{"functionResponse":{"id":"a.1","name":"f","response":{"output":"RESULT-F"}}}]}]}

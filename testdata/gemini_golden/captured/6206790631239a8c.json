@@ -1,0 +1,4 @@
+{"systemInstruction":{"parts":[{"text":"be brief"},{"text":"really"}]},
+	 "contents":[{"role":"user","parts":[{"text":"hi \"there\"\n"}]}],
+	 "generationConfig":{"temperature":0.2,"topP":0.9,"topK":40,"maxOutputTokens":100,"stopSequences":["END"],"thinkingConfig":{"thinkingBudget":9000,"includeThoughts":true}},
+	 "safetySettings":[{"category":"x"}]}

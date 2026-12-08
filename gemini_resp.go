@@ -565,9 +565,11 @@ func (t *gemStream) feed(chunk []byte) []byte {
 		t.fail(502, "upstream stream line too long")
 		return t.out
 	}
-	// keep the partial line (copy: data may alias t.line or the caller's buffer)
-	rest := append([]byte(nil), data...)
-	t.line = append(t.line[:0], rest...)
+	// keep the partial line. data is either the caller's buffer, which t.line
+	// never shares, or a tail of t.line itself: then the copy moves bytes
+	// down within the same array, which append does with memmove (overlap
+	// safe) and without growing, as len(data) <= cap(t.line).
+	t.line = append(t.line[:0], data...)
 	return t.out
 }
 
@@ -620,20 +622,26 @@ func (t *gemStream) handleLine(line []byte) {
 }
 
 func (t *gemStream) choice(b []byte, c span) {
-	ci, _ := parseInt(bytes.TrimSpace(b[field(b, c, "index").start:field(b, c, "index").end]))
-	delta := field(b, c, "delta")
-	if s := field(b, delta, "reasoning_opaque"); isString(b, s) && len(interior(b, s)) > 0 {
+	// one scan per object (fields, gemini_req.go)
+	var cm [3]span
+	fields(b, c, cm[:], "index", "delta", "finish_reason")
+	ci, _ := parseInt(bytes.TrimSpace(b[cm[0].start:cm[0].end]))
+	var dm [4]span
+	fields(b, cm[1], dm[:], "reasoning_opaque", "reasoning_text", "content", "tool_calls")
+	if s := dm[0]; isString(b, s) && len(interior(b, s)) > 0 {
 		t.sig = append(t.sig[:0], b[s.start:s.end]...)
 		t.sigUsed = false
 	}
-	if s := field(b, delta, "reasoning_text"); isString(b, s) && len(interior(b, s)) > 0 && t.g.includeThoughts {
+	if s := dm[1]; isString(b, s) && len(interior(b, s)) > 0 && t.g.includeThoughts {
 		t.textChunk(b[s.start:s.end], true)
 	}
-	if s := field(b, delta, "content"); isString(b, s) && len(interior(b, s)) > 0 {
+	if s := dm[2]; isString(b, s) && len(interior(b, s)) > 0 {
 		t.textChunk(b[s.start:s.end], false)
 	}
-	forEachElem(b, field(b, delta, "tool_calls"), func(k span) bool {
-		ti, _ := parseInt(bytes.TrimSpace(b[field(b, k, "index").start:field(b, k, "index").end]))
+	forEachElem(b, dm[3], func(k span) bool {
+		var km [3]span
+		fields(b, k, km[:], "index", "id", "function")
+		ti, _ := parseInt(bytes.TrimSpace(b[km[0].start:km[0].end]))
 		key := uint32(ci)<<16 | uint32(ti)
 		var acc *gemCallAcc
 		for i := range t.calls {
@@ -646,14 +654,15 @@ func (t *gemStream) choice(b []byte, c span) {
 			t.calls = append(t.calls, gemCallAcc{key: key})
 			acc = &t.calls[len(t.calls)-1]
 		}
-		if id := strValue(b, field(b, k, "id")); id != "" && acc.id == "" {
+		if id := strValue(b, km[1]); id != "" && acc.id == "" {
 			acc.id = id
 		}
-		fn := field(b, k, "function")
-		if n := strValue(b, field(b, fn, "name")); n != "" && acc.name == "" {
+		var fm [2]span
+		fields(b, km[2], fm[:], "name", "arguments")
+		if n := strValue(b, fm[0]); n != "" && acc.name == "" {
 			acc.name = n
 		}
-		if a := field(b, fn, "arguments"); isString(b, a) {
+		if a := fm[1]; isString(b, a) {
 			before := len(acc.args)
 			acc.args, _ = appendUnquoted(acc.args, b[a.start:a.end])
 			t.argBytes += len(acc.args) - before
@@ -666,7 +675,7 @@ func (t *gemStream) choice(b []byte, c span) {
 		return
 	}
 	t.sendReadyCalls()
-	if f := mapFinish(strValue(b, field(b, c, "finish_reason"))); f != "" {
+	if f := mapFinish(strValue(b, cm[2])); f != "" {
 		t.flushCalls()
 		t.finish = mergeFinish(t.finish, f)
 		t.state = gsFinished

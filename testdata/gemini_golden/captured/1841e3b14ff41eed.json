@@ -1,0 +1,6 @@
+{"contents":[
+	 {"role":"user","parts":[{"text":"go"}]},
+	 {"role":"model","parts":[{"functionCall":{"id":"A1","name":"x","args":{}}},{"functionCall":{"id":"B1","name":"y"}},{"functionCall":{"name":"z"}}]},
+	 {"role":"user","parts":[{"functionResponse":{"id":"B1","name":"y","response":{"result":"yy"}}},{"functionResponse":{"id":"A1","name":"A1","response":{"result":"xx"}}},{"text":"and?"}]},
+	 {"role":"user","parts":[{"functionResponse":{"name":"ghost","response":{"result":"boo"}}}]}
+	]}

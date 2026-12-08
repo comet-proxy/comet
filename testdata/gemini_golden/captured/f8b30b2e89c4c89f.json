@@ -1,0 +1,1 @@
+{"contents":[{"role":"user","parts":[{"text":"weather?"}]}],"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}

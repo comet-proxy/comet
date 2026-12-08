@@ -1,0 +1,1 @@
+{"contents":[{"role":"user","parts":[{"text":"read"}]},{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true},"parts":[{"inlineData":{"mimeType":"text/plain","data":"cGxhaW4gZmlsZSBib2R5"}},{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjQ="}}]}}]}]}
