@@ -156,6 +156,22 @@ func (bb *bodyBuf) replace(out []byte) {
 	bb.b = out
 }
 
+// swap is replace for the retry paths, where an earlier attempt's reader may
+// still be read by the transport (HTTP/2 can answer before the request body
+// is sent): it returns a new body holding nb (not pooled), charged to the same
+// budget without waiting, and drops the caller's reference on bb. bb, its
+// buffers and its reservation live on until the last earlier reader closes.
+// The caller must hold a reference on bb and use only the result afterwards.
+func (bb *bodyBuf) swap(nb []byte) *bodyBuf {
+	n := &bodyBuf{b: nb, bud: bb.bud, cost: int64(len(nb))}
+	n.refs.Store(1)
+	if n.bud != nil {
+		n.bud.resize(0, n.cost)
+	}
+	bb.release()
+	return n
+}
+
 // own registers an extra pooled buffer to free together with the body.
 func (bb *bodyBuf) own(b []byte) { bb.bufs = append(bb.bufs, b) }
 

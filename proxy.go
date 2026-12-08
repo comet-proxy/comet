@@ -159,12 +159,14 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	if len(edits) > 0 {
 		dst := getBuf(len(bb.b) + 256)
 		out := applyEdits(bb.b, edits, dst)
-		if cap(out) == cap(dst) {
-			bb.own(out)
-		} else {
+		if cap(out) != cap(dst) {
 			putBuf(dst)
 		}
-		bb.b = out
+		// Sole holder of the body (no reader exists yet), and nothing below
+		// uses spans of the old bytes: ri.modelSpan and ri.edits are done
+		// with, the edits' rep are copies, marksInEdits works on out. The old
+		// buffer goes back at once and the reservation follows len(out).
+		bb.replace(out)
 		ri.marked = false
 		switch {
 		case !fit:
@@ -277,7 +279,7 @@ retry:
 		if s.cfg.StripStale && !strippedStale {
 			strippedStale = true
 			if nb := stripEncryptedReasoning(bb.b); nb != nil {
-				bb.b, ri.marked = nb, false
+				bb, ri.marked = bb.swap(nb), false
 				s.stats.attempts.add("stale_reasoning")
 				goto retry
 			}
@@ -300,7 +302,7 @@ retry:
 		// a corrupt image or an ICC profile Copilot cannot handle
 		cleaned = true
 		if nb := s.cleanImages(bb.b, upEp); nb != nil {
-			bb.b, ri.marked = nb, false
+			bb, ri.marked = bb.swap(nb), false
 			s.stats.imageRetries.Add(1)
 			s.stats.attempts.add("image_clean")
 			goto retry
