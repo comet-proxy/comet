@@ -41,15 +41,21 @@ type clientAccounts struct {
 	m  map[string]*clientAcct
 }
 
+// get returns the token's account, creating it on first sight; nil if the
+// value is not a GitHub token. A cached token costs one map lookup: the
+// account (and its sha256-derived id) is built only on a miss.
 func (c *clientAccounts) get(token string) *clientAcct {
-	a, ok := newAccount(token)
-	if !ok {
+	if _, ok := classifyToken(token); !ok {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ca := c.m[token]; ca != nil {
 		return ca
+	}
+	a, ok := newAccount(token)
+	if !ok {
+		return nil
 	}
 	if c.m == nil {
 		c.m = map[string]*clientAcct{}
@@ -115,9 +121,17 @@ func client(ctx context.Context) *clientAcct {
 	return ca
 }
 
-// presentedKeys lists every credential the request carries.
+// presentedKeys lists every credential the request carries, in the order
+// they are tried. It is small enough to inline, so the backing array lives in
+// the caller's frame unless the caller keeps the slice.
 func presentedKeys(r *http.Request, gemini bool) []string {
-	var out []string
+	var buf [maxPresentedKeys]string
+	return appendPresentedKeys(buf[:0], r, gemini)
+}
+
+const maxPresentedKeys = 5 // x-goog-api-key, x-api-key, api-key, bearer, ?key=
+
+func appendPresentedKeys(out []string, r *http.Request, gemini bool) []string {
 	add := func(k string) {
 		if k = strings.TrimSpace(k); k != "" {
 			out = append(out, k)
