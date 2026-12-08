@@ -6,7 +6,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"sort"
 	"strconv"
 )
@@ -37,11 +39,30 @@ func skipString(b []byte, i int) (int, bool) {
 	}
 	j := i + 1
 	for {
-		k := bytes.IndexByte(b[j:], '"')
-		if k < 0 {
-			return len(b), false
+		// The next quote. Quotes that are close together (escaped ones in
+		// code or JSON text) are found eight bytes at a time, as in
+		// scanMarks; after swarHop bytes without one, IndexByte takes over,
+		// so a long run without quotes (base64) still goes at memchr speed
+		// without paying its entry cost at every escaped quote.
+		q := -1
+		for end := j + swarHop; j < end && j+8 <= len(b); j += 8 {
+			x := binary.LittleEndian.Uint64(b[j:]) ^ (swarLo * '"')
+			// the lowest set bit marks the first quote (bytes above it may be marked wrongly)
+			if t := (x - swarLo) &^ x & swarHi; t != 0 {
+				q = j + bits.TrailingZeros64(t)>>3
+				break
+			}
 		}
-		q := j + k
+		if q < 0 {
+			k := bytes.IndexByte(b[j:], '"')
+			if k < 0 {
+				return len(b), false
+			}
+			q = j + k
+		}
+		if b[q-1] != '\\' { // q > i, and b[i] is the opening quote
+			return q + 1, true
+		}
 		// count preceding backslashes
 		n := 0
 		for p := q - 1; p > i && b[p] == '\\'; p-- {
@@ -58,6 +79,11 @@ func skipString(b []byte, i int) (int, bool) {
 // Containers are skipped by bracket counting (strings are skipped properly);
 // nesting deeper than maxJSONDepth fails.
 func skipValue(b []byte, i int) (int, bool) {
+	return skipValueDepth(b, i, maxJSONDepth)
+}
+
+// skipValueDepth is skipValue with nesting limited to limit levels.
+func skipValueDepth(b []byte, i, limit int) (int, bool) {
 	if i >= len(b) {
 		return i, false
 	}
@@ -76,7 +102,7 @@ func skipValue(b []byte, i int) (int, bool) {
 				continue
 			case '{', '[':
 				depth++
-				if depth > maxJSONDepth {
+				if depth > limit {
 					return i, false
 				}
 			case '}', ']':
@@ -117,9 +143,31 @@ func (m member) found() bool { return m.value.ok() }
 // key, the last occurrence (encoding/json semantics). Keys are compared on
 // their raw bytes, so wanted keys must not need escaping.
 func scanTop(b []byte, out []member, keys ...string) bool {
+	return scanTopEnds(b, out, nil, 0, keys...)
+}
+
+// arrEnds is what arrayEnds returns: the first and the last element of an
+// array and the number of elements.
+type arrEnds struct {
+	first, last span
+	n           int
+}
+
+// scanTopEnds is scanTop that also sets ends[k], for each wanted key k whose
+// bit is set in walk (k < len(ends)), to arrayEnds of that key's value: of
+// its last occurrence, zero when that value is not an array. Such an array
+// is read once, element by element, instead of once by skipValue here and
+// again by arrayEnds. The result, out and ends are exactly what scanTop and
+// then arrayEnds give, malformed input included: where the element walk
+// cannot vouch for that (see walkArray), the array is read the old way.
+func scanTopEnds(b []byte, out []member, ends []arrEnds, walk uint64, keys ...string) bool {
 	for k := range out {
 		out[k] = member{}
 	}
+	for k := range ends {
+		ends[k] = arrEnds{}
+	}
+	wantEnds := func(k int) bool { return k < len(ends) && k < 64 && walk&(1<<uint(k)) != 0 }
 	i := skipWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
 		return false
@@ -143,13 +191,33 @@ func scanTop(b []byte, out []member, keys ...string) bool {
 			return false
 		}
 		i = skipWS(b, i+1)
-		ve, ok := skipValue(b, i)
-		if !ok {
+		arr := false
+		if walk != 0 && i < len(b) && b[i] == '[' {
+			for k, want := range keys {
+				if k < len(out) && wantEnds(k) && string(key) == want {
+					arr = true
+				}
+			}
+		}
+		var ve int
+		var e arrEnds
+		if arr {
+			if e, ve, ok = walkArray(b, i); !ok {
+				// the old way: bracket counting, then the element walk inside it
+				if ve, ok = skipValue(b, i); !ok {
+					return false
+				}
+				e.first, e.last, e.n = arrayEnds(b, span{i, ve})
+			}
+		} else if ve, ok = skipValue(b, i); !ok {
 			return false
 		}
 		for k, want := range keys {
 			if k < len(out) && string(key) == want {
 				out[k] = member{key: ks, value: span{i, ve}}
+				if wantEnds(k) {
+					ends[k] = e // zero when the value is not an array
+				}
 			}
 		}
 		i = skipWS(b, ve)
@@ -165,6 +233,65 @@ func scanTop(b []byte, out []member, keys ...string) bool {
 		i = skipWS(b, i+1)
 	}
 	return false
+}
+
+// walkArray reads the array at b[i] == '[' element by element, as arrayEnds
+// does, and returns its ends and the index just past it. ok=false tells the
+// caller to fall back to skipValue + arrayEnds; it is returned wherever the
+// element walk and skipValue's bracket counting might disagree:
+//
+//   - the walk does not end at a ']' ("[1}", "[,,]", "[1 x", a truncated
+//     element): arrayEnds then keeps what it collected before, while
+//     skipValue may still accept the array;
+//   - a container element nests maxJSONDepth levels: alone it passes, inside
+//     the array bracket counting goes one level deeper and fails;
+//   - a scalar element holds '"', '[' or '{', which bracket counting reads
+//     as the start of a string or a container.
+//
+// Otherwise bracket counting from b[i] sees the '[' (depth 1), whitespace
+// and commas, which it ignores, each container element exactly as skipValue
+// on the element alone but one level deeper (so it is back at depth 1 on the
+// same byte), each string element through the same skipString, each scalar
+// as plain bytes, and then the closing ']' at depth 1: skipValue(b, i) is
+// (end, true). Every element ends before that ']', and skipString, skipValue
+// and nextElem read nothing past where they stop, so arrayEnds on span{i,
+// end}, which cuts the buffer at end, sees the same elements.
+func walkArray(b []byte, i int) (e arrEnds, end int, ok bool) {
+	j := i + 1
+	for {
+		j = skipWS(b, j)
+		if j < len(b) && b[j] == ',' {
+			j = skipWS(b, j+1)
+		}
+		if j >= len(b) {
+			return arrEnds{}, 0, false
+		}
+		var ve int
+		switch b[j] {
+		case ']':
+			return e, j + 1, true
+		case '{', '[':
+			ve, ok = skipValueDepth(b, j, maxJSONDepth-1)
+		case '"':
+			ve, ok = skipString(b, j)
+		default:
+			ve, ok = skipValue(b, j)
+			for p := j; ok && p < ve; p++ {
+				if c := b[p]; c == '"' || c == '[' || c == '{' {
+					ok = false
+				}
+			}
+		}
+		if !ok {
+			return arrEnds{}, 0, false
+		}
+		if e.n == 0 {
+			e.first = span{j, ve}
+		}
+		e.last = span{j, ve}
+		e.n++
+		j = ve
+	}
 }
 
 // nextElem iterates array elements: call with i = index just after '[' (or
@@ -185,7 +312,8 @@ func nextElem(b []byte, i int) (span, int, bool) {
 	return span{i, e}, e, true
 }
 
-// lastElem returns the last element of the array at sp, and the first one.
+// arrayEnds returns the first and the last element of the array at sp and
+// the number of elements; after a malformed element, what came before it.
 func arrayEnds(b []byte, sp span) (first, last span, n int) {
 	if !sp.ok() || b[sp.start] != '[' {
 		return
@@ -243,6 +371,24 @@ func field(b []byte, sp span, key string) span {
 		return span{}
 	}
 	return span{sp.start + m[0].value.start, sp.start + m[0].value.end}
+}
+
+// fieldsOf is field for several keys in one pass over the object at sp:
+// out[k].value is field(b, sp, keys[k]) (span{} when absent or when the
+// object is malformed), out[k].key the absolute index of that key.
+func fieldsOf(b []byte, sp span, out []member, keys ...string) {
+	if !sp.ok() || b[sp.start] != '{' || !scanTop(b[sp.start:sp.end], out, keys...) {
+		for k := range out {
+			out[k] = member{}
+		}
+		return
+	}
+	for k := range out {
+		if out[k].found() {
+			out[k].key += sp.start
+			out[k].value = span{sp.start + out[k].value.start, sp.start + out[k].value.end}
+		}
+	}
 }
 
 func isTrue(b []byte, sp span) bool {
