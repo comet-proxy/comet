@@ -55,19 +55,23 @@ func heapInUse() uint64 {
 	return ms.HeapAlloc
 }
 
-// TestCatalogHeapPerAccount reports the heap each cached account costs when
-// all of them carry the same realistic list, with the Gemini list rendered.
-// It measures; it does not assert (the race detector changes the numbers).
+// TestCatalogHeapPerAccount: accounts that carry the same realistic list
+// (Gemini list rendered) cost next to nothing each, because the list is
+// shared. Before sharing each cost about 227 KB. With -v it also reports the
+// cost when every account has a list of its own.
 func TestCatalogHeapPerAccount(t *testing.T) {
-	if testing.Short() {
-		t.Skip("measurement")
+	if testing.Short() || raceEnabled {
+		t.Skip("heap measurement")
 	}
-	for _, same := range []bool{true, false} {
-		measureCatalogHeap(t, same)
+	if per := measureCatalogHeap(t, true); per > 16<<10 {
+		t.Fatalf("accounts with the same list cost %d bytes each: the list is not shared", per)
+	}
+	if testing.Verbose() {
+		measureCatalogHeap(t, false)
 	}
 }
 
-func measureCatalogHeap(t *testing.T, same bool) {
+func measureCatalogHeap(t *testing.T, same bool) int64 {
 	body := realisticModels(40, "")
 	const n = 200
 	bodies := make([][]byte, n)
@@ -90,7 +94,9 @@ func measureCatalogHeap(t *testing.T, same bool) {
 		accts[i] = ca
 	}
 	after := heapInUse()
-	t.Logf("same list=%v: list %d bytes, %d models; heap per account %d bytes (%d accounts)", same, len(body), 40, int64(after-before)/n, n)
+	per := (int64(after) - int64(before)) / n
+	t.Logf("same list=%v: list %d bytes, %d models; heap per account %d bytes (%d accounts)", same, len(body), 40, per, n)
 	runtime.KeepAlive(accts)
 	runtime.KeepAlive(bodies)
+	return per
 }

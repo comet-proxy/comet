@@ -452,11 +452,11 @@ func geminiModels(cat *catalog) *gemModels {
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(d.body, &doc)
-	type span struct {
+	type rowAt struct { // a row's place in list (not the package's span type)
 		id         string
 		start, end int
 	}
-	spans := make([]span, 0, len(doc.Data))
+	spans := make([]rowAt, 0, len(doc.Data))
 	list := []byte(`{"models":[`)
 	for _, m := range doc.Data {
 		// only models the chat translation can serve: declared chat endpoint,
@@ -498,7 +498,7 @@ func geminiModels(cat *catalog) *gemModels {
 		}
 		row = append(row, `,"supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]}`...)
 		list = row
-		spans = append(spans, span{m.ID, start, len(list)})
+		spans = append(spans, rowAt{m.ID, start, len(list)})
 	}
 	list = append(list, "]}"...)
 	// one exactly sized copy, shared by the list and its rows
