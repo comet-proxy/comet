@@ -133,10 +133,15 @@ func mergeChoices(body []byte) ([]byte, bool) {
 }
 
 // toolIndexer renumbers streamed tool calls 0, 1, 2… in order of appearance.
+// A rewritten line is built in buffers the indexer reuses, as idPinner does:
+// it is valid until the next fixLine, and lineFilter.feed copies it at once.
 type toolIndexer struct {
 	lineFilter
 	idx   map[int64]int64
 	edits []edit
+	reps  []byte // the new indexes of one line, one after another
+	fixed []byte // the payload with edits applied
+	line  []byte // the rewritten line
 }
 
 var toolCallsKey = []byte(`"tool_calls"`)
@@ -155,6 +160,7 @@ func (t *toolIndexer) fixLine(line []byte) []byte {
 		return line
 	}
 	t.edits = t.edits[:0]
+	t.reps = t.reps[:0]
 	forEachElem(js, m[0].value, func(c span) bool {
 		forEachElem(js, field(js, field(js, c, "delta"), "tool_calls"), func(k span) bool {
 			sp := field(js, k, "index")
@@ -168,7 +174,11 @@ func (t *toolIndexer) fixLine(line []byte) []byte {
 				t.idx[up] = want
 			}
 			if want != up {
-				t.edits = append(t.edits, edit{span: sp, rep: strconv.AppendInt(nil, want, 10)})
+				// Should reps grow, the edits made so far keep the old
+				// array, whose bytes do not change.
+				n := len(t.reps)
+				t.reps = strconv.AppendInt(t.reps, want, 10)
+				t.edits = append(t.edits, edit{span: sp, rep: t.reps[n:len(t.reps):len(t.reps)]})
 			}
 			return true
 		})
@@ -177,5 +187,7 @@ func (t *toolIndexer) fixLine(line []byte) []byte {
 	if len(t.edits) == 0 {
 		return line
 	}
-	return spliceLine(line, js, applyEdits(js, t.edits, nil), start)
+	t.fixed = applyEdits(js, t.edits, t.fixed)
+	t.line = spliceLine(t.line, line, js, t.fixed, start)
+	return t.line
 }

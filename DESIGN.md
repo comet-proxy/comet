@@ -388,7 +388,7 @@ func normalizeClaudeID(id string) string
    - `response.id` 统一成第一次出现的那个。Copilot 只在 WebSocket 上支持 `previous_response_id`，HTTP 客户端不会拿这个 id 去续接，所以改写不影响续接。
    - compaction 条目在快照里沿用 `output_item.done` 给出的 `encrypted_content`，因为 Copilot 会在快照里重新包装一次。
 
-   不做这些，Codex 会把同一段回答显示两遍，按 id 合并终态快照的客户端（AI SDK、OpenCode）会把每个条目再加一遍。实现为逐行扫描加原地拼接，只处理含 `"output_index"` 或 `"response"` 的行。它使这一条路径不再是纯零拷贝，所以提供 `COMET_PIN_ITEM_IDS=0` 关闭，默认开启。
+   不做这些，Codex 会把同一段回答显示两遍，按 id 合并终态快照的客户端（AI SDK、OpenCode）会把每个条目再加一遍。实现为逐行扫描，只处理含 `"output_index"` 或 `"response"` 的行；要改写的行在 pinner 复用的缓冲里拼好，流开始之后改写一行不分配（6.7）。它使这一条路径不再是纯零拷贝，所以提供 `COMET_PIN_ITEM_IDS=0` 关闭，默认开启。
 
 ### 5.5 响应透传（`stream.go`）
 
@@ -545,11 +545,11 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | 基准 | 断言目标 | 2026-12-08 实测 |
 |---|---|---|
 | `BenchmarkScanRequest`，分 1KB、100KB、5MB（含 base64 图片）三档 | 0 allocs/op；5MB 档以 GB/s 计 | 1KB 2.13 → 1.23 µs；100KB 12.1 → 4.6 µs；5MB 540 → 177–183 µs（约 29 GB/s，请求体几乎全是一个长字符串，是最好情况）；实测 1 alloc/op（24 B，与请求体大小无关），没有达到 0 |
-| `BenchmarkApplyEdits` | 1 alloc/op（目标缓冲来自池时为 0） | |
+| `BenchmarkApplyEdits` | 1 alloc/op（目标缓冲来自池时为 0） | 2.9 µs / 96 B / 3 allocs → 2.7 µs / 24 B / 1 alloc（改前指 9d8ce89）。剩下的 1 次是基准自己把 `rep` 转成 `[]byte`，`applyEdits` 本身不再分配 |
 | `BenchmarkNormalizeClaudeID` | 0 allocs/op | |
 | `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op | 635 ns / 104 B / 3 allocs → 198 ns / 0 B / 0 allocs |
 | `BenchmarkCatalogLookup`（`catalog_mem_test.go`，查账号目录） | 记录 allocs/op | 57 ns，0 allocs |
-| `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.04 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.5 µs，7 allocs / 432 B，见下 |
+| `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下 |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
 | `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s） |
 | `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs |
@@ -560,7 +560,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 图片与附件的基准（`BenchmarkFitImagesMessages50`、`BenchmarkConvertAttachmentsRepeatedDocx`、`BenchmarkAttachmentTextRepeatedDocx`）见 14.6、14.7，Gemini 的见 13.13。
 
-`BenchmarkRelaySSE` 的 responses 档每块 7 次分配都在 `idPinner.fixLine` 里：`strValue` 把事件 `type` 转成 `string`（1 次），`quoteJSON` 经 `json.Marshal` 编码要写回的 id（3 次），`applyEdits` 以 nil 为目标生成新的 JSON（2 次），`spliceLine` 拼回 SSE 行（1 次）。只有开着 `COMET_PIN_ITEM_IDS`（默认开）的 Responses 流才走这条路径，5.4 已说明它不是零拷贝。测试用的 `ResponseWriter` 实现了 `SetWriteDeadline`，与 `net/http` 的一样；不实现时 `ResponseController` 每次都返回一个新包装的 `ErrNotSupported`，会多出每块 2 次分配。真实 socket 上设写期限的成本不在这个数字里。
+`BenchmarkRelaySSE` 的 responses 档原来每块有 7 次分配，都在 `idPinner.fixLine` 里：`strValue` 把事件 `type` 转成 `string`（1 次），`quoteJSON` 经 `json.Marshal` 编码要写回的 id（3 次），`applyEdits` 以 nil 为目标生成新的 JSON（2 次：`sort.Slice` 排序，只有一条改写也分配；输出缓冲），`spliceLine` 拼回 SSE 行（1 次）。现在事件类型用 `strEquals` 直接比较；每个固定的 id 在记下时就用 `quoteJSON` 编码好一次，和 id 存在一起；改写后的 JSON 和整行写进 pinner 自己复用的两个缓冲；`applyEdits` 只有一条改写时不排序，多条时用 `slices.SortFunc`（与 `sort.Slice` 是同一套 pdqsort，起点相同的改写排出来的顺序也相同），不再分配。所以流开始之后，改写一行不分配。返回的行只保证活到下一次调用，`lineFilter.feed` 拿到后立即追加进输出，没有别的调用方。`toolIndexer` 改写工具调用编号时也一样。只有开着 `COMET_PIN_ITEM_IDS`（默认开）的 Responses 流才走这条路径，5.4 已说明它不是零拷贝：改写的行仍要复制一遍。新旧实现的输出逐字节相同，旧代码留在 `streamref_test.go`，`streamequiv_test.go` 和 `chatfix_equiv_test.go` 在随机切块的流上对比两者。测试用的 `ResponseWriter` 实现了 `SetWriteDeadline`，与 `net/http` 的一样；不实现时 `ResponseController` 每次都返回一个新包装的 `ErrNotSupported`，会多出每块 2 次分配。真实 socket 上设写期限的成本不在这个数字里。
 
 另有 `scripts/soak.sh`：对假上游开 200 条慢速流持续 5 分钟，读 `/stats` 里的内存数字，超过 60MB 则失败。CI 里不跑它，发版前手动跑。
 
