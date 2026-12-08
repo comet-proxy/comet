@@ -418,19 +418,24 @@ func (s *server) writeGeminiFailure(w http.ResponseWriter, f *failure) {
 // --- model list ---
 
 type gemModels struct {
-	src  *[]byte
 	list []byte
-	byID map[string][]byte
+	byID map[string][]byte // each row is a slice of list
 }
 
-// geminiModels converts the catalog's list, cached until the list changes.
+var noGemModels = &gemModels{list: []byte(`{"models":[]}`), byID: map[string][]byte{}}
+
+// geminiModels converts the catalog's list once per distinct list: the
+// result is kept with the shared catData, so every account with that list
+// uses it.
 // bodyscan: bounded: the model catalog, not a request
 func geminiModels(cat *catalog) *gemModels {
-	src := cat.rendered.Load()
-	if c := cat.gem.Load(); c != nil && c.src == src {
+	d := cat.data.Load()
+	if d == nil {
+		return noGemModels
+	}
+	if c := d.gem.Load(); c != nil {
 		return c
 	}
-	c := &gemModels{src: src, byID: map[string][]byte{}}
 	var doc struct {
 		Data []struct {
 			ID           string   `json:"id"`
@@ -446,11 +451,13 @@ func geminiModels(cat *catalog) *gemModels {
 			} `json:"capabilities"`
 		} `json:"data"`
 	}
-	if src != nil {
-		_ = json.Unmarshal(*src, &doc)
+	_ = json.Unmarshal(d.body, &doc)
+	type span struct {
+		id         string
+		start, end int
 	}
+	spans := make([]span, 0, len(doc.Data))
 	list := []byte(`{"models":[`)
-	n := 0
 	for _, m := range doc.Data {
 		// only models the chat translation can serve: declared chat endpoint,
 		// or (no endpoint list) a chat-type model
@@ -461,7 +468,11 @@ func geminiModels(cat *catalog) *gemModels {
 		} else if m.Capabilities.Type != "" && m.Capabilities.Type != "chat" {
 			continue
 		}
-		row := []byte(`{"name":`)
+		if len(spans) > 0 {
+			list = append(list, ',')
+		}
+		start := len(list)
+		row := append(list, `{"name":`...)
 		row = append(row, quoteJSON("models/"+m.ID)...)
 		row = append(row, `,"baseModelId":`...)
 		row = append(row, quoteJSON(m.ID)...)
@@ -486,15 +497,18 @@ func geminiModels(cat *catalog) *gemModels {
 			row = strconv.AppendInt(row, l, 10)
 		}
 		row = append(row, `,"supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]}`...)
-		c.byID[m.ID] = row
-		if n > 0 {
-			list = append(list, ',')
-		}
-		n++
-		list = append(list, row...)
+		list = row
+		spans = append(spans, span{m.ID, start, len(list)})
 	}
-	c.list = append(list, "]}"...)
-	cat.gem.Store(c)
+	list = append(list, "]}"...)
+	// one exactly sized copy, shared by the list and its rows
+	c := &gemModels{list: append(make([]byte, 0, len(list)), list...), byID: make(map[string][]byte, len(spans))}
+	for _, sp := range spans {
+		c.byID[sp.id] = c.list[sp.start:sp.end:sp.end]
+	}
+	if !d.gem.CompareAndSwap(nil, c) {
+		return d.gem.Load() // another request converted it first
+	}
 	return c
 }
 
