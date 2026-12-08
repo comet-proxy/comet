@@ -340,10 +340,94 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	return applyEdits(b, all, make([]byte, 0, total+64))
 }
 
-// imageSide returns the longer side of an image from its header, 0 if unknown.
 // side returns the longer side of the image, 0 if unknown. PNG and GIF keep
 // the size in the first bytes; a JPEG may need more (EXIF comes first).
 func (r imgRef) side(b []byte) int {
+	if n, ok := r.sideHeader(b); ok {
+		return n
+	}
+	return r.sideDecode(b)
+}
+
+// sideHeader is side for a PNG or GIF payload whose first 4 KiB are plain
+// base64, without decoding or copying them: the size is in the first 24
+// bytes. ok=false: anything else, left to sideDecode.
+//
+// It gives what sideDecode gives. That decodes the first 4096 characters
+// (fewer if the payload is shorter; escaped slashes undone) and returns 0 on
+// a decoding error. Characters from the alphabet alone, L of them, always
+// decode, to L/4*3 bytes, and leave nothing to undo. Then:
+//   - PNG: pngHeaderOK reads bytes 8..24 only, so the first 32 characters
+//     settle it;
+//   - GIF (exact GIF87a / GIF89a header, which image.DecodeConfig hands to
+//     image/gif): DecodeConfig reads the 13-byte screen descriptor and the
+//     global colour table, if the flag in byte 10 says there is one, and
+//     fails (side 0) when the decoded prefix is shorter than that.
+func (r imgRef) sideHeader(b []byte) (int, bool) {
+	in := interior(b, r.data)
+	if r.url {
+		if i := bytes.IndexByte(in[:min(len(in), 256)], ','); i >= 0 {
+			in = in[i+1:]
+		}
+	}
+	in = in[:min(len(in), 4<<10)]
+	if len(in) < 32 || !b64Plain(in[:32]) {
+		return 0, false
+	}
+	var h [24]byte
+	if n, err := base64.StdEncoding.Decode(h[:], in[:32]); err != nil || n != len(h) {
+		return 0, false
+	}
+	var side, need int
+	switch {
+	case pngHeaderOK(h[:]):
+		side = int(max(binary.BigEndian.Uint32(h[16:20]), binary.BigEndian.Uint32(h[20:24])))
+	case string(h[:6]) == "GIF87a" || string(h[:6]) == "GIF89a":
+		side = max(int(h[6])+int(h[7])<<8, int(h[8])+int(h[9])<<8)
+		need = 13
+		if h[10]&0x80 != 0 {
+			need += 3 << (1 + h[10]&7)
+		}
+	default:
+		return 0, false
+	}
+	if !b64Plain(in[32:]) {
+		return 0, false
+	}
+	if len(in)/4*3 < need {
+		return 0, true // a GIF cut short in its colour table: DecodeConfig fails
+	}
+	return side, true
+}
+
+// b64Std marks the characters of the standard base64 alphabet (no padding).
+var b64Std = func() (t [256]bool) {
+	for _, c := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+		t[c] = true
+	}
+	return
+}()
+
+// b64Plain reports whether s holds only base64 alphabet characters.
+func b64Plain(s []byte) bool {
+	for len(s) >= 8 {
+		if !b64Std[s[0]] || !b64Std[s[1]] || !b64Std[s[2]] || !b64Std[s[3]] ||
+			!b64Std[s[4]] || !b64Std[s[5]] || !b64Std[s[6]] || !b64Std[s[7]] {
+			return false
+		}
+		s = s[8:]
+	}
+	for _, c := range s {
+		if !b64Std[c] {
+			return false
+		}
+	}
+	return true
+}
+
+// sideDecode is side by decoding: the first 4 KiB of base64, and up to 256
+// KiB for a JPEG whose frame header comes after them.
+func (r imgRef) sideDecode(b []byte) int {
 	for _, n := range []int{4 << 10, 256 << 10} {
 		b64 := r.head(b, n)
 		head, err := base64.StdEncoding.DecodeString(b64[:len(b64)/4*4])
