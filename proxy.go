@@ -172,12 +172,14 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			// bodyscan: gated: a request with an image marker and edits: an edit may have removed the marker
 			mayImage = scanMarks(out, img) != 0
 		default: // no marker before: only the edits can have brought one
+			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits above sorted them)
 			mayImage = marksInEdits(out, edits, img) != 0
 		}
 	}
 
 	if nb := s.fitImagesIf(r.Context(), ep, bb.b, mayImage); nb != nil {
 		bb.replace(nb) // still the sole holder
+		ri.marked = false
 		le.upIn = int64(len(nb))
 	}
 
@@ -275,7 +277,7 @@ retry:
 		if s.cfg.StripStale && !strippedStale {
 			strippedStale = true
 			if nb := stripEncryptedReasoning(bb.b); nb != nil {
-				bb.b = nb
+				bb.b, ri.marked = nb, false
 				s.stats.attempts.add("stale_reasoning")
 				goto retry
 			}
@@ -298,7 +300,7 @@ retry:
 		// a corrupt image or an ICC profile Copilot cannot handle
 		cleaned = true
 		if nb := s.cleanImages(bb.b, upEp); nb != nil {
-			bb.b = nb
+			bb.b, ri.marked = nb, false
 			s.stats.imageRetries.Add(1)
 			s.stats.attempts.add("image_clean")
 			goto retry

@@ -124,6 +124,7 @@ var markTokens = func() []string {
 	for _, nd := range allNeedles {
 		toks = append(toks, nd, nd, nd[:len(nd)-1], nd[1:], nd[:len(nd)/2], nd[len(nd)/2:])
 	}
+	toks = append(toks, strings.Repeat("p", 70), strings.Repeat("ppr", 30)) // enough 'p' for the fallback of attachWords
 	return toks
 }()
 
@@ -146,7 +147,8 @@ func TestMarkSpanCoversNeedles(t *testing.T) {
 // Every needle alone, at either end of a buffer, cut short by the buffer's
 // end, overlapping itself and overlapping each other needle.
 func TestMarksPlacement(t *testing.T) {
-	pads := []string{"", `"`, `x`, `c`, `\`, ` `, `{"a":"b"}`, strings.Repeat("QUJD", 40), strings.Repeat(`"`, 9), strings.Repeat("p", 9), `ppr`, `app`}
+	pads := []string{"", `"`, `x`, `c`, `\`, ` `, `{"a":"b"}`, strings.Repeat("QUJD", 40), strings.Repeat(`"`, 9), strings.Repeat("p", 9), `ppr`, `app`,
+		strings.Repeat("p", 150), strings.Repeat("pr", 90), strings.Repeat("ap", 90), strings.Repeat("p", 80) + "wordprocessingm"} // the last four: dense enough for the fallback of attachWords
 	n := 0
 	for _, nd := range allNeedles {
 		for cut := 0; cut <= len(nd); cut++ {
@@ -176,6 +178,24 @@ func TestMarksPlacement(t *testing.T) {
 		n++
 	}
 	t.Logf("%d placements", n)
+}
+
+// attachWords hands a body dense in 'p' to bytes.Contains from the 'p' at
+// which it gives up. Wherever that happens, before a needle, on its own 'p'
+// or after it, the answer is the old one.
+func TestAttachWordsFallback(t *testing.T) {
+	for _, nd := range []string{"wordprocessingml", "application/octet-stream", "application/zip", "wordprocessingm", "application/zi", "pplication/zip"} {
+		for _, unit := range []string{"p", "px", "pxxxxxx", "pr", "app"} {
+			for k := 0; k < 140; k++ {
+				pad := strings.Repeat(unit, k)
+				for _, b := range []string{pad + nd, pad + nd + pad, nd + pad, pad + "x" + nd + "x" + pad} {
+					if got, want := scanMarks([]byte(b), mkAttach) != 0, oldMayHaveAttachments([]byte(b)); got != want {
+						t.Fatalf("%d x %q around %q: attachment marker %v, was %v", k, unit, nd, got, want)
+					}
+				}
+			}
+		}
+	}
 }
 
 func TestMarksRandom(t *testing.T) {
@@ -298,12 +318,50 @@ func TestMarkerGatesThroughProxy(t *testing.T) {
 	if got[0].header.Get("Copilot-Vision-Request") != "true" {
 		t.Fatalf("no vision header: %v", got[0].header)
 	}
+	if n := h.s.stats.docxConverted.Load(); n != 1 {
+		t.Fatalf("docx converted: %d", n)
+	}
+
+	// The conversion takes the only image marker away with the file block:
+	// the answer must come from the new bytes, not from the pass over the old.
+	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":[`+
+		`{"type":"file","image_url":null,"file":{"filename":"plan.docx","file_data":"data:application/octet-stream;base64,`+doc+`"}},`+
+		`{"type":"text","text":"hi"}]}]}`, nil)
+	got = h.f.requests("/chat/completions")
+	if up := string(got[1].body); !strings.Contains(up, "quarterly numbers") || strings.Contains(up, "image_url") {
+		t.Fatalf("upstream body: %s", up)
+	}
+	if v := got[1].header.Get("Copilot-Vision-Request"); v != "" {
+		t.Fatalf("vision header %q for a body without an image", v)
+	}
+
+	// An edit brings the image marker in. Stripping the audio part re-encodes
+	// its message, which writes the key "image\u005furl" as "image_url"; the
+	// body had no marker before, has one after, and holds an image too wide
+	// for Claude (in a place the strip leaves alone), which must be shrunk as
+	// it was when fitImages searched the edited body itself.
+	wide := base64.StdEncoding.EncodeToString(plainPNG(t, 8200, 8))
+	edited := `{"model":"chat-m","messages":[{"role":"user","image\u005furl":1,"content":[` +
+		`{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}},` +
+		`{"type":"text","text":"hi","extra":{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + wide + `"}}}]}]}`
+	if scanMarks([]byte(edited), mkImageURL) != 0 {
+		t.Fatal("the request must not have the marker before the edit")
+	}
+	h.do(t, "/chat/completions", edited, nil)
+	got = h.f.requests("/chat/completions")
+	if up := got[2].body; !json.Valid(up) || scanMarks(up, mkImageURL) == 0 || bytes.Contains(up, []byte(wide)) || bytes.Contains(up, []byte("input_audio")) {
+		t.Fatalf("upstream body: %.300s", up)
+	}
+	if n := h.s.stats.imagesShrunk.Load(); n != 1 {
+		t.Fatalf("images shrunk: %d", n)
+	}
+
 	// no marker at all: byte for byte
 	plain := `{"model":"chat-m","messages":[{"role":"user","content":"the file type is \"image\", see image_url and a.docx"}]}`
 	h.do(t, "/chat/completions", plain, nil)
 	got = h.f.requests("/chat/completions")
-	if string(got[1].body) != plain || got[1].header.Get("Copilot-Vision-Request") != "" {
-		t.Fatalf("plain request changed: %s %v", got[1].body, got[1].header)
+	if string(got[3].body) != plain || got[3].header.Get("Copilot-Vision-Request") != "" {
+		t.Fatalf("plain request changed: %s %v", got[3].body, got[3].header)
 	}
 }
 
@@ -327,6 +385,7 @@ func BenchmarkMarkerGates(b *testing.B) {
 		benchCase{"chat base64", "", epChat, benchBody(5 << 20)},
 		benchCase{"worst quotes", "", epChat, bytes.Repeat([]byte(`"",`), 5<<20/3)},
 		benchCase{"worst letter p", "", epChat, bytes.Repeat([]byte(`px`), 5<<20/2)},
+		benchCase{"letter p in 12", "", epChat, bytes.Repeat([]byte(`lorem ipsum `), 5<<20/12)},
 	)
 	for _, c := range cases {
 		if c.ep == epGemini {

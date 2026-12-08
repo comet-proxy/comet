@@ -246,7 +246,8 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 
 // markers runs the request's one marker pass (markers.go) and remembers the
 // result: the image marker of the endpoint, plus what the pipeline put in
-// ri.want. Whoever replaces the body clears ri.marked.
+// ri.want. Whoever replaces or rewrites the body clears ri.marked, so that a
+// later call scans the new bytes.
 // bodyscan: hot: the one marker pass of a request; image, unsupported-part and attachment gates share it
 func (ri *reqInfo) markers(b []byte) markSet {
 	if !ri.marked {

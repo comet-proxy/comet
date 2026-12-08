@@ -188,12 +188,29 @@ func hasLit(b []byte, lit string) bool {
 // "a-pp-lication/"), so every occurrence is found from that 'p'. Of the
 // letters the three share (c i l n o p) it is the rarest in text; in base64
 // any letter comes up once in 64 bytes.
+//
+// Each 'p' costs a few nanoseconds, so a body with more than one in sixteen
+// bytes (no prose, no code, no base64) is handed to bytes.Contains, which is
+// the faster of the two there: that is what the gate was before.
 func attachWords(b []byte) bool {
 	const word, app = "wordprocessingml", "application/"
 	n := len(b)
+	seen := 0
 	for i := 0; i < n; {
 		p := nextByte(b, i, 'p', swarLo*'p')
 		if p < 0 {
+			return false
+		}
+		if seen++; seen > 64+p>>4 {
+			// every occurrence anchored before p has been checked; one
+			// anchored at p or later starts within markSpan bytes before p
+			rest := b[max(0, p-markSpan):]
+			for _, nd := range [...]string{word, app + "octet-stream", app + "zip"} {
+				// bodyscan: gated: only on a body with a 'p' in more than one of sixteen bytes
+				if bytes.Contains(rest, []byte(nd)) {
+					return true
+				}
+			}
 			return false
 		}
 		i = p + 1
@@ -216,8 +233,10 @@ func attachWords(b []byte) bool {
 	return false
 }
 
-// marksInEdits scans what edits wrote into out, the result of applyEdits
-// (which has sorted them). When the body had none of the wanted groups before
+// marksInEdits scans what edits wrote into out. out must be the result of
+// applyEdits on these very edits: applyEdits sorts the slice in place, and
+// the positions in out are computed from that order. Should the edits not be
+// in order after all, the whole of out is scanned. When the body had none of the wanted groups before
 // the edits, the result is exactly scanMarks(out, want): a needle that lies
 // wholly in bytes carried over was in the old body too, so every needle of
 // out touches an edit, and markSpan bytes on either side of what an edit
@@ -225,8 +244,12 @@ func attachWords(b []byte) bool {
 // bodyscan: gated: runs when a request has edits, over the bytes they wrote
 func marksInEdits(out []byte, edits []edit, want markSet) markSet {
 	var got markSet
-	delta := 0
+	delta, prev := 0, 0
 	for _, e := range edits {
+		if e.start < prev || e.end < e.start || e.start+delta+len(e.rep) > len(out) {
+			return scanMarks(out, want) // not what applyEdits left behind
+		}
+		prev = e.end
 		start := e.start + delta
 		end := start + len(e.rep)
 		delta += len(e.rep) - (e.end - e.start)

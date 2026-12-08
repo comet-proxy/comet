@@ -33,8 +33,12 @@ var scanPrimitives = map[string]bool{
 	"json.Unmarshal": true, "json.Valid": true, "json.NewDecoder": true,
 	"json.Marshal": true, "json.Compact": true, "json.Indent": true,
 	// comet's own whole-operand searches (markers.go)
-	"scanMarks": true,
+	"scanMarks": true, "marksInEdits": true, "attachWords": true, "nextByte": true,
 }
+
+// scanInternals are the functions of markers.go that make up scanMarks: the
+// calls between them are the pass itself, not further passes.
+var scanInternals = map[string]bool{"scanMarks": true, "attachWords": true, "nextByte": true}
 
 // substringSearch: the primitives that look for a needle.
 var substringSearch = map[string]bool{"bytes.Contains": true, "bytes.Index": true, "bytes.LastIndex": true, "bytes.Count": true}
@@ -98,18 +102,56 @@ func parseScanNote(text string) (class, reason string, ok bool) {
 	return strings.TrimSpace(class), strings.TrimSpace(reason), true
 }
 
-// quoteLed: is e a literal needle that starts with a double quote, as in
-// []byte(`"image_url"`)?
-func quoteLed(e ast.Expr) bool {
-	if c, ok := e.(*ast.CallExpr); ok && len(c.Args) == 1 {
-		e = c.Args[0]
+// quoteLed: is the needle e known to start with a double quote? It sees a
+// literal, as in []byte(`"image_url"`); a package-level variable or constant
+// declared with such a literal (or a list of them); and a variable that
+// ranges over such a list or is assigned from one of these. A needle built at
+// run time is not seen.
+func quoteLed(e ast.Expr, vars map[string]bool) bool {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		s, err := strconv.Unquote(x.Value)
+		return x.Kind == token.STRING && err == nil && strings.HasPrefix(s, `"`)
+	case *ast.CallExpr: // []byte("...")
+		return len(x.Args) == 1 && quoteLed(x.Args[0], vars)
+	case *ast.IndexExpr: // markers[i]
+		return quoteLed(x.X, vars)
+	case *ast.Ident:
+		if x.Obj == nil {
+			return vars[x.Name] // declared in another file
+		}
+		switch d := x.Obj.Decl.(type) {
+		case *ast.ValueSpec:
+			return hasQuoteLedLit(d)
+		case *ast.AssignStmt: // m := marker; for _, m := range markers
+			for _, r := range d.Rhs {
+				if u, ok := r.(*ast.UnaryExpr); ok && u.Op == token.RANGE {
+					r = u.X
+				}
+				if r != e && quoteLed(r, vars) {
+					return true
+				}
+			}
+		case *ast.RangeStmt:
+			return quoteLed(d.X, vars)
+		}
 	}
-	lit, ok := e.(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return false
-	}
-	s, err := strconv.Unquote(lit.Value)
-	return err == nil && strings.HasPrefix(s, `"`)
+	return false
+}
+
+// hasQuoteLedLit: does the declaration hold a string literal that starts
+// with a double quote?
+func hasQuoteLedLit(n ast.Node) bool {
+	found := false
+	ast.Inspect(n, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			if s, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(s, `"`) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 func TestBodyScanAnnotations(t *testing.T) {
@@ -120,6 +162,30 @@ func TestBodyScanAnnotations(t *testing.T) {
 	fset := token.NewFileSet()
 	hot := map[string]int{}
 	seen := map[string]bool{}
+	// package-level names declared with a quote-led literal, across files
+	quoteLedVars := map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				if vs := sp.(*ast.ValueSpec); hasQuoteLedLit(vs) {
+					for _, id := range vs.Names {
+						quoteLedVars[id.Name] = true
+					}
+				}
+			}
+		}
+	}
 	for _, name := range files {
 		seen[name] = true
 		if strings.HasSuffix(name, "_test.go") || scanExempt[name] != "" {
@@ -232,8 +298,8 @@ func TestBodyScanAnnotations(t *testing.T) {
 			}
 			pos := fset.Position(call.Pos())
 			fd := enclosing(call.Pos())
-			if name == "markers.go" && fd != nil && fd.Name.Name == "scanMarks" {
-				return true // the primitive itself
+			if name == "markers.go" && fd != nil && scanInternals[fd.Name.Name] && scanInternals[prim] {
+				return true // the marker pass itself
 			}
 			note := lineNotes[pos.Line]
 			if note == nil {
@@ -254,7 +320,7 @@ func TestBodyScanAnnotations(t *testing.T) {
 					t.Errorf("%s: %s marked \"bodyscan: hot\" inside a loop: that is one pass over the body per iteration.\n"+
 						"  To look for several markers, add them to scanMarks (markers.go), which finds all of them in one pass.", pos, prim)
 				}
-				if substringSearch[prim] && len(call.Args) == 2 && quoteLed(call.Args[1]) {
+				if substringSearch[prim] && len(call.Args) == 2 && quoteLed(call.Args[1], quoteLedVars) {
 					t.Errorf("%s: %s for a needle that starts with '\"', marked \"bodyscan: hot\".\n"+
 						"  On a JSON body that search runs at a twentieth of its usual speed (DESIGN.md 6.8).\n"+
 						"  Add the needle to scanMarks (markers.go) instead.", pos, prim)

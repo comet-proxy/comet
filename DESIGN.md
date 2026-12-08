@@ -522,7 +522,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 - `bytes.Contains`、`bytes.Index`、`bytes.LastIndex`、`bytes.Count`、`bytes.Split`、`bytes.Replace`、`bytes.ReplaceAll`；
 - `json.Unmarshal`、`json.Valid`、`json.NewDecoder`、`json.Marshal`、`json.Compact`、`json.Indent`；
-- comet 自己的整遍查找 `scanMarks`（`markers.go`，见下）。
+- comet 自己的整遍查找 `scanMarks`、`marksInEdits`、`attachWords`、`nextByte`（`markers.go`，见下；它们在 `markers.go` 内部互相调用不算，那就是这一遍本身）。
 
 每一处都必须带一条 `// bodyscan: <类别>: <理由>` 注释，写在调用的上一行（或同一行），或者写在所在函数的文档注释里（覆盖整个函数）。没有注释就失败，报错里给出文件、行号和三种写法。类别只有三种：
 
@@ -537,7 +537,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 `hot` 还有两条额外的规则，都是针对下面说的那次返工：
 
 - `hot` 的调用不能写在循环里（按标记循环就是每个标记一遍）。例外记在 `hotScanLoops` 里并写明理由，目前只有 `extractDataURLImages`（从上一次命中的位置接着找，合计一遍）。
-- `hot` 的 `bytes.Contains` / `Index` / `LastIndex` / `Count` 不能找以 `"` 开头的字面量，报错里指向 `scanMarks`。
+- `hot` 的 `bytes.Contains` / `Index` / `LastIndex` / `Count` 不能找以 `"` 开头的标记，报错里指向 `scanMarks`。能认出的写法：就地的字面量、用这种字面量（或其列表）声明的包级变量与常量、对这种列表 `range` 出来或由它们赋值的局部变量。运行时拼出来的标记认不出，属于下面说的盲区。
 
 当前的 `hot` 预算：
 
@@ -567,8 +567,8 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 - **按引号走一遍**。前三行的每个标记都以 `"` 开头，`.docx"` 以 `"` 结尾，所以任何一次出现都从（或到）某个引号的位置开始；逐个看请求体里的每个引号，在该位置比对全部标记（按下一个字节分支），找到的与 `bytes.Contains` 找到的完全相同，不多不少。它不依赖 JSON 是否合法，也不区分引号是否被转义，与原来一样是纯子串语义。引号之间的字节用 `IndexByte` 跳过，base64 负载因此是 memchr 的速度；引号密集的地方（JSON 结构）先 8 字节一组地看，32 字节内没有引号才调 `IndexByte`（进入一次约 15 ns，每个引号都付就太贵）。
 - **另外三个附件标记**不含引号，只在要 `mkAttach` 且 `.docx"` 没有命中时再走一遍（`attachWords`）：三个标记各有一个后面跟着特征字节的 `p`（`word-pr-ocessingml`、`a-pp-lication/`），于是只找 `p`，在每个 `p` 处核对前后文。每次出现都含这个 `p`，所以同样是精确的。三者共有的字母里 `p` 在正文中最少。
-- **一个请求只扫一遍**。`handleGenerate` 把要的位放进 `reqInfo.want`，`reqInfo.markers` 扫一次并记住结果；附件转换替换了请求体时结果作废，对新的字节重扫，所以每个预筛看到的仍是它原来看到的那份字节。
-- **改写之后的 `fitImages`**。原来对改写后的请求体再调一次 `hasImage`。现在：改写前没有图片标记时，只扫各条改写写入的字节及其两侧各 32 字节（`marksInEdits`）。标记若整个落在原样保留的字节里，改写前就已存在，与前提矛盾；所以新请求体里的任何标记必然碰到某条改写，32 不小于最长的标记，窗口一定盖住它。结果与整遍重扫相同。改写前有图片标记时（改写可能把它删掉），对新请求体整遍重扫。两种情况都与原来的结果相同，没有用「宁可多报」来换。
+- **一个请求只扫一遍**。`handleGenerate` 把要的位放进 `reqInfo.want`，`reqInfo.markers` 扫一次并记住结果；附件转换替换了请求体时结果作废，对新的字节重扫，所以每个预筛看到的仍是它原来看到的那份字节。之后每一处替换或改写请求体的地方（改写、`fitImages`、重试前的清理）也都把结果作废。
+- **改写之后的 `fitImages`**。原来对改写后的请求体再调一次 `hasImage`。现在：改写前没有图片标记时，只扫各条改写写入的字节及其两侧各 32 字节（`marksInEdits`）。标记若整个落在原样保留的字节里，改写前就已存在，与前提矛盾；所以新请求体里的任何标记必然碰到某条改写，32 不小于最长的标记，窗口一定盖住它。结果与整遍重扫相同。位置是按 `applyEdits` 就地排好序的那个切片算的；传进来的改写若不是有序且互不重叠，就整遍重扫。改写前有图片标记时（改写可能把它删掉），对新请求体整遍重扫。两种情况都与原来的结果相同，没有用「宁可多报」来换。
 - **没有改成按消息结构判断**。vision 标记决定 `Copilot-Vision-Request` 头，不只是预筛；标记也会出现在 `messages` 之外（比如工具定义里名叫 `image_url` 的参数）。按结构判断会改变现有行为，所以只换了查找的办法，没有换判断的内容。
 - **`extractDataURLImages` 没有动**。它找的 `data:image` 以 `d` 开头，实测 1.5 到 5 GB/s；换成按 `:` 找在 base64 和正文上更快，在代码和 JSON 文本上更慢，没有净收益。
 
@@ -588,7 +588,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 100KB 的 chat 纯文本请求从 1.20 ms 降到 0.49 ms；2KB 的请求不变或略快（都在噪声范围内）。`scanRequest` 单独调用时，`BenchmarkScanRequest` 的 1KB 档慢了约 70 ns（2.28 → 2.35 µs）：标记在第 150 个字节、前面有二十多个引号时，逐个引号核对比原来略贵。
 
-已知的代价：成本现在取决于引号（和 `p`）的密度，每个候选位置约 7 到 15 ns（主要是分支预测失败和重新进入 `IndexByte`）。全是引号的 5MB 请求体（`"","",…`）25 ms，与原来的 26 ms 持平；`pxpx…` 这样每两个字节一个 `p` 的请求体 18 ms，原来 2 ms；`BenchmarkAttachmentGate5MB` 的 `lorem ipsum`（每 12 个字节一个 `p`，没有 `a` 和 `w`）从 0.74 ms 变成 3.8 ms。真实正文上附件那一遍是 1.4 到 2.2 ms，原来约 10 ms。都是线性的，没有退化成平方的输入。
+已知的代价：成本现在取决于引号（和 `p`）的密度，每个候选位置约 7 到 15 ns（主要是分支预测失败和重新进入 `IndexByte`）。全是引号的 5MB 请求体（`"","",…`）25 ms，与原来的 26 ms 持平。附件那一遍在 `p` 多于每 16 个字节一个时（正文、代码、base64 都到不了这个密度）改回三次 `bytes.Contains`，从放弃的那个 `p` 往前 32 字节处接着找，结果仍然精确：`pxpx…` 的请求体 0.7 ms（原来 1.9 ms），`BenchmarkAttachmentGate5MB` 的 `lorem ipsum`（每 12 个字节一个 `p`，没有 `a` 和 `w`）回到原来的水平。密度略低于 1/16 而又不含 `a`、`w` 的文本是剩下的最坏情形，约 3 ms 对原来的 0.7 ms。真实正文上附件那一遍是 1.4 到 2.2 ms，原来约 10 ms。都是线性的，没有退化成平方的输入。
 
 剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 仍要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。这是这次量出来的现状，没有在本次改动里处理；方向是把标记核对并进 `skipString` 已经在做的那一遍引号遍历。
 
