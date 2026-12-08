@@ -530,8 +530,7 @@ func (s *server) handleGeminiCount(w http.ResponseWriter, r *http.Request) {
 	}()
 	bb, err := s.readRequest(r.Context(), w, r)
 	if err != nil {
-		le.status = 400
-		s.writeError(w, epGeminiCount, 400, "", "cannot read request body")
+		le.status = s.writeReadError(w, epGeminiCount, err) // typ is ignored for Gemini
 		return
 	}
 	defer bb.release()
