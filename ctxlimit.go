@@ -21,6 +21,7 @@ import (
 var reCtxExceeded = regexp.MustCompile(`prompt token count of (\d+) exceeds the limit of (\d+)`)
 
 // parseCtxExceeded extracts (count, limit) from Copilot's error body.
+// bodyscan: bounded: an upstream error body, at most 64 KiB
 func parseCtxExceeded(body []byte) (count, limit int64, ok bool) {
 	if !bytes.Contains(body, []byte("model_max_prompt_tokens_exceeded")) && !bytes.Contains(body, []byte("exceeds the limit of")) {
 		return 0, 0, false

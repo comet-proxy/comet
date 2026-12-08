@@ -89,9 +89,20 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		ri.requestID = newUUID()
 	}
 	le.id = ri.requestID
-	if nb := s.convertAttachments(bb.b, ep); nb != nil {
-		bb.replace(nb) // sole holder of the body here; spans below are taken from the new bytes
-		le.upIn = int64(len(nb))
+	// One pass answers the three marker gates: attachments (here), images
+	// (scanRequest, fitImages) and unsupported parts (below).
+	if ep == epChat && s.cfg.StripParts {
+		ri.want |= mkParts
+	}
+	if s.wantsAttachments(ep) {
+		ri.want |= mkAttach
+		if ri.markers(bb.b)&mkAttach != 0 {
+			if nb := s.convertAttachments(bb.b, ep); nb != nil {
+				bb.replace(nb) // sole holder of the body here; spans below are taken from the new bytes
+				le.upIn = int64(len(nb))
+				ri.want, ri.marked = ri.want&^mkAttach, false // new bytes: scanRequest scans them
+			}
+		}
 	}
 	if err := scanRequest(bb.b, ri, r.Header.Get("X-Session-Id")); err != nil {
 		le.status = 400
@@ -128,7 +139,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	if ri.upModel != ri.model && ri.modelSpan.ok() {
 		edits = append(edits, edit{span: ri.modelSpan, rep: quoteJSON(ri.upModel)})
 	}
-	if ep == epChat && s.cfg.StripParts && mayHaveUnsupportedParts(bb.b) {
+	if ep == epChat && ri.markers(bb.b)&mkParts != 0 { // asked for above when COMET_STRIP_PARTS is on
 		var m [1]member
 		if scanTop(bb.b, m[:], "messages") && m[0].found() {
 			if rep := stripChatParts(bb.b, m[0].value); rep != nil {
@@ -141,6 +152,10 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			edits = append(edits, e)
 		}
 	}
+	// fitImages asks whether the body may hold an image. The marker pass has
+	// the answer for the body as it was before the edits.
+	img, fit := imageMark(ep), s.cfg.ImageShrink || s.cfg.ImageTrim
+	mayImage := fit && ri.markers(bb.b)&img != 0
 	if len(edits) > 0 {
 		dst := getBuf(len(bb.b) + 256)
 		out := applyEdits(bb.b, edits, dst)
@@ -150,10 +165,21 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 			putBuf(dst)
 		}
 		bb.b = out
+		ri.marked = false
+		switch {
+		case !fit:
+		case mayImage:
+			// bodyscan: gated: a request with an image marker and edits: an edit may have removed the marker
+			mayImage = scanMarks(out, img) != 0
+		default: // no marker before: only the edits can have brought one
+			// bodyscan: gated: a request with edits: reads only what they wrote (applyEdits above sorted them)
+			mayImage = marksInEdits(out, edits, img) != 0
+		}
 	}
 
-	if nb := s.fitImages(r.Context(), ep, bb.b); nb != nil {
+	if nb := s.fitImagesIf(r.Context(), ep, bb.b, mayImage); nb != nil {
 		bb.replace(nb) // still the sole holder
+		ri.marked = false
 		le.upIn = int64(len(nb))
 	}
 
@@ -245,12 +271,13 @@ retry:
 	cancel()
 	f := &failure{status: resp.StatusCode, header: resp.Header, body: body}
 	switch st := resp.StatusCode; {
+	// bodyscan: bounded: an upstream error body, at most 64 KiB
 	case st == 401 && ri.ep == epResponses && bytes.Contains(body, staleReasoningMarker):
 		// a stale encrypted reasoning item, not a credential problem
 		if s.cfg.StripStale && !strippedStale {
 			strippedStale = true
 			if nb := stripEncryptedReasoning(bb.b); nb != nil {
-				bb.b = nb
+				bb.b, ri.marked = nb, false
 				s.stats.attempts.add("stale_reasoning")
 				goto retry
 			}
@@ -266,13 +293,14 @@ retry:
 			goto retry
 		}
 		a.dropCred()
+	// bodyscan: bounded: an upstream error body, at most 64 KiB
 	case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
 		s.stats.attempts.add("model_not_supported")
 	case st == 400 && s.cfg.ImageClean && !cleaned:
 		// a corrupt image or an ICC profile Copilot cannot handle
 		cleaned = true
 		if nb := s.cleanImages(bb.b, upEp); nb != nil {
-			bb.b = nb
+			bb.b, ri.marked = nb, false
 			s.stats.imageRetries.Add(1)
 			s.stats.attempts.add("image_clean")
 			goto retry

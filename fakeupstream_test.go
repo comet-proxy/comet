@@ -43,6 +43,7 @@ type fake struct {
 	userCalls atomic.Int32
 	modelGets atomic.Int32
 	models    string
+	discard   bool // read request bodies without keeping them (allocation tests)
 }
 
 const testModels = `{"data":[
@@ -78,7 +79,12 @@ func (f *fake) requests(path string) []recorded {
 }
 
 func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+	var body []byte
+	if f.discard {
+		_, _ = io.Copy(io.Discard, r.Body)
+	} else {
+		body, _ = io.ReadAll(r.Body)
+	}
 	auth := r.Header.Get("Authorization")
 	switch r.URL.Path {
 	case "/copilot_internal/v2/token":

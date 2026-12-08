@@ -63,6 +63,7 @@ var (
 // svgText returns the SVG as a JSON-quoted text part, or false when it is
 // not worth reading as text: not UTF-8, too large, carrying raster images,
 // or mostly path coordinates.
+// bodyscan: bounded: one decoded SVG of at most svgTextMax bytes
 func svgText(dec []byte) ([]byte, bool) {
 	if len(dec) > svgTextMax || !utf8.Valid(dec) || !bytes.Contains(dec, []byte("<svg")) {
 		return nil, false

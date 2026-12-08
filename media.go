@@ -60,6 +60,7 @@ type mediaTask struct {
 }
 
 // needsMedia is the cheap gate.
+// bodyscan: gated: every scan sits behind a switch that is off by default
 func (s *server) needsMedia(b []byte) bool {
 	if s.cfg.FetchURLs && (bytes.Contains(b, []byte(`"fileData"`)) || bytes.Contains(b, []byte(`"file_data"`))) && bytes.Contains(b, []byte(`http`)) {
 		return true
@@ -374,6 +375,7 @@ func fetchURL(ctx context.Context, uri string, maxBytes int64, bud *budget) (*bo
 
 // looksLikeMediaScript: ffmpeg detects formats by content, and playlists or
 // concat scripts can make it open other files or URLs. Such input is refused.
+// bodyscan: bounded: the first 1 KiB of a downloaded or inline file
 func looksLikeMediaScript(b []byte) bool {
 	head := bytes.TrimSpace(b[:min(len(b), 1024)])
 	if bytes.HasPrefix(head, []byte("#EXTM3U")) || bytes.HasPrefix(head, []byte("ffconcat")) || bytes.Contains(head, []byte("#EXT-X-")) {

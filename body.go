@@ -23,9 +23,12 @@ type reqInfo struct {
 
 	gem *gemReq // Gemini translation state; nil on passthrough paths
 
-	cacheKeyMissing bool // responses: no prompt_cache_key from the client
-	compact         bool // POST /responses/compact, forwarded as is
-	modelSpan       span // value span of "model"
+	cacheKeyMissing bool    // responses: no prompt_cache_key from the client
+	compact         bool    // POST /responses/compact, forwarded as is
+	modelSpan       span    // value span of "model"
+	want            markSet // marker groups the pipeline asks for besides the image one
+	marks           markSet // result of the marker pass
+	marked          bool    // marks is valid for the current body
 	edits           []edit
 }
 
@@ -123,7 +126,7 @@ func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	}
 
 	ri.initiator = initiator(b, ri.ep, &m)
-	ri.vision = hasImage(b, ri.ep)
+	ri.vision = ri.markers(b)&imageMark(ri.ep) != 0
 
 	switch ri.ep {
 	case epChat:
@@ -197,6 +200,7 @@ func hashBytes(b []byte) uint64 { return fnvAdd(fnvOffset, b) }
 
 // initiator: "agent" when the turn continues tool work rather than being typed
 // by the user (Copilot does not bill agent turns as premium requests).
+// bodyscan: hot: messages only, and only the content of the last message
 func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 	switch ep {
 	case epChat:
@@ -232,7 +236,7 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 			return "agent"
 		}
 		if c := field(b, last, "content"); c.ok() && c.end > c.start && b[c.start] == '[' &&
-			(bytes.Contains(b[c.start:c.end], []byte(`"tool_result"`))) {
+			scanMarks(b[c.start:c.end], mkToolResult) != 0 {
 			return "agent"
 		}
 		return "user"
@@ -240,16 +244,16 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 	return "user"
 }
 
-func hasImage(b []byte, ep endpoint) bool {
-	switch ep {
-	case epChat:
-		return bytes.Contains(b, []byte(`"image_url"`))
-	case epResponses:
-		return bytes.Contains(b, []byte(`"input_image"`))
-	case epMessages:
-		return bytes.Contains(b, []byte(`"type":"image"`)) || bytes.Contains(b, []byte(`"type": "image"`))
+// markers runs the request's one marker pass (markers.go) and remembers the
+// result: the image marker of the endpoint, plus what the pipeline put in
+// ri.want. Whoever replaces or rewrites the body clears ri.marked, so that a
+// later call scans the new bytes.
+// bodyscan: hot: the one marker pass of a request; image, unsupported-part and attachment gates share it
+func (ri *reqInfo) markers(b []byte) markSet {
+	if !ri.marked {
+		ri.marks, ri.marked = scanMarks(b, ri.want|imageMark(ri.ep)), true
 	}
-	return false
+	return ri.marks
 }
 
 // cacheKeyEdit injects prompt_cache_key right after the opening brace.
@@ -272,20 +276,10 @@ func cacheKeyEdit(b []byte, sess uint64) (edit, bool) {
 
 // --- rare paths below decode with encoding/json; they only run when a cheap pre-filter hits ---
 
-var unsupportedPartMarkers = [][]byte{[]byte(`"input_audio"`), []byte(`"audio_url"`), []byte(`"video_url"`), []byte(`"type":"file"`), []byte(`"type": "file"`)}
-
-func mayHaveUnsupportedParts(b []byte) bool {
-	for _, m := range unsupportedPartMarkers {
-		if bytes.Contains(b, m) {
-			return true
-		}
-	}
-	return false
-}
-
 // stripChatParts rewrites the messages array keeping only text and image_url
 // content parts (all Copilot chat accepts). Returns the replacement for the
 // messages value, or nil when nothing changed.
+// bodyscan: gated: runs when the marker pass saw an unsupported part (mkParts)
 func stripChatParts(b []byte, msgs span) []byte {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(b[msgs.start:msgs.end], &arr); err != nil {
@@ -337,6 +331,7 @@ var staleReasoningMarker = []byte("does not belong to this connection")
 
 // stripEncryptedReasoning drops encrypted_content from reasoning items in a
 // Responses input array. Returns the whole new body, or nil if nothing changed.
+// bodyscan: gated: runs after an upstream 401 about stale reasoning, before the one resend
 func stripEncryptedReasoning(b []byte) []byte {
 	var m [1]member
 	if !scanTop(b, m[:], "input") || !m[0].found() || b[m[0].value.start] != '[' {
