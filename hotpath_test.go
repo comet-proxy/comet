@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"testing"
@@ -195,11 +196,7 @@ func TestBodyScanAnnotations(t *testing.T) {
 			}
 			note.used = true
 			if note.class == "hot" {
-				fn := "(package level)"
-				if fd != nil {
-					fn = fd.Name.Name
-				}
-				hot[name+":"+fn]++
+				hot[name+":"+scanFuncName(fd)]++
 			}
 			return true
 		})
@@ -339,6 +336,9 @@ func budgetTurns(n int, tools bool) string {
 // buffer pools and the next request then pays for refilling them.
 func measureRequestAllocs(t testing.TB, h *harness, path, body string) uint64 {
 	t.Helper()
+	// no collection while measuring: one would empty the buffer pools, and
+	// with a small GOGC that happens on every request
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	one := func() uint64 {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+h.tok)
@@ -402,5 +402,53 @@ func TestBodyAllocBudgetCatchesDecode(t *testing.T) {
 	decoded := measureRequestAllocs(t, h, "/chat/completions", dirty)
 	if decoded < uint64(len(body)) || decoded < 4*clean {
 		t.Fatalf("a decoding request allocated %d bytes against %d for a clean one (body %d): the measurement no longer sees decodes", decoded, clean, len(body))
+	}
+}
+
+// scanFuncName names a function for hotScanBudget: "name", or "Type.name"
+// for a method, so that same-named methods of different types stay apart.
+func scanFuncName(fd *ast.FuncDecl) string {
+	if fd == nil {
+		return "(package level)"
+	}
+	if fd.Recv != nil && len(fd.Recv.List) == 1 {
+		rt := fd.Recv.List[0].Type
+		if st, ok := rt.(*ast.StarExpr); ok {
+			rt = st.X
+		}
+		if id, ok := rt.(*ast.Ident); ok {
+			return id.Name + "." + fd.Name.Name
+		}
+	}
+	return fd.Name.Name
+}
+
+func TestScanFuncName(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "x.go", "package p\nfunc scan() {}\nfunc (a *alpha) scan() {}\nfunc (b beta) scan() {}\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range f.Decls {
+		got = append(got, scanFuncName(d.(*ast.FuncDecl)))
+	}
+	if want := "scan alpha.scan beta.scan"; strings.Join(got, " ") != want || scanFuncName(nil) != "(package level)" {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// A small GOGC collects during every request; the measurement must not
+// depend on it.
+func TestBodyAllocBudgetSmallGOGC(t *testing.T) {
+	if raceEnabled {
+		t.Skip("see TestBodyAllocBudget")
+	}
+	defer debug.SetGCPercent(debug.SetGCPercent(5))
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	h.f.discard = true
+	c := allocBudgets[0]
+	body := c.body()
+	if got := measureRequestAllocs(t, h, c.path, body); int(got*100/uint64(len(body))) > c.percent {
+		t.Fatalf("%s under GOGC=5: allocated %d bytes for a %d-byte body, budget %d%%", c.name, got, len(body), c.percent)
 	}
 }

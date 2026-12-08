@@ -551,7 +551,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | 请求类型 | 入口与模型 | 实测 | 预算 |
 |---|---|---|---|
 | chat 文本 | `/chat/completions`，chat-m | 8% | 20% |
-| chat 带工具历史 | `/chat/completions`，gemini-x（走 14.10 的检查，历史合法） | 8% | 20% |
+| chat 带工具历史 | `/chat/completions`，gemini-x（走 14.10 的检查，历史合法） | 11% | 20% |
 | chat 图片 | `/chat/completions`，一张 600 KiB 的 data URL | 10% | 20% |
 | messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
 | responses（`function_call` 历史） | `/responses` | 8% | 20% |
@@ -565,7 +565,15 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 `-race` 下这两个运行时测试跳过：竞态检测器会让 `sync.Pool` 随机丢弃缓冲，量出来的不再是代码的行为。源码检查在两种模式下都跑。
 
-**守卫看不到的**：用 comet 自己的片段扫描原语（`scanTop`、`field`、`forEachElem`、`nextElem`）对请求体多走一遍，既不分配也不调用上面列的函数，两个测试都不会报。这类改动要靠评审和 6.7 的基准（`BenchmarkScanRequest` 的 5MB 档）。如果以后要自动拦，做法是在 `skipValue` 里加一个只在特定构建标签下生效的字节计数器，再按请求类型给「扫过的字节数 / 请求体大小」定预算。
+运行时测试在测量期间用 `debug.SetGCPercent(-1)` 关掉 GC。早先靠「取最小值」来躲开 GC，`GOGC=5` 或 `25` 时每个请求中途都会回收、清空缓冲池，Gemini 的几种量出来是 185%–230%，必然失败。现在在 `GOGC` 为 5、25、50、100、off，`GOMAXPROCS` 为 1 和 8 的组合下结果逐项相同；`TestBodyAllocBudgetSmallGOGC` 固定在 `GOGC=5` 下再量一次。`hotScanBudget` 的键对方法写成 `文件:类型.方法`，不同类型上的同名方法不会算到一起（`TestScanFuncName`）。
+
+**源码检查的盲区**：
+
+- 不在名单里的整遍操作：`strings.Contains(string(body), …)`（还多一次拷贝）、`bytes.IndexByte`、`bytes.Fields`、`bytes.Equal`、`regexp`、手写循环。`IndexByte` 是 `skipString` 的基本操作，列进去每一处都要注释，得不偿失。
+- 写在函数文档注释里的 `gated` / `bounded` 覆盖整个函数：以后往这个函数里加的调用自动被放行，注释里的理由未必还成立。评审改到这类函数时要重读那句理由；`hot` 不受影响，数量变了一定失败。
+- 名单里的 `json.Marshal` 多数是在编码与请求体无关的小值，注释是纯负担。没有按参数类型豁免：`go/ast` 不做类型检查，分不清参数是不是请求体。
+
+**两个测试都看不到的**：用 comet 自己的片段扫描原语（`scanTop`、`field`、`forEachElem`、`nextElem`）对请求体多走一遍，既不分配也不调用上面列的函数，两个测试都不会报。这类改动要靠评审和 6.7 的基准（`BenchmarkScanRequest` 的 5MB 档）。如果以后要自动拦，做法是在 `skipValue` 里加一个只在特定构建标签下生效的字节计数器，再按请求类型给「扫过的字节数 / 请求体大小」定预算。
 
 ---
 
