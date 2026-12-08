@@ -120,7 +120,7 @@ func (s *server) writeReadError(w http.ResponseWriter, ep endpoint, err error) i
 // not counted, inline data counts as one image (258), +4 per content.
 func estimateGeminiTokens(b []byte) int {
 	tokens, contents := 0, 0
-	lastKey := ""
+	var lastKey []byte // a slice of b: a string here allocated once per key
 	for i := 0; i < len(b); {
 		if b[i] != '"' {
 			i++
@@ -132,14 +132,14 @@ func estimateGeminiTokens(b []byte) int {
 		}
 		j := skipWS(b, end)
 		if j < len(b) && b[j] == ':' {
-			lastKey = string(b[i+1 : end-1])
-			if lastKey == "parts" {
+			lastKey = b[i+1 : end-1]
+			if string(lastKey) == "parts" {
 				contents++
 			}
 			i = end
 			continue
 		}
-		switch lastKey {
+		switch string(lastKey) {
 		case "thoughtSignature", "thought_signature", "mimeType", "mime_type", "role":
 		case "data":
 			tokens += 258
