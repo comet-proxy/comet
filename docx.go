@@ -33,6 +33,7 @@ var (
 	errDocxReadPart = errors.New("the document part cannot be decoded")
 )
 
+// bodyscan: bounded: the first 4 KiB of a decoded file
 func isDocx(mime string, data []byte) bool {
 	if mime == docxMime {
 		return true

@@ -197,6 +197,7 @@ func hashBytes(b []byte) uint64 { return fnvAdd(fnvOffset, b) }
 
 // initiator: "agent" when the turn continues tool work rather than being typed
 // by the user (Copilot does not bill agent turns as premium requests).
+// bodyscan: hot: messages only, and only the content of the last message
 func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 	switch ep {
 	case epChat:
@@ -240,6 +241,7 @@ func initiator(b []byte, ep endpoint, m *[kCount]member) string {
 	return "user"
 }
 
+// bodyscan: hot: one pass over the body (two for messages); runs in scanRequest and again in fitImages
 func hasImage(b []byte, ep endpoint) bool {
 	switch ep {
 	case epChat:
@@ -274,6 +276,7 @@ func cacheKeyEdit(b []byte, sess uint64) (edit, bool) {
 
 var unsupportedPartMarkers = [][]byte{[]byte(`"input_audio"`), []byte(`"audio_url"`), []byte(`"video_url"`), []byte(`"type":"file"`), []byte(`"type": "file"`)}
 
+// bodyscan: hot: one pass per marker (5) over a chat body (COMET_STRIP_PARTS)
 func mayHaveUnsupportedParts(b []byte) bool {
 	for _, m := range unsupportedPartMarkers {
 		if bytes.Contains(b, m) {
@@ -286,6 +289,7 @@ func mayHaveUnsupportedParts(b []byte) bool {
 // stripChatParts rewrites the messages array keeping only text and image_url
 // content parts (all Copilot chat accepts). Returns the replacement for the
 // messages value, or nil when nothing changed.
+// bodyscan: gated: runs when mayHaveUnsupportedParts hit
 func stripChatParts(b []byte, msgs span) []byte {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(b[msgs.start:msgs.end], &arr); err != nil {
@@ -337,6 +341,7 @@ var staleReasoningMarker = []byte("does not belong to this connection")
 
 // stripEncryptedReasoning drops encrypted_content from reasoning items in a
 // Responses input array. Returns the whole new body, or nil if nothing changed.
+// bodyscan: gated: runs after an upstream 401 about stale reasoning, before the one resend
 func stripEncryptedReasoning(b []byte) []byte {
 	var m [1]member
 	if !scanTop(b, m[:], "input") || !m[0].found() || b[m[0].value.start] != '[' {

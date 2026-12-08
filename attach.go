@@ -123,6 +123,7 @@ type attachment struct {
 // without parsing.
 var attachmentMarkers = [][]byte{[]byte("wordprocessingml"), []byte(`.docx"`), []byte("application/octet-stream"), []byte("application/zip")}
 
+// bodyscan: hot: one pass per marker (4) over a chat or messages body while a converter is on (COMET_DOCX_TEXT)
 func mayHaveAttachments(b []byte) bool {
 	for _, m := range attachmentMarkers {
 		if bytes.Contains(b, m) {
@@ -196,6 +197,7 @@ func (s *server) convertAttachments(b []byte, ep endpoint) []byte {
 		if a.url {
 			// look at the data URL's header before unescaping the payload
 			head := interior(b, a.data)
+			// bodyscan: bounded: the first 256 bytes of a payload
 			head = bytes.ReplaceAll(head[:min(len(head), 256)], []byte(`\/`), []byte("/")) // some encoders escape '/'
 			mt, _, ok := parseDataURL(string(head))
 			if !ok || !s.acceptsAttachment(mt) {

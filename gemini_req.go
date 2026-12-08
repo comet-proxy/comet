@@ -1130,6 +1130,7 @@ func pngHeaderOK(raw []byte) bool {
 
 // sniffImageB64 returns the image type of a base64 payload from its first
 // bytes, or def when it is not an image.
+// bodyscan: bounded: the first 96 bytes of a payload
 func sniffImageB64(b64 []byte, def string) string {
 	head := bytes.ReplaceAll(b64[:min(len(b64), 96)], []byte(`\/`), []byte("/"))
 	raw, err := base64.StdEncoding.DecodeString(string(head[:len(head)/4*4]))
@@ -1149,6 +1150,7 @@ func sniffImageB64(b64 []byte, def string) string {
 // with literals such as "data:image/png;base64,iVBORw0KGgo=" (a bare PNG
 // signature) or a 1x1 GIF; moving those altered the source the model saw and
 // sent a broken image upstream (internal proxy, 2026-12-03).
+// bodyscan: hot: one pass over the text of each tool result of a Gemini request; the second scan only after a hit
 func extractDataURLImages(text []byte) ([]byte, []cpart) {
 	if !bytes.Contains(text, []byte("data:image")) {
 		return text, nil

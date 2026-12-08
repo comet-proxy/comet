@@ -511,6 +511,62 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 另有 `scripts/soak.sh`：对假上游开 200 条慢速流持续 5 分钟，读 `/stats` 里的内存数字，超过 60MB 则失败。CI 里不跑它，发版前手动跑。
 
+### 6.8 热路径回归守卫（`hotpath_test.go`，2026-12-08 加入）
+
+5.3 的原则（请求体只扫一遍，不解码）靠自觉守不住：加一个功能时顺手写一句 `bytes.Contains(body, …)` 或 `json.Unmarshal(body, …)`，测试照样通过，基准也未必看得出来。下面两个测试随 `go test ./...` 一起跑，让这类改动在评审时露出来。两个都不计时，结果是确定的。
+
+**源码检查（`TestBodyScanAnnotations`）**。用 `go/ast` 扫描包里的非测试文件，找出会读完或拷贝整个操作数的调用：
+
+- `bytes.Contains`、`bytes.Index`、`bytes.LastIndex`、`bytes.Count`、`bytes.Split`、`bytes.Replace`、`bytes.ReplaceAll`；
+- `json.Unmarshal`、`json.Valid`、`json.NewDecoder`、`json.Marshal`、`json.Compact`、`json.Indent`。
+
+每一处都必须带一条 `// bodyscan: <类别>: <理由>` 注释，写在调用的上一行（或同一行），或者写在所在函数的文档注释里（覆盖整个函数）。没有注释就失败，报错里给出文件、行号和三种写法。类别只有三种：
+
+| 类别 | 含义 |
+|---|---|
+| `bounded` | 操作数不是请求体，或者是有上限的一小段：上游错误体（64 KiB 以内）、响应的 2 KiB 尾窗口、负载开头的几百字节、单个带转义的字符串字面量 |
+| `gated` | 要先过一道便宜的预筛，或者只在失败与重试路径上，或者在默认关闭的开关后面 |
+| `hot` | 某一类请求每次都要付的整遍扫描。数量记在测试的 `hotScanBudget` 表里，按「文件:函数」逐项比对，多一处少一处都失败 |
+
+不接触请求体的文件整个豁免，名单是测试里的 `scanExempt`，每个文件带一句理由：凭据、目录、共享缓存、自更新、子进程输出，以及响应侧的 `stream.go`、`chatfix.go`、`gemini_resp.go`、`earlycommit.go`，还有默认关闭的 `search.go`。新文件默认要检查。没有覆盖到任何调用的注释也算失败，注释不会过期后留在原地。
+
+当前的 `hot` 预算（都是这次加守卫之前就有的）：
+
+| 位置 | 调用数 | 实际成本 |
+|---|---|---|
+| `body.go:hasImage` | 4 | chat 与 responses 一遍，messages 两遍（`"type":"image"` 的两种写法）。`scanRequest` 与 `fitImages` 各调一次，所以实际是两倍 |
+| `body.go:mayHaveUnsupportedParts` | 1 | 循环 5 个标记，chat 请求体 5 遍（`COMET_STRIP_PARTS` 开着时） |
+| `attach.go:mayHaveAttachments` | 1 | 循环 4 个标记，chat 与 messages 请求体 4 遍（有转换器开着时） |
+| `body.go:initiator` | 1 | 仅 messages，只看最后一条消息的内容 |
+| `gemini_req.go:extractDataURLImages` | 2 | Gemini 请求里每个工具结果的文本一遍，命中后再扫 |
+
+也就是说，一个不带图片的 chat 请求现在除了 `scanTop` 那一遍之外，还有约 11 遍全文查找：`hasImage` 2 遍、不支持内容块 5 遍、附件 4 遍。
+
+实测（arm64，5MB 的纯文本 chat 请求体）：`scanRequest` 4.3 ms，其中 `scanTop` 加消息遍历不到 0.3 ms，其余都是 `hasImage` 那一遍；`mayHaveAttachments`、`mayHaveUnsupportedParts`、`hasImage` 三个预筛合计 22.7 ms。原因在标记的第一个字节：以 `"` 开头的标记（`"image_url"`、`"input_audio"` 等 6 个）每遍约 1.5 GB/s，不以 `"` 开头的附件标记每遍约 28 GB/s。`bytes.Index` 先用 `IndexByte` 找首字节，首字节对上而后面对不上的次数一多，就换成通用的子串查找；JSON 请求体一开头全是引号，于是剩下的整个请求体都走了慢的那条路。同一段 5MB 文本，前面不带那几十个字节的 JSON 开头时，找 `"image_url"` 是 0.18 ms，带上就是 3.6 ms（Go 1.27，arm64；其它架构没有测）。`BenchmarkScanRequest` 的 5MB 档看不到这一点，因为它的请求体里 `"image_url"` 出现在最前面。
+
+这些预筛都是这次加守卫之前就有的，这里只记录，不在本次改动里重构。可行的方向：把按 part 类型的判断并进已有的消息遍历，或者让标记以不常见的字节开头；合并之后把表里的数字改小即可。
+
+**运行时检查（`TestBodyAllocBudget`）**。对每种有代表性的请求，用约 600 KiB 的请求体直接调真实的 `ServeHTTP`（假上游读请求体但不保留），用 `runtime.MemStats.TotalAlloc` 量出处理一个请求时整个进程分配的字节数，取 9 次里的最小值（两次请求之间如果发生 GC，缓冲池被清空，下一个请求要重新分配，最小值不受影响），再与请求体大小相比。请求体小于 1MB，读入缓冲和改写缓冲都来自池，剩下的是与请求体大小无关的固定开销。只要有人对请求体做了 `json.Unmarshal`、整体拷贝，或者按消息数分配，这个比例就会到 100% 以上或明显上升。
+
+| 请求类型 | 入口与模型 | 实测 | 预算 |
+|---|---|---|---|
+| chat 文本 | `/chat/completions`，chat-m | 8% | 20% |
+| chat 带工具历史 | `/chat/completions`，gemini-x（走 14.10 的检查，历史合法） | 8% | 20% |
+| chat 图片 | `/chat/completions`，一张 600 KiB 的 data URL | 10% | 20% |
+| messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
+| responses（`function_call` 历史） | `/responses` | 8% | 20% |
+| Gemini 文本 | `generateContent` | 24% | 40% |
+| Gemini 带工具历史 | `generateContent` | 51% | 75% |
+| Gemini 图片 | `generateContent`，一张 600 KiB 的 `inlineData` | 10% | 20% |
+
+透传的几种约 50 KB，是 `net/http` 与转发的固定开销。Gemini 的两种历史类请求明显更高：翻译器为每条消息和每个工具结果建中间结构，工具结果的文本还被拷贝了一次，分配随历史长度增长。这是这次量出来的现状，预算按现状留了余量；要压下来得改翻译器，不在本次范围内。
+
+`TestBodyAllocBudgetCatchesDecode` 反过来验证守卫本身有效：给同一个 chat 请求加一个不支持的内容块，让它走 `stripChatParts` 的解码路径，分配量必须超过请求体大小，并且至少是干净请求的 4 倍。
+
+`-race` 下这两个运行时测试跳过：竞态检测器会让 `sync.Pool` 随机丢弃缓冲，量出来的不再是代码的行为。源码检查在两种模式下都跑。
+
+**守卫看不到的**：用 comet 自己的片段扫描原语（`scanTop`、`field`、`forEachElem`、`nextElem`）对请求体多走一遍，既不分配也不调用上面列的函数，两个测试都不会报。这类改动要靠评审和 6.7 的基准（`BenchmarkScanRequest` 的 5MB 档）。如果以后要自动拦，做法是在 `skipValue` 里加一个只在特定构建标签下生效的字节计数器，再按请求类型给「扫过的字节数 / 请求体大小」定预算。
+
 ---
 
 ## 7. 可观测性
@@ -687,6 +743,7 @@ comet/
 | 请求头 | 两种凭据都带 CLI 身份；三个 id 同值；客户端发的值优先；客户端凭据头不转发；白名单之外的头不转发 |
 | 请求体 | 模型改名后其余字节逐字不变；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
+| 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404 |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |

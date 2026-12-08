@@ -127,6 +127,7 @@ func imageBlock(b []byte, obj span) (imgRef, bool) {
 			return imgRef{}, false
 		}
 		head := interior(b, u)
+		// bodyscan: bounded: the first 128 bytes of a URL
 		head = bytes.ReplaceAll(head[:min(len(head), 128)], []byte(`\/`), []byte("/"))
 		mt, _, ok := parseDataURL(string(head))
 		if !ok || !strings.HasPrefix(mt, "image/") {
@@ -159,6 +160,7 @@ func (r imgRef) payload(b []byte) string {
 
 // head returns about the first n base64 characters without copying the
 // whole payload (escaped slashes in that prefix are undone).
+// bodyscan: bounded: about n bytes from the start of a payload
 func (r imgRef) head(b []byte, n int) string {
 	in := interior(b, r.data)
 	if r.url {

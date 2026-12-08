@@ -207,6 +207,7 @@ func arrayEnds(b []byte, sp span) (first, last span, n int) {
 }
 
 // strValue decodes a JSON string at sp. Fast path when there are no escapes.
+// bodyscan: bounded: one string literal, decoded only when it has escapes
 func strValue(b []byte, sp span) string {
 	if !sp.ok() || b[sp.start] != '"' || sp.end-sp.start < 2 {
 		return ""
@@ -295,12 +296,14 @@ func applyEdits(b []byte, edits []edit, dst []byte) []byte {
 }
 
 // quoteJSON returns s as a JSON string literal.
+// bodyscan: bounded: callers pass short strings (model names, messages)
 func quoteJSON(s string) []byte {
 	out, _ := json.Marshal(s)
 	return out
 }
 
 // lastIntAfter finds the last occurrence of `"key":` in b and parses the integer after it.
+// bodyscan: bounded: callers pass the 2 KiB tail window of a response
 func lastIntAfter(b []byte, key string) (int64, bool) {
 	pat := make([]byte, 0, len(key)+3)
 	pat = append(pat, '"')
@@ -407,6 +410,7 @@ func appendQuoted(dst, raw []byte) []byte {
 }
 
 // appendUnquoted appends the decoded bytes of the JSON string literal lit.
+// bodyscan: bounded: one string literal, decoded only when it has escapes
 func appendUnquoted(dst, lit []byte) ([]byte, bool) {
 	if len(lit) < 2 || lit[0] != '"' || lit[len(lit)-1] != '"' {
 		return dst, false
@@ -468,6 +472,7 @@ func intValue(b []byte, sp span) (int64, bool) {
 // lastStrAfter returns the string value of the last `"key":"..."` in b,
 // skipping occurrences whose value is not a string (null). It never decodes
 // escapes: it is meant for short enum-like values.
+// bodyscan: bounded: callers pass the 2 KiB tail window of a response
 func lastStrAfter(b []byte, key string) string {
 	pat := make([]byte, 0, len(key)+3)
 	pat = append(pat, '"')

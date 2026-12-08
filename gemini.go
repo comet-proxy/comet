@@ -377,6 +377,7 @@ func appendGeminiError(dst []byte, code int, msg string) []byte {
 }
 
 // writeGeminiFailure rewrites an upstream error into Gemini's shape.
+// bodyscan: bounded: an upstream error body, at most 64 KiB
 func (s *server) writeGeminiFailure(w http.ResponseWriter, f *failure) {
 	msg := ""
 	var e struct {
@@ -423,6 +424,7 @@ type gemModels struct {
 }
 
 // geminiModels converts the catalog's list, cached until the list changes.
+// bodyscan: bounded: the model catalog, not a request
 func geminiModels(cat *catalog) *gemModels {
 	src := cat.rendered.Load()
 	if c := cat.gem.Load(); c != nil && c.src == src {

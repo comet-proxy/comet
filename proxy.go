@@ -245,6 +245,7 @@ retry:
 	cancel()
 	f := &failure{status: resp.StatusCode, header: resp.Header, body: body}
 	switch st := resp.StatusCode; {
+	// bodyscan: bounded: an upstream error body, at most 64 KiB
 	case st == 401 && ri.ep == epResponses && bytes.Contains(body, staleReasoningMarker):
 		// a stale encrypted reasoning item, not a credential problem
 		if s.cfg.StripStale && !strippedStale {
@@ -266,6 +267,7 @@ retry:
 			goto retry
 		}
 		a.dropCred()
+	// bodyscan: bounded: an upstream error body, at most 64 KiB
 	case st == 400 && bytes.Contains(body, []byte("model_not_supported")):
 		s.stats.attempts.add("model_not_supported")
 	case st == 400 && s.cfg.ImageClean && !cleaned:
