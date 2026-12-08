@@ -139,12 +139,24 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	if ri.upModel != ri.model && ri.modelSpan.ok() {
 		edits = append(edits, edit{span: ri.modelSpan, rep: quoteJSON(ri.upModel)})
 	}
-	if ep == epChat && ri.markers(bb.b)&mkParts != 0 { // asked for above when COMET_STRIP_PARTS is on
-		var m [1]member
-		if scanTop(bb.b, m[:], "messages") && m[0].found() {
-			if rep := stripChatParts(bb.b, m[0].value); rep != nil {
-				edits = append(edits, edit{span: m[0].value, rep: rep})
+	if ep == epChat && ri.msgs.ok() {
+		// both rewrites replace the messages value, so they share one edit
+		// (and the marker pass is redone for its bytes like for any edit)
+		var rep []byte
+		if ri.markers(bb.b)&mkParts != 0 { // asked for above when COMET_STRIP_PARTS is on
+			rep = stripChatParts(bb.b, ri.msgs)
+		}
+		if ri.toolTurns && s.cfg.ChatToolHistory && isGeminiModel(ri.upModel) {
+			src, sp := bb.b, ri.msgs
+			if rep != nil {
+				src, sp = rep, span{0, len(rep)}
 			}
+			if fixed := s.repairChatHistory(ri, src, sp); fixed != nil {
+				rep = fixed
+			}
+		}
+		if rep != nil {
+			edits = append(edits, edit{span: ri.msgs, rep: rep})
 		}
 	}
 	if ep == epResponses && ri.cacheKeyMissing && !ri.compact {

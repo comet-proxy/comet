@@ -330,6 +330,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 | `stop` 字符串改成列表 | chat | 顶层 `stop` 的值以引号开头时包一层方括号 | 一条 edit |
 | 去掉无 `tools` 时的 `tool_choice` | chat | 顶层有 `tool_choice` 而没有 `tools` 时删除该键 | 一条 edit |
 | 剔除不支持的内容块 | chat | 见下 | 仅在预筛命中时才深入遍历 |
+| 工具调用历史修补 | chat，仅 Gemini 模型 | 见 14.10 | 预筛就是 initiator 那一遍消息遍历，顺带记下每条消息的 `role` 与 `tool_calls`；命中才再走一遍消息 |
 | 注入 `prompt_cache_key` | responses | 客户端没给时在对象开头插入 `"prompt_cache_key":"comet-<会话键十六进制>",` | 一条 edit |
 
 **`X-Initiator` 的判定**（客户端没发该头时）：
@@ -508,6 +509,8 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op |
 | `BenchmarkRelaySSE`（内存管道，每块 200 字节） | 每块 0 allocs |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 |
+| `BenchmarkToolHistoryGate5MB`，分 `walk`（原有的消息遍历）与 `walk+gate` 两档 | 两档耗时相同，0 allocs/op（见 14.10） |
+| `BenchmarkRepairToolHistoryValid`（200 轮工具调用、约 1MB 的合法历史） | 不产生改写；记录耗时作为基线 |
 | `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 |
 | `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 |
 | `BenchmarkMarkerGates`，分 `old`（原来的三个预筛，留在 `markers_test.go` 里）与 `new`（`scanMarks` 一遍） | `new` 在真实形状的请求体上快 4 到 50 倍（见 6.8） |
@@ -597,7 +600,7 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 | 请求类型 | 入口与模型 | 实测 | 预算 |
 |---|---|---|---|
 | chat 文本 | `/chat/completions`，chat-m | 8% | 20% |
-| chat 带工具历史 | `/chat/completions`，gemini-x | 8% | 20% |
+| chat 带工具历史 | `/chat/completions`，gemini-x（走 14.10 的检查，历史合法，多一张调用表） | 11% | 20% |
 | chat 图片 | `/chat/completions`，一张 600 KiB 的 data URL | 10% | 20% |
 | messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
 | responses（`function_call` 历史） | `/responses` | 8% | 20% |
@@ -746,6 +749,7 @@ comet/
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
   chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
+  chathist.go             # chat：发往 Gemini 模型前修补工具调用历史，见 14.10
   sharedcache.go          # 实例间共享的凭据与模型目录（按 token 加密）
   watchdog.go             # systemd watchdog 自检
   ghuser.go               # /copilot_internal/user 透传
@@ -976,7 +980,7 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 | Gemini 的 `parameters` 是 OpenAPI 子集（类型名大写、`nullable`、`propertyOrdering`）；大写类型名原样发给 Copilot 的 Gemini 模型会 400 `invalid request body` | Astra-Gate `GeminiSchemas.cs` |
 | 一批 schema 写法会让 Copilot 的 Gemini 模型整请求 400，例如顶层联合、`anyOf` 与 `properties` 或 `type` 同级、元组 `items`、无 `items` 的数组、`required` 列了不存在的字段。分趟改写会互相改回被拒形状，必须跑到不动点 | 内部 Gemini 代理 `toolrules.go`、`toolschema.go`（2026-11-28 事故）、`openai.go` 的 `sanitizeSchema` |
 | 数字开头的函数名整请求 400 | 内部 Gemini 代理 `toolname.go` |
-| 工具调用历史的坑：call 与 response 的 id 对不上、`functionResponse.name` 填成调用 id、孤立的 response、调用没有结果就接了别的消息、并行调用结果之间夹文本、末尾是 assistant、整段对话没有非空文字 | 内部 Gemini 代理 `contents.go`、`openai.go`（`fixOpenAIToolHistory`、`fixOpenAITextAndTail`） |
+| 工具调用历史的坑：call 与 response 的 id 对不上、`functionResponse.name` 填成调用 id、孤立的 response、调用没有结果就接了别的消息、并行调用结果之间夹文本、末尾是 assistant、整段对话没有非空文字 | 内部 Gemini 代理 `contents.go`、`openai.go`（`fixOpenAIToolHistory`、`fixOpenAITextAndTail`）。Gemini 入口的处理见 13.5.5，chat 入口的处理见 14.10 |
 | Gemini 模型的 `reasoning_effort` 只认 `low`、`medium`、`high` | 内部 Gemini 代理 `reasoning.go`、`openai.go`（`mapGeminiEffort`） |
 | 名字为空或缺参数的半截 `functionCall` 会被客户端当成一次调用执行，下一轮触发 400 `Tool name is required` | 内部 Gemini 代理 `callmerge.go` |
 | Gemini 流的 `usageMetadata` 与 `finishReason` 只在最后一块；上游有「带用量却没有 finish」和中途断流两种异常结尾 | 内部 Gemini 代理 `finishtail.go`、`streamend.go` |
@@ -1832,6 +1836,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 | `COMET_DOCX_TEXT` Word 转文本 | 开 | 纯 Go 实现，原本只会得到占位说明 |
 | `COMET_STREAM_EARLY_COMMIT` 提前提交 | 开（20 秒） | 只影响 20 秒内没回响应头的流，见 14.8 |
 | `COMET_TOOL_RESULT_IMAGES` 工具结果里的图片 | 开 | 纯翻译修正，见 14.8 |
+| `COMET_CHAT_TOOL_HISTORY` chat 入口的工具调用历史修补 | 开 | 合法历史逐字节不变；「修的是原本会失败的请求」这一条目前没有复现，见 14.10 的状态说明 |
 | `COMET_IMAGE_SHRINK` / `COMET_IMAGE_TRIM` / `COMET_IMAGE_CLEAN` 图片处理 | 开 | 纯 Go 标准库实现，只在请求原本会被拒时才动，见 14.7 |
 | `COMET_CONTEXT_CHECK` 本地预检 | 关 | 估算不精确，目录上限也不严格，见 14.2 |
 | `COMET_VIDEO_FRAMES` 视频抽帧 | 关 | 依赖宿主机的 ffmpeg，耗 CPU |
@@ -1943,6 +1948,73 @@ Copilot 实测的限制（2026-12）：
   - 文件格式：一个 JSON 对象，元数据加上游原始错误体（字符串）加 `body`（原样嵌入；不是合法 JSON 时存成字符串）。先写临时文件再 rename，权限 0600，目录 0700。不保存请求头和查询串。
   - 默认关的理由：文件里是完整的提示词。相对路径按 `$STATE_DIRECTORY` 解析，配合单元里的 `StateDirectory=` 使用。
   - 内部代理的 413 体积构成日志没有移植：comet 的缩图和裁旧图已经处理了绝大多数超限，剩下的情况用抽样就能看到完整请求体。
+
+### 14.10 chat 入口的工具调用历史修补（chathist.go，2026-12-08 加入）
+
+**状态：没有复现（2026-12-08）**。这项修补是按线上日志里出现过的一次 400 和内部代理的经验写的，但随后经生产链路（comet v0.7.8）对 Copilot 的 Gemini 模型实测，下面每一种形状都返回 200，那个 400 没有复现。所以它没有合进主干，留作单独的分支，等有可复现的请求再启用。接手的人不必重测这些：
+
+| 入口 | 模型 | 已测且被接受的形状 |
+|---|---|---|
+| `/v1/chat/completions` | gemini-4-argon、gemini-3.8-flash | (a) assistant 带 `tool_calls`，紧接 user，没有工具结果；(b) 调用、纯文本的 assistant、user；(c) tool 结果的 `tool_call_id` 对不上；(d) tool 消息没有 `tool_call_id`；(e) 函数名为空；(f) 并行调用里有一个函数名为空 |
+| Gemini 原生 `generateContent` | 同上 | id 对不上；`functionResponse.name` 填成调用 id；孤立的 response；函数名为空 |
+
+还没试过、值得试的方向：线上那次请求的原始请求体（如果抽样留下了）；更长的历史；流式；`tools` 缺失或与历史里的函数名不一致；同一个 id 出现多次。在复现之前，下文凡是说「会 400」的地方都只是当初的推断，默认开启的理由（14.1 的第三条）也不成立，启用前应重新决定默认值。
+
+**问题**：OpenAI 协议的客户端经 `/v1/chat/completions` 用 Gemini 模型时，Copilot 把 OpenAI 消息转成 Gemini 的形状，并按 `tool_call_id` 去找函数名。线上日志里见过一次整请求 400 `Tool name is required for Gemini requests`，当时的历史是：模型调了一个要用户作答的交互式工具，用户没有作答而是直接发了新消息，客户端于是把带 `tool_calls` 的 assistant 消息和新的 user 消息一起发来，中间没有工具结果。Gemini 入口在翻译时会修补这类历史（13.5.5）；chat 入口是原样转发。
+
+**只对 Gemini 模型做**：判断用解析后的上游模型名，以 `gemini` 开头（与 `gemini_req.go` 的判断一致，别名表生效在前）。Claude 把末尾的 assistant 当预填，对历史有自己的规则和更明确的报错；GPT 模型的规则又不同。这些模型的请求一个字节都不动。
+
+**修补规则**（`repairToolHistory`）。遍历 `messages`，记下每个调用的 id 以及它是否还在等结果：
+
+| 情形 | 处理 |
+|---|---|
+| 轮到下一条 user 消息或对话结束时，还有调用没有结果 | 按调用顺序各补一条 `{"role":"tool","tool_call_id":<原 id 字面量>,"content":"(no result: this tool call was not completed)"}`，文字与 13.5.5 相同，放在那条 user 消息之前 |
+| tool 消息的 `tool_call_id` 对不上任何还在等结果的调用（孤立结果、id 写错、同一个调用的第二份结果、用户说完话才到的结果） | 改成 user 消息，内容是 `[tool result <标签>] <原内容>`，与 Gemini 入口的写法一致。标签依次取：这个 id 在前面的历史里对应过的函数名、消息自己的 `name`、id 本身。内容是字符串时直接拼接原字面量；是数组时在最前面加一个文本块，其余块原样保留；是对象、数字等其它 JSON 值时把它的 JSON 文本作为文字保留；`null` 或缺失时只有标签 |
+| 孤立结果的位置 | 没有调用在等结果时，放在它所在的那组 tool 消息之后（下一条非 tool 消息之前）。还有调用在等结果时，等到这些调用的结果或占位都排完再放，因为并行调用的结果之间夹 user 文本同样会被拒 |
+
+**哪些消息会结束一组调用**：只有 user 消息和对话结尾。assistant、system、developer 消息都不结束，调用继续等结果。
+
+- 连续的 assistant 消息：`assistant(调用 A), assistant(调用 B), tool(A), tool(B)` 是把并行调用拆在两条消息里，Gemini 入口遇到连续的 model 轮次会合并（`gemini_req.go` 的 `lastModel`），这里保持一致，原样转发。如果遇到任何非 tool 消息都结束，这段历史会被改成「A 补占位、A 的真实结果变成文本」。
+- 夹在并行结果之间的 system / developer 消息：`assistant(A, B), tool(A), system, tool(B)` 原样转发。这类消息在转成 Gemini 时不占对话轮次；这个形状上游是否接受没有实测，按「拿不准就不动」处理。
+- 这样留下来会被修补的只有两类，都是上游按 id 找不到函数名或缺结果的：到 user 消息或结尾还没有结果的调用，和对不上任何调用的结果。
+
+**拿不准就整个不修**，返回 nil，请求原样转发，由上游回它原本会回的结果：
+
+- 某个调用的 `id` 或某条 tool 消息的 `tool_call_id` 不是非空字符串（缺失、`null`、数字、`""`）。把它们都当成空串比较的话，`id:1` 的调用会和 `tool_call_id:2` 的结果配上。
+- 某条消息是对象但按成员解析不下去，或者 `messages` 数组没能解析到结尾（比如 `,,`）。已经开始改写之后遇到这种情况如果直接收尾，后面的消息就被静默丢掉了。
+
+id 按解码后的值比较（`c\u002f1` 与 `c/1` 相同），没有转义时直接比字节。重复键取最后一个（见下）。
+
+**没有照搬的几项**，以及原因：
+
+| 内部代理的处理 | 不做的原因 |
+|---|---|
+| id 对不上时按先进先出硬配 | chat 协议里 id 是必填的，对不上更可能是历史被裁剪过，硬配会把结果安到别的调用上。改成文本能保住内容，又不编造配对关系 |
+| 把不是 JSON 对象的 `arguments` 包成 `{"_raw_arguments":…}` | 要解码每个调用的参数。带工具的 Gemini 请求每一轮都会付这个成本，而出问题的只是极少数；也没有在 Copilot 上实测过 |
+| 旧式 `role:"function"` 消息按名字配对 | 配对的另一半（assistant 的 `function_call`）不在处理范围内，现在的客户端也不再发 |
+| 整段对话没有文字时补 `.`、末尾是不带调用的 assistant 时补 `Continue.` | 与工具调用无关，不在预筛范围内：要对每个 Gemini 请求逐条看消息内容，后者还会改变目前可能正常工作的请求。Gemini 入口有这两项（13.5.2），chat 入口等有实测的失败再加 |
+
+**预筛与成本**：
+
+- `scanRequest` 为 initiator 本来就要按元素边界走一遍 `messages`。现在这一遍由 `chatTail` 用 `scanMsg` 来走：对每条消息，按成员跳过各个值（与 `skipValue` 是同一遍，值不解码），顺带记下 `role`、`tool_calls`、`tool_call_id`、`content`、`name` 的位置。`role` 是 `tool`，或者是 `assistant` 且 `tool_calls` 是非空数组，就记 `reqInfo.toolTurns`。
+- 重复键取最后一个，与 `encoding/json`、与上游的解码器一致，initiator、预筛、修补三处用的是同一份结果。因为是在跳过消息的那一遍里顺带记的，取最后一个不需要再扫一遍；`role` 排在 `content` 后面的客户端也不多付成本。initiator 原来对最后一条消息另扫一遍取 `role`，这一遍也省掉了。
+- 预筛看的是消息结构，不是在全文里找字符串，所以正文里出现 `"tool_calls"` 或 `"role":"tool"` 不会命中。
+- 没命中，或者模型不是 Gemini：没有任何后续工作，不解码、不分配。
+- 命中且是 Gemini 模型：`repairToolHistory` 用 `scanMsg` 再走一遍 `messages`，仍然只读几个键的片段，不调用 `encoding/json`。每个调用读一次 `id`；函数名只在需要给孤立结果起标签时才读。配对从最新的调用往回找，正常历史里一两步就找到。历史合法时返回 nil，转发的就是客户端的原字节。
+- 需要修补时才生成新的 `messages` 值：第一处改动之前的部分整块拷贝（空白也不变），之后每条保留的消息逐字节拷贝，以 `,` 相连。输出只取决于输入，同一段历史每一轮都得到相同的字节，提示词缓存的前缀不受影响。修补后的结果本身合法，再过一遍不会再变，所以前面另有一层代理已经修过时 comet 不会再动。
+- 与「剔除不支持的内容块」同时命中时，修补在剔除后的 `messages` 上做，两者合成一条 edit。
+
+实测（arm64，8 核，与不带这项功能的主干相比）：`BenchmarkToolHistoryGate5MB` 的 `walk` 与 `walk+gate` 都是约 0.18 ms、0 allocs；`BenchmarkScanRequest` 三档在噪声以内（1KB 档 2.13 → 2.16 µs）；`BenchmarkScanRequestReal`（5MB、消息很多的真实形状）慢 2%–6%：chat 文本 2.47 → 2.60 ms，chat 工具历史 11.0 → 11.25 ms，这是按成员走每条消息比数括号多出来的；`BenchmarkRepairToolHistoryValid` 对 200 轮、1MB 的合法历史约 0.24 ms、9 次分配（调用表的扩容）。
+
+**开关、计数、日志**：
+
+- `COMET_CHAT_TOOL_HISTORY`，分支里默认开。14.1 的前两条成立（行为确定，不依赖二进制之外的东西）；第三条见上面的状态说明。
+- `/stats` 的 `features` 与 `/metrics` 的 `comet_feature_total`：`chat_history_repaired`（被修补的请求数）、`chat_tool_results_added`（补的占位结果数）、`chat_orphan_tool_results`（改成文本的孤立结果数）。
+- 每次修补记一行事件日志：`event="chat tool history repaired" id=… model=… results_added=N orphan_results=M`。只有请求 id、上游模型名和两个数字，不含消息内容、函数名或调用 id。
+
+**其它入口**：Copilot 的 Gemini 模型只列了 `/chat/completions`。`/v1/messages` 与 `/v1/responses` 上的 Gemini 模型在目录加载后被端点位掩码校验拦下（2.2），到不了上游，所以这两个入口不存在这个问题，没有加处理。
+
+**测试**（`chathist_test.go`）：线上那个情形（流式与非流式，断言上游收到的字节、计数器、日志不含内容，以及把修补结果再发一遍不再变化）；孤立结果；id 对不上；并行调用只回了一部分；孤立结果夹在并行结果中间；重复结果与迟到结果（标签取函数名）；拆在两条 assistant 消息里的并行调用、夹在调用与结果之间的 assistant、夹在并行结果之间的 system / developer（都原样不动）；重复键以最后一个为准；对象与数字内容的孤立结果；不是字符串的 id、缺 id、解析不到结尾的数组、多余的逗号（都整个不修）；Claude 与 GPT 模型原样转发；合法历史逐字节不变；别名指向 Gemini 模型；开关关闭；与剔除内容块同时发生；预筛不被正文里的字符串骗到。`FuzzRepairToolHistory` 检查任意输入不 panic、合法输入的输出是合法 JSON 且幂等。
 
 ### 14.5 日志轮转
 

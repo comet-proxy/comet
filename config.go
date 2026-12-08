@@ -64,6 +64,7 @@ type Config struct {
 	SVGRender     bool // Gemini: render SVGs that are not sent as text to PNG with ffmpeg (svg.go)
 
 	ToolResultImages bool  // Gemini: data URL images in tool results become image parts
+	ChatToolHistory  bool  // chat, Gemini models: pair tool calls and results before forwarding
 	ImageShrink      bool  // downscale images that do not fit (images.go)
 	ImageTrim        bool  // replace the oldest images when the body still does not fit
 	ImageClean       bool  // on an upstream 400, drop corrupt images / ICC profiles and retry once
@@ -195,6 +196,7 @@ func loadConfig(args []string) (*Config, error) {
 		FetchMaxBytes:    envSize("COMET_FETCH_MAX_BYTES", 20<<20),
 		SVGRender:        envBool("COMET_SVG_RENDER", false),
 		ToolResultImages: envBool("COMET_TOOL_RESULT_IMAGES", true),
+		ChatToolHistory:  envBool("COMET_CHAT_TOOL_HISTORY", true),
 		ImageShrink:      envBool("COMET_IMAGE_SHRINK", true),
 		ImageTrim:        envBool("COMET_IMAGE_TRIM", true),
 		ImageClean:       envBool("COMET_IMAGE_CLEAN", true),
@@ -258,7 +260,7 @@ func (c *Config) features() string {
 		on   bool
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
-		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
+		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ChatToolHistory, "chat_tool_history"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
 		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.SVGRender, "svg_render"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
 		if x.on {
 			f = append(f, x.name)

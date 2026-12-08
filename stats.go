@@ -80,6 +80,10 @@ type stats struct {
 	truncated       atomic.Uint64 // answers that stopped at the output limit
 	capturesSaved   atomic.Uint64
 	capturesDropped atomic.Uint64 // over the hourly sample or the write queue
+
+	histRepaired     atomic.Uint64 // chat requests whose tool history was repaired
+	histResultsAdded atomic.Uint64 // placeholder tool results added
+	histOrphans      atomic.Uint64 // tool results without a call turned into text
 }
 
 func newStats() *stats { return &stats{} }
@@ -148,6 +152,9 @@ func (s *server) featureStats() map[string]uint64 {
 		"truncated_outputs":        st.truncated.Load(),
 		"captures_saved":           st.capturesSaved.Load(),
 		"captures_dropped":         st.capturesDropped.Load(),
+		"chat_history_repaired":    st.histRepaired.Load(),
+		"chat_tool_results_added":  st.histResultsAdded.Load(),
+		"chat_orphan_tool_results": st.histOrphans.Load(),
 	}
 }
 

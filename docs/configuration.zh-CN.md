@@ -41,6 +41,7 @@
 | `COMET_CONTEXT_CHECK` | `0` | 估算超出目录上限时在本地拒绝 |
 | `COMET_DOCX_TEXT` | `1` | Word 附件转纯文本（Gemini、chat、messages 三个入口） |
 | `COMET_TOOL_RESULT_IMAGES` | `1` | Gemini：工具结果里的 data URL 图片转成图片 part |
+| `COMET_CHAT_TOOL_HISTORY` | `1` | chat 入口的 Gemini 模型：没有结果的工具调用补占位结果，对不上调用的工具结果改成文本 |
 | `COMET_IMAGE_SHRINK` | `1` | 缩小 Copilot 会拒收或放不下的图片 |
 | `COMET_IMAGE_TRIM` | `1` | 缩完还放不下时，把最早的图片换成文字说明 |
 | `COMET_IMAGE_CLEAN` | `1` | 上游返回 400 时，去掉解不开的图片和 JPEG 的 ICC 色彩配置，重发一次 |
@@ -89,6 +90,7 @@ comet 启动时会在日志里输出当前版本，并在后台到 `COMET_DOWNLO
 | Word 转文本 | `COMET_DOCX_TEXT` | **开** | `.docx` 附件转成一段文本，保留段落、表格和换行，上限 1 MiB。覆盖的位置：Gemini 的 `inlineData` 和下载来的 `fileData`、chat 里带 data URL 的 `{"type":"file"}`、Anthropic 里 base64 来源的 `{"type":"document"}`。不开的话 Copilot 收不了这个文件：`/v1/messages` 直接返回 400（`media_type must be application/pdf`），chat 里只剩一段占位说明。纯 Go 实现，有 zip 炸弹防护。正文部件按包里的关系文件查找，正文不在 `word/document.xml` 的文件也能读。读不出来的文件换成一句说明，请求照常发出；日志只记文件大小和文件头（比如 `D0CF11E0` 是旧版 `.doc` 或加密文件），不记内容。PDF 等其他类型原样不动。 |
 | 提前提交 | `COMET_STREAM_EARLY_COMMIT` | **开**（20 秒） | 推理模型思考时，Copilot 可能迟迟不回响应头（实测 gpt-5.4-nano 开高推理要 30 秒）。comet 前面如果有 Cloudflare 这类代理，约 100 秒收不到字节就会断开连接。所以流式请求等上游响应头超过 20 秒，comet 就先发 200 和事件流的响应头，然后定期发保活。这时回答还一个字没发，重试照常进行。如果最后还是失败，错误没法再用 HTTP 状态码返回，就改成各协议自己的流内错误：chat 用 `data: {"error":…}`，messages 用 `event: error`，Responses 用 `response.failed`，Gemini 用错误对象。类型和错误码都保留，超长报错照样能被客户端识别。20 秒内回了响应头的请求不受影响。 |
 | 工具结果里的图片 | `COMET_TOOL_RESULT_IMAGES` | **开** | Codex 的 view_image 这类工具，会把截图写成 Gemini `functionResponse` 里的 `"data:image/png;base64,..."` 字符串。作为文本，一张 3 MB 的截图约算 200 万 token，模型看到的也只是一串 base64。comet 把每个 data URL 挪成真正的图片 part，原位置留一句 `[image N attached]`；嵌在序列化 JSON 字符串里的 data URL 也会处理。 |
+| chat 工具调用历史 | `COMET_CHAT_TOOL_HISTORY` | **开** | `/v1/chat/completions` 发给 Gemini 模型的历史里有工具调用没有结果、或者工具结果对不上调用时，曾经见到 400 `Tool name is required for Gemini requests`。工具被打断，或者用户没有回答交互式工具而是直接发了新消息，客户端就会留下这样的历史。comet 给每个没有结果的调用补一条 `(no result: this tool call was not completed)`，把对不上调用的工具结果改成 user 消息 `[tool result <name 或 id>] <内容>`。合法的历史逐字节原样转发；同一段历史每一轮的结果相同，提示词缓存的前缀不变；Claude 和 GPT 模型的请求不动。没有工具调用的请求只看每条消息的 role。每次修补计入 `/stats`，日志里不含消息内容。 |
 | 缩图 | `COMET_IMAGE_SHRINK` | **开** | Copilot 的 `/chat/completions` 请求体超过 5 MiB 就返回 413，几张截图就能到；Gemini 请求翻译后走 chat，受同样的限制。Claude 模型还会拒收超过 10 MiB 或某一边超过 8000 px 的图，messages 和 chat 入口都一样。只有这些情况下，comet 才把内联的 PNG、JPEG、GIF 缩到长边 `COMET_IMAGE_MAX_SIDE` 并转成 JPEG（透明处铺白底）；放得下的请求一个字节都不改。为了请求体上限而缩图时，200 KB 以下的图不动，缩完更小才替换。结果是确定的，并按内容哈希缓存，同一段历史每轮得到同样的字节，提示词缓存的前缀不会被打乱。设置了 `COMET_SHARED_DIR` 时各实例共享缩图结果（`img/`，1 小时没用就删，最多 64 MiB：在 tmpfs 上，这些文件计入写入它的实例的内存上限），文件名是图片的哈希，内容用由图片派生的密钥加密。 |
 | 裁旧图 | `COMET_IMAGE_TRIM` | **开** | 缩完 chat 请求体仍然超限时，从对话里最早的图片开始换成一句文字说明，每次按 5 张一批裁，会话变长时被裁的集合很少变化。system 提示词里的图不动。不开的话，从这一轮起每一轮都会 413。 |
 | 坏图清洗 | `COMET_IMAGE_CLEAN` | **开** | 所有入口遇到解不开的图片（截断的 PNG、损坏的数据）都返回 400，而这张图会一直留在历史里，之后每一轮都失败。上游对带图的请求返回 400 时，comet 把图片逐张解码，解不开的换成文字说明，JPEG 去掉 ICC 色彩配置，然后重发一次。平时没有任何开销；如果没有需要清洗的图，原样返回这个 400。 |
