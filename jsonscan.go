@@ -6,7 +6,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"sort"
 	"strconv"
 )
@@ -37,11 +39,30 @@ func skipString(b []byte, i int) (int, bool) {
 	}
 	j := i + 1
 	for {
-		k := bytes.IndexByte(b[j:], '"')
-		if k < 0 {
-			return len(b), false
+		// The next quote. Quotes that are close together (escaped ones in
+		// code or JSON text) are found eight bytes at a time, as in
+		// scanMarks; after swarHop bytes without one, IndexByte takes over,
+		// so a long run without quotes (base64) still goes at memchr speed
+		// without paying its entry cost at every escaped quote.
+		q := -1
+		for end := j + swarHop; j < end && j+8 <= len(b); j += 8 {
+			x := binary.LittleEndian.Uint64(b[j:]) ^ (swarLo * '"')
+			// the lowest set bit marks the first quote (bytes above it may be marked wrongly)
+			if t := (x - swarLo) &^ x & swarHi; t != 0 {
+				q = j + bits.TrailingZeros64(t)>>3
+				break
+			}
 		}
-		q := j + k
+		if q < 0 {
+			k := bytes.IndexByte(b[j:], '"')
+			if k < 0 {
+				return len(b), false
+			}
+			q = j + k
+		}
+		if b[q-1] != '\\' { // q > i, and b[i] is the opening quote
+			return q + 1, true
+		}
 		// count preceding backslashes
 		n := 0
 		for p := q - 1; p > i && b[p] == '\\'; p-- {
