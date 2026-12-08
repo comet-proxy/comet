@@ -125,6 +125,13 @@ type bodyBuf struct {
 	cost  int64
 	bud   *budget
 	freed atomic.Bool
+	// A body read by readBody lies bodyHeadroom bytes into its buffer, so an
+	// edit can grow it at the front without a copy (editInPlace). Then
+	// b == whole[room:room+len(b)]; otherwise whole is nil and room 0. bufs,
+	// not b, is what goes back to the pool: putBuf finds the tier by the
+	// capacity of the whole buffer.
+	whole []byte
+	room  int
 }
 
 func (bb *bodyBuf) retain() { bb.refs.Add(1) }
@@ -153,7 +160,35 @@ func (bb *bodyBuf) replace(out []byte) {
 		bb.bud.resize(bb.cost, int64(len(out)))
 	}
 	bb.cost = int64(len(out))
-	bb.b = out
+	bb.b, bb.whole, bb.room = out, nil, 0
+}
+
+// front returns the body together with the free bytes in front of it: buf
+// ends where the body ends and the body starts at buf[off]. Without headroom
+// buf is the body and off 0.
+func (bb *bodyBuf) front() (buf []byte, off int) {
+	if bb.whole == nil {
+		return bb.b, 0
+	}
+	return bb.whole[:bb.room+len(bb.b)], bb.room
+}
+
+// extendFront makes the body start at start, an offset into front()'s buf
+// at or before the current one (the bytes in between are written by the
+// caller), and charges the extra bytes to the budget without waiting: they
+// are at most bodyHeadroom. Only valid while the caller holds the sole
+// reference.
+func (bb *bodyBuf) extendFront(start int) {
+	if bb.whole == nil || start == bb.room {
+		return
+	}
+	n := bb.room - start
+	bb.b = bb.whole[start : bb.room+len(bb.b)]
+	bb.room = start
+	if bb.bud != nil {
+		bb.bud.resize(bb.cost, bb.cost+int64(n))
+	}
+	bb.cost += int64(n)
 }
 
 // swap is replace for the retry paths, where an earlier attempt's reader may
@@ -204,7 +239,13 @@ func (bb *bodyBuf) reader() io.ReadCloser {
 
 var errTooLarge = errors.New("request body too large")
 
-// readBody reads at most max bytes into a pooled buffer, reserving budget.
+// bodyHeadroom is the room readBody leaves in front of a body for edits that
+// grow it near the start: the prompt_cache_key member (about 45 bytes), the
+// brackets around a string stop or embeddings input.
+const bodyHeadroom = 64
+
+// readBody reads at most max bytes into a pooled buffer, bodyHeadroom bytes
+// in, reserving budget for the body bytes.
 func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *budget, wait time.Duration) (*bodyBuf, error) {
 	if contentLength > max {
 		return nil, errTooLarge
@@ -222,19 +263,20 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 	}
 	bb := &bodyBuf{cost: reserve, bud: bud}
 	bb.refs.Store(1)
-	var buf []byte
+	const h = bodyHeadroom
+	var buf []byte // the whole buffer: h bytes of headroom, then the body
 	if contentLength >= 0 {
-		buf = getBuf(int(contentLength))[:contentLength]
-		if _, err := io.ReadFull(r, buf); err != nil {
+		buf = getBuf(int(contentLength) + h)[:int(contentLength)+h]
+		if _, err := io.ReadFull(r, buf[h:]); err != nil {
 			bb.own(buf)
 			bb.release()
 			return nil, err
 		}
 	} else {
-		buf = getBuf(16 << 10)
+		buf = getBuf(16 << 10)[:h]
 		for {
 			if len(buf) == cap(buf) {
-				nb := getBuf(int(min(int64(cap(buf))*2, max+1)))
+				nb := getBuf(int(min(int64(cap(buf))*2, max+1+h)))
 				if grow := int64(cap(nb)) - bb.cost; grow > 0 && bud != nil {
 					if err := bud.acquire(ctx, grow, wait); err != nil {
 						putBuf(nb)
@@ -250,7 +292,7 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 			}
 			n, err := r.Read(buf[len(buf):cap(buf)])
 			buf = buf[:len(buf)+n]
-			if int64(len(buf)) > max {
+			if int64(len(buf)-h) > max {
 				bb.own(buf)
 				bb.release()
 				return nil, errTooLarge
@@ -266,12 +308,12 @@ func readBody(ctx context.Context, r io.Reader, contentLength, max int64, bud *b
 		}
 		// give back the unused part of the reservation
 		if bud != nil {
-			bud.release(bb.cost - int64(len(buf)))
-			bb.cost = int64(len(buf))
+			bud.release(bb.cost - int64(len(buf)-h))
+			bb.cost = int64(len(buf) - h)
 		}
 	}
 	bb.own(buf)
-	bb.b = buf
+	bb.b, bb.whole, bb.room = buf[h:], buf, h
 	return bb, nil
 }
 

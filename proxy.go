@@ -157,12 +157,13 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	img, fit := imageMark(ep), s.cfg.ImageShrink || s.cfg.ImageTrim
 	mayImage := fit && ri.markers(bb.b)&img != 0
 	if len(edits) > 0 {
-		// Edits that are not longer than what they replace (the model rename
-		// of every Claude Code request) are written in place, padded with
-		// spaces: same buffer, same length, same reservation. Others copy.
-		// Either way the handler is the sole holder of the body (no reader
-		// exists yet).
-		if !editInPlace(bb.b, edits) {
+		// Edits are written in place where they can be (inplace.go): one not
+		// longer than what it replaces (the model rename of every Claude Code
+		// request) is padded with spaces; one that grows the body (the
+		// prompt_cache_key member) uses the headroom readBody left in front
+		// of it. Same buffer either way. Otherwise copy. Either way the
+		// handler is the sole holder of the body (no reader exists yet).
+		if !bb.editInPlace(edits) {
 			dst := getBuf(len(bb.b) + 256)
 			out := applyEdits(bb.b, edits, dst)
 			if cap(out) != cap(dst) {
