@@ -592,12 +592,12 @@ func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 
 剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 仍要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。这是这次量出来的现状，没有在本次改动里处理；方向是把标记核对并进 `skipString` 已经在做的那一遍引号遍历。
 
-**运行时检查（`TestBodyAllocBudget`）**。对每种有代表性的请求，用约 600 KiB 的请求体直接调真实的 `ServeHTTP`（假上游读请求体但不保留），用 `runtime.MemStats.TotalAlloc` 量出处理一个请求时整个进程分配的字节数，取 9 次里的最小值（两次请求之间如果发生 GC，缓冲池被清空，下一个请求要重新分配，最小值不受影响），再与请求体大小相比。请求体小于 1MB，读入缓冲和改写缓冲都来自池，剩下的是与请求体大小无关的固定开销。只要有人对请求体做了 `json.Unmarshal`、整体拷贝，或者按消息数分配，这个比例就会到 100% 以上或明显上升。
+**运行时检查（`TestBodyAllocBudget`）**。对每种有代表性的请求，用约 600 KiB 的请求体直接调真实的 `ServeHTTP`（假上游读请求体但不保留），用 `runtime.MemStats.TotalAlloc` 量出处理一个请求时整个进程分配的字节数，测量期间关掉 GC（见下文），取 9 次里的最小值，再与请求体大小相比。请求体小于 1MB，读入缓冲和改写缓冲都来自池，剩下的是与请求体大小无关的固定开销。只要有人对请求体做了 `json.Unmarshal`、整体拷贝，或者按消息数分配，这个比例就会到 100% 以上或明显上升。
 
 | 请求类型 | 入口与模型 | 实测 | 预算 |
 |---|---|---|---|
 | chat 文本 | `/chat/completions`，chat-m | 8% | 20% |
-| chat 带工具历史 | `/chat/completions`，gemini-x | 11% | 20% |
+| chat 带工具历史 | `/chat/completions`，gemini-x | 8% | 20% |
 | chat 图片 | `/chat/completions`，一张 600 KiB 的 data URL | 10% | 20% |
 | messages（`tool_use` / `tool_result` 历史） | `/v1/messages` | 8% | 20% |
 | responses（`function_call` 历史） | `/responses` | 8% | 20% |
