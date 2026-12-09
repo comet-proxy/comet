@@ -104,6 +104,11 @@ var gemTopKeys = [gkN]string{"contents", "systemInstruction", "system_instructio
 type gemBody struct {
 	in []byte
 	m  [gkN]member
+	// the tools in toolCache: their key when keyed, and what valueCount
+	// counted in them (-1: not counted)
+	toolsKey [32]byte
+	keyed    bool
+	values   int
 }
 
 // pick is the value of key a, or of its other spelling b.
@@ -118,9 +123,14 @@ func (g *gemBody) pick(a, b int) span {
 // the limits, before anything is translated (the proxy calls it before
 // fetching media). The contents are weighed in the scan that finds the
 // members (skipContents), the rest counted with the walkers the
-// translator uses; a body or spans too small to reach a limit are not.
-func readGemini(in []byte) (gemBody, *gemError) {
-	g := gemBody{in: in}
+// translator uses; a body or spans too small to reach a limit are not. The
+// count of tools comes from toolCache when it has them.
+func readGemini(in []byte) (gemBody, *gemError) { return readGeminiWith(in, true) }
+
+// readGeminiWith is readGemini, with toolCache for the tools when cache
+// (tests compare with and without it).
+func readGeminiWith(in []byte, cache bool) (gemBody, *gemError) {
+	g := gemBody{in: in, values: -1}
 	var cc convCount
 	weigh := len(in) > convCountFrom
 	ok := false
@@ -147,9 +157,18 @@ func readGemini(in []byte) (gemBody, *gemError) {
 		}
 	}
 	tools, toolCfg, gen := g.m[gkTools].value, g.pick(gkToolCfg, gkToolCfg2), g.pick(gkGen, gkGen2)
+	if cache && toolCacheable(spanLen(tools)) {
+		g.toolsKey, g.keyed = toolCacheKey(in[tools.start:tools.end]), true
+	}
 	if spanLen(tools)+spanLen(toolCfg)+spanLen(gen) > gemMaxSchemaValues {
+		// tools, then the rest: schemaValues counts them in this order and
+		// stops past the limit
 		vc := valueCount{b: in, max: gemMaxSchemaValues}
-		vc.schemaValues(tools, toolCfg, gen)
+		vc.n = g.toolValues(tools)
+		g.values = vc.n
+		if !vc.over() {
+			vc.schemaValues(span{}, toolCfg, gen)
+		}
 		if vc.over() {
 			return g, errTooManyValues
 		}

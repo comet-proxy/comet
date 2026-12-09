@@ -44,6 +44,7 @@ type gemOpts struct {
 	search       bool            // emulate googleSearch (search.go)
 	keepToolURLs bool            // leave data URL images in tool results as text (COMET_TOOL_RESULT_IMAGES=0)
 	partsKept    int             // parts readContent keeps per content: 0 is partsKept; tests keep fewer (-1: none)
+	noToolCache  bool            // tests: translate the tools without toolCache
 }
 
 type gemResult struct {
@@ -329,6 +330,10 @@ type gtr struct {
 	maxOut     int64      // maxOutputTokens as written by genConfig
 	work       schemaWork // tool and response schema cleaning (schemaWorkFor)
 	workOut    int        // the bytes work allowed, for the error
+	// the tools in toolCache, as readGemini found them (gemBody)
+	toolsKey   [32]byte
+	keyed      bool
+	toolValues int
 	// the content being translated: where its parts are, the first keep
 	// of them (readContent) and whether there are more (contentParts), and
 	// the record a part past those is read into
@@ -346,7 +351,7 @@ var (
 
 // translateGemini converts a Gemini request body into a chat completions body appended to dst.
 func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
-	g, gerr := readGemini(in)
+	g, gerr := readGeminiWith(in, !o.noToolCache)
 	if gerr != nil {
 		return dst, gemResult{}, gerr
 	}
@@ -357,7 +362,8 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 func (g *gemBody) translate(dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	var res gemResult
 	in, m, pick := g.in, &g.m, g.pick
-	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}, work: schemaWorkFor(g)}
+	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}, work: schemaWorkFor(g),
+		toolsKey: g.toolsKey, keyed: g.keyed, toolValues: g.values}
 	t.workOut = t.work.out
 	if t.keep = partsKept; o.partsKept != 0 {
 		t.keep = max(o.partsKept, 0)
@@ -1285,24 +1291,44 @@ func normMembers(b []byte, obj span) map[string]span {
 	return m
 }
 
-func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemError) {
-	b := t.b
-	gemini := strings.HasPrefix(t.o.upModel, "gemini")
-	builtin := ""
-	searchTool := false
-	type decl struct {
-		up     string
-		desc   span
-		schema []byte
-	}
-	var decls []decl
+// toolDecl is a function declaration as translated: its name as declared
+// (t.names.get gives the upstream name), where its description is in tools
+// (relative to the start of tools; not ok when it has none) and its
+// parameters, schemas[at:end] of its toolDecls.
+type toolDecl struct {
+	name    string
+	desc    span
+	at, end int
+}
+
+// toolDecls is what the function declarations of a tools array translate
+// to. It depends only on the bytes of tools and on gemini (whether the
+// Gemini rules apply), so it can be kept for the next request with the
+// same tools (toolCache); tools() applies toolConfig, the search tool and
+// the upstream names per request.
+type toolDecls struct {
+	decls       []toolDecl
+	schemas     []byte
+	builtin     string   // the built-in tool a request without declarations is refused for
+	searchTool  bool     // googleSearch or googleSearchRetrieval
+	unconverged []string // functions whose schema cleaning did not converge (logged per request)
+	units, out  int      // what the walk took of its schemaWork
+}
+
+const emptyParams = `{"type":"object","properties":{}}`
+
+// readToolDecls walks the declarations of the tools at sp, cleaning and
+// writing their parameters against w; nil when w ran out.
+func readToolDecls(b []byte, sp span, gemini bool, w *schemaWork) *toolDecls {
+	d := &toolDecls{}
+	units, out := w.left, w.out
 	seen := map[string]bool{}
-	forEachElem(b, toolsSp, func(tool span) bool {
+	forEachElem(b, sp, func(tool span) bool {
 		named := "" // this tool object's built-in tool: the map's order must not pick it
 		for k, v := range normMembers(b, tool) {
 			if k == "functiondeclarations" {
-				forEachElem(b, v, func(d span) bool {
-					dm := normMembers(b, d)
+				forEachElem(b, v, func(ds span) bool {
+					dm := normMembers(b, ds)
 					name := strValue(b, dm["name"])
 					if name == "" || seen[name] {
 						return true
@@ -1312,11 +1338,13 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 					if !ok {
 						ps = dm["parameters"]
 					}
-					schema := []byte(`{"type":"object","properties":{}}`)
+					at := len(d.schemas)
+					written := false
 					if isObject(b, ps) {
 						if n, ok := parseONode(b, ps, 0); ok {
-							if cleanSchemaIn(n, gemini, &t.work) && !t.work.spent() {
+							if cleanSchemaIn(n, gemini, w) && !w.spent() {
 								logEvent("schema cleaning did not converge", "function", name)
+								d.unconverged = append(d.unconverged, name)
 							}
 							if n.get("type") == nil && n.get("anyOf") == nil && n.get("oneOf") == nil {
 								n.set("type", strNode("object"))
@@ -1324,33 +1352,69 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 									n.set("properties", objNode())
 								}
 							}
-							if schema = n.bytesIn(&t.work); schema == nil {
-								return false // t.work ran out
+							if d.schemas = appendONode(d.schemas, n, w); w.spent() {
+								return false
 							}
+							written = true
 						}
 					}
-					decls = append(decls, decl{up: t.names.get(name), desc: dm["description"], schema: schema})
+					if !written {
+						d.schemas = append(d.schemas, emptyParams...)
+					}
+					desc := dm["description"]
+					if desc.ok() {
+						desc.start, desc.end = desc.start-sp.start, desc.end-sp.start
+					}
+					d.decls = append(d.decls, toolDecl{name: name, desc: desc, at: at, end: len(d.schemas)})
 					return true
 				})
-				if t.work.spent() {
+				if w.spent() {
 					return false
 				}
 			} else if bn, ok := builtinTools[k]; ok {
 				if k == "googlesearch" || k == "googlesearchretrieval" {
-					searchTool = true
+					d.searchTool = true
 				}
 				if named == "" || bn < named {
 					named = bn
 				}
 			}
 		}
-		if builtin == "" {
-			builtin = named
+		if d.builtin == "" {
+			d.builtin = named
 		}
 		return true
 	})
-	if t.work.spent() {
+	if w.spent() {
+		return nil
+	}
+	d.units, d.out = units-w.left, out-w.out
+	return d
+}
+
+func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemError) {
+	b := t.b
+	td := t.toolDecls(toolsSp, strings.HasPrefix(t.o.upModel, "gemini"))
+	if td == nil {
 		return nil, nil, schemaWorkError(t.workOut)
+	}
+	builtin, searchTool := td.builtin, td.searchTool
+	type decl struct {
+		up     string
+		desc   span
+		schema []byte
+	}
+	decls := make([]decl, 0, len(td.decls)+1)
+	// the output's size, for its buffer: a declaration takes its name,
+	// description and parameters and 71 bytes of JSON around them
+	size := 2
+	for _, d := range td.decls {
+		desc := d.desc
+		if desc.ok() {
+			desc.start, desc.end = desc.start+toolsSp.start, desc.end+toolsSp.start
+		}
+		decls = append(decls, decl{up: t.names.get(d.name), desc: desc, schema: td.schemas[d.at:d.end]})
+		size += 80 + len(d.name) + d.end - d.at + spanLen(desc)
 	}
 	if searchTool && t.o.search {
 		name := "web_search"
@@ -1361,6 +1425,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 		}
 		t.searchName = name
 		decls = append(decls, decl{up: name, schema: []byte(searchSchema)})
+		size += 80 + len(name) + len(searchSchema) + len(searchFuncDescription)
 		builtin = ""
 	}
 	if len(decls) == 0 {
@@ -1410,7 +1475,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 	default:
 		choice = []byte(`"auto"`)
 	}
-	out := []byte{'['}
+	out := append(make([]byte, 0, size), '[')
 	n := 0
 	for _, d := range decls {
 		if !keep(d.up) {
