@@ -32,7 +32,8 @@
 # Used by .github/workflows/client-identity.yml; it can be run by hand too.
 # SMOKE_API_BASE and SMOKE_GITHUB_API point comet at a fake, to test this script.
 set -Eeuo pipefail # -E: the ERR trap fires inside functions too
-# a bug or an unexpected tool failure in this script says nothing about the identity
+# a bug or an unexpected tool failure in this script says nothing about the identity;
+# with -E it fires in command substitutions too, so what may fail there ends in || true
 trap 'echo "smoke test: script error at line $LINENO" >&2; exit 2' ERR
 
 setup_fail() {
@@ -158,13 +159,13 @@ ends() {
 judge() {
   local name=$1 code=$2 ended=$3 text=$4 want=$5
   if [ "$code" != 200 ]; then
-    result "$name" FAIL "$code" "$(head -c 300 "$REPORT/$name.out" | tr '\n\t' '  ')"
+    result "$name" FAIL "$code" "$({ head -c 300 "$REPORT/$name.out" 2>/dev/null || true; } | tr '\n\t' '  ')"
   elif [ "$ended" != yes ]; then
     result "$name" FAIL "$code" "no well-formed end: want $want"
   elif [ -z "$text" ]; then
     result "$name" WARN "$code" "ended well but without text"
   else
-    result "$name" PASS "$code" "$(printf '%s' "$text" | head -c 60 | tr '\n\t' '  ')"
+    result "$name" PASS "$code" "$(printf '%s' "${text:0:60}" | tr '\n\t' '  ')"
   fi
 }
 
@@ -176,7 +177,7 @@ if [ "$code" = 200 ] && jq -e '.data | type == "array"' "$REPORT/models.out" >/d
   result models PASS "$code" "$(jq '.data | length' "$REPORT/models.out") models"
   models=$REPORT/models.out
 else
-  result models FAIL "$code" "$(head -c 300 "$REPORT/models.out" 2>/dev/null | tr '\n\t' '  ')"
+  result models FAIL "$code" "$({ head -c 300 "$REPORT/models.out" 2>/dev/null || true; } | tr '\n\t' '  ')"
   models=$secret/no-models.json # every test model then reads as missing
   echo '{"data":[]}' >"$models"
 fi
