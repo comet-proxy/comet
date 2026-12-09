@@ -344,7 +344,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 | 模型名改写 | 全部 | 名字有变化才生成一条 edit | 一次拼接 |
 | 会话键 | 生成类 | 见 4.3 | 哈希最多 6KB |
 | `X-Initiator` | 生成类 | 见下 | 消息数组的首尾元素在顶层扫描时顺带记下（`scanTopEnds`）；最后一个元素的成员一遍读出（`fieldsOf`） |
-| vision 标记 | 生成类 | 标记扫描找 `"image_url"`、`"input_image"`、`"type":"image"`（见 6.8），在顶层扫描里顺带做（`scanTopMarks`） | 不另走一遍；与另外两个预筛共用，附件预筛的三个不带引号的词另走一遍（附件转换开着时的 chat、messages） |
+| vision 标记 | 生成类 | 标记扫描找 `"image_url"`、`"input_image"`、`"type":"image"`（见 6.8），在顶层扫描里顺带做（`scanTopMarks`） | 不另走一遍；与另外两个预筛共用。附件预筛的三个不带引号的词只在请求体有文件块标记（`mkFile`）而没有 `.docx"` 时另走一遍（附件转换开着时的 chat、messages，见 6.8） |
 | `stop` 字符串改成列表 | chat | 顶层 `stop` 的值以引号开头时包一层方括号 | 一条 edit |
 | 去掉无 `tools` 时的 `tool_choice` | chat | 顶层有 `tool_choice` 而没有 `tools` 时删除该键 | 一条 edit |
 | 剔除不支持的内容块 | chat | 见下 | 仅在预筛命中时才深入遍历 |
@@ -365,7 +365,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 
 `skipString` 在找下一个引号时先 8 字节一组地看，看满 32 字节（`swarHop`）还没有才调 `IndexByte`：转义多的字符串里引号很密，每个都进一次 `IndexByte` 太贵。`BenchmarkSkipString`：代码文本 3.78 → 4.66 GB/s，转义过的 JSON 0.41 → 0.85 GB/s，正文和 base64 不变。
 
-剩下的整遍：`scanTop`（带上面的逐元素读）一遍。标记扫描（6.8）从 2026-12-09 起在这一遍里顺带做（`scanTopMarks`），不再单独走一遍。附件转换开着（默认）时，chat 与 messages 请求再加附件那一遍（三个不带引号的词，`attachWords`），请求体里有 `.docx"` 时不走；附件预筛排在 `scanRequest` 之后，读的是这一遍的结果。转换换掉了请求体时，新字节再走一遍 `scanRequest`。
+剩下的整遍：`scanTop`（带上面的逐元素读）一遍。标记扫描（6.8）从 2026-12-09 起在这一遍里顺带做（`scanTopMarks`），不再单独走一遍。附件转换开着（默认）时，chat 与 messages 请求原来还要再加附件那一遍（三个不带引号的词，`attachWords`），请求体里有 `.docx"` 时不走；同日稍后改成只在请求体里有文件块标记（`mkFile`：`"file_data"` 键，或值可能是 `document` 的 `"type"` 键，也在这一遍里顺带找）时才走，所以不带文件的请求只读一遍（6.8）。附件预筛排在 `scanRequest` 之后，读的是这一遍的结果。转换换掉了请求体时，新字节再走一遍 `scanRequest`。
 
 **就地改写**（`inplace.go`，2026-12-08）。原来有改写就把整个请求体拷进新缓冲（`applyEdits`）。每个 Claude Code 请求都要改模型名，Responses 请求要注入 `prompt_cache_key`，所以 5MB 的请求要多分配并拷贝 5MB。现在 `handleGenerate` 先试 `bodyBuf.editInPlace`：
 
@@ -566,11 +566,11 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `BenchmarkCatalogLookup`（`catalog_mem_test.go`，查账号目录） | 记录 allocs/op | 57 ns，0 allocs |
 | `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下 |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，每个核 16 个请求同时进行，4 核时为 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
-| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s）。2026-12-09 标记扫描并入顶层扫描后（6.8，改前指 e99b19e；新旧二进制交替各跑 6 次，机器负载高，取最小值）：纯文本 chat 1.39 → 0.69 ms；带工具历史的 chat 5.15 → 2.52 ms；最后一条带图片的 chat 1.35 → 0.70 ms；messages 5.01 → 2.86 ms；responses 4.50 → 2.22 ms（中位数同样快 42%–62%）。这个基准只要图片组，附件预筛挪到 `scanRequest` 之后（同日稍后，6.8）不改变它走的路径，只多了 `.docx"` 的检查：五种慢 0.6%–2.8%（中位数 0.2%–3.1%），0.01–0.07 ms（改前指 a731bce，新旧二进制交替各 8 次） |
+| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s）。2026-12-09 标记扫描并入顶层扫描后（6.8，改前指 e99b19e；新旧二进制交替各跑 6 次，机器负载高，取最小值）：纯文本 chat 1.39 → 0.69 ms；带工具历史的 chat 5.15 → 2.52 ms；最后一条带图片的 chat 1.35 → 0.70 ms；messages 5.01 → 2.86 ms；responses 4.50 → 2.22 ms（中位数同样快 42%–62%）。这个基准只要图片组，附件预筛挪到 `scanRequest` 之后（同日稍后，6.8）不改变它走的路径，只多了 `.docx"` 的检查：五种慢 0.6%–2.8%（中位数 0.2%–3.1%），0.01–0.07 ms（改前指 a731bce，新旧二进制交替各 8 次）。加文件块标记（6.8）只经过 `marksAt` 对 `"type"` 的判断影响它：新旧二进制交替各 6 次，五种在 −0.8% 到 +2.3% 之间（中位数 −1.8% 到 +2.0%；responses 两轮分别是 +2.3% 与 +0.9%，它的扫描几乎不调 `marksAt`，扫描函数的机器码与改前逐条相同，只是地址不同） |
 | `BenchmarkScanRequestParts`（`scanparts_bench_test.go`，5MB，同上的请求体：`top` 是 `scanTopEnds` 单独，`marks` 是 `scanMarks` 单独，`both` 是 `scanTopMarks`） | `both` 与 `top` 之差是标记的成本，`both` 应明显少于 `top` 加 `marks` | 2026-12-09：`marks` 比 `top` 略多（纯文本 chat 0.73 对 0.56–0.60 ms，其余 2.6–2.9 对 1.9–2.2 ms，见 6.8）；`both` 比 `top` 多 0.1–0.7 ms（messages 最多） |
-| `BenchmarkScanRequestAttach`（`prepare_bench_test.go`，5MB，chat 与 messages，带代理实际要的组：chat 要不支持的内容块和附件，messages 要附件） | `new`（`scanRequest` 一遍回答附件预筛）比 `prev`（预筛先单独扫，再 `scanRequest`）快 | 2026-12-09（同一个二进制，各 6 次，最小值）：纯文本 chat 2.85 → 2.16 ms；带工具历史的 chat 6.04 → 3.90 ms；最后一条带图片的 chat 2.79 → 2.18 ms；messages 6.37 → 4.31 ms；都是 1 次分配，与请求体大小无关 |
-| `BenchmarkPrepareReal`（`prepare_bench_test.go`，5MB，`prepareGenerate` 对 `prevPrepareGenerate`：发往上游之前的全部工作，含读入缓冲，默认配置） | 同上 | 2026-12-09（同上）：纯文本 chat 3.95 → 3.55 ms；带工具历史的 chat 7.00 → 4.68 ms；最后一条带图片的 chat 5.52 → 4.76 ms；messages 7.16 → 5.33 ms；分配不变（5.25 MB，10–41 次）。responses 的 `prev` 用的是标记扫描并入之前的 `scanRequest`（5.35 → 3.08 ms 是两次改动合起来的） |
-| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；超过 chat 上限、要裁图的 chat_image_last 分配 10.6 MB → 5.33 MB（2026-12-09，裁图后就地压实，改前指 ce8180b），时间不变（8.9–9.0 → 9.2–9.6 ms，同一轮里不受影响的纯文本 chat 也慢了约 15%，是机器噪声）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs。2026-12-09 标记扫描并入顶层扫描后（条件同上一行，各 9 次）：responses 10.1 → 8.2 ms（中位数 −17%）；其余五种走的路径没有变（chat 与 messages 的标记扫描由附件预筛先做，见 6.8），最小值相差不到 4%，在噪声范围内。同日稍后附件预筛挪到 `scanRequest` 之后（6.8，改前指 a731bce，新旧二进制交替各 10 次，最小值 / 中位数）：带工具历史的 chat 10.27 → 7.96 ms（−23% / −22%）；messages 10.51 → 8.45 ms（−20% / −21%）；纯文本 chat 6.90 → 6.36 ms（−8% / −12%）；最后一条带图片的 chat 8.52 → 7.96 ms（−7% / −6%）；responses 6.37 → 6.48 ms（+1.8% / +0.9%，22 次；同一个二进制和它的副本交替跑 12 次是 +1.2% / −5.8%，在噪声范围内）；Gemini −1%；分配都不变（5.32 MB，约 200 次）。100KB 的 chat、messages 快 3%–8%，2KB 都在噪声范围内 |
+| `BenchmarkScanRequestAttach`（`prepare_bench_test.go`，5MB，chat 与 messages，带代理实际要的组：chat 要不支持的内容块和附件，messages 要附件） | `new`（`scanRequest` 一遍回答附件预筛）比 `prev`（预筛先单独扫，再 `scanRequest`）快 | 2026-12-09（同一个二进制，各 6 次，最小值）：纯文本 chat 2.85 → 2.16 ms；带工具历史的 chat 6.04 → 3.90 ms；最后一条带图片的 chat 2.79 → 2.18 ms；messages 6.37 → 4.31 ms；都是 1 次分配，与请求体大小无关。同日稍后 `new` 改成代理现在要的组（加 `mkFile`，6.8），请求体里没有文件块，附件词那一遍不再走；另加 `words`（不要 `mkFile`，即原来的 `new`）。新旧二进制交替各 6 次（改前指 b6416b7，最小值 / 中位数）：纯文本 chat 2.18 → 0.69 ms（−69% / −72%）；带工具历史的 chat 3.91 → 2.69 ms（−31% / −29%）；最后一条带图片的 chat 2.18 → 0.67 ms（−69% / −70%）；messages 4.41 → 2.92 ms（−34% / −35%）；分配不变。与 `BenchmarkScanRequestReal`（只要图片组）只差 0.02–0.17 ms（`.docx"` 在字符串两端的检查，chat 还有不支持的内容块要核对的 `"type"`） |
+| `BenchmarkPrepareReal`（`prepare_bench_test.go`，5MB，`prepareGenerate` 对 `prevPrepareGenerate`：发往上游之前的全部工作，含读入缓冲，默认配置） | 同上 | 2026-12-09（同上）：纯文本 chat 3.95 → 3.55 ms；带工具历史的 chat 7.00 → 4.68 ms；最后一条带图片的 chat 5.52 → 4.76 ms；messages 7.16 → 5.33 ms；分配不变（5.25 MB，10–41 次）。responses 的 `prev` 用的是标记扫描并入之前的 `scanRequest`（5.35 → 3.08 ms 是两次改动合起来的）。同日稍后加文件块标记（6.8）之后，新旧二进制交替各 6 次（改前指 b6416b7，最小值 / 中位数）：纯文本 chat 3.12 → 1.57 ms（−50% / −49%）；带工具历史的 chat 4.69 → 3.51 ms（−25% / −25%）；最后一条带图片的 chat 4.65 → 3.20 ms（−31% / −31%）；messages 5.17 → 3.62 ms（−30% / −30%）；responses +1.7% / +0.5%；分配不变 |
+| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；超过 chat 上限、要裁图的 chat_image_last 分配 10.6 MB → 5.33 MB（2026-12-09，裁图后就地压实，改前指 ce8180b），时间不变（8.9–9.0 → 9.2–9.6 ms，同一轮里不受影响的纯文本 chat 也慢了约 15%，是机器噪声）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs。2026-12-09 标记扫描并入顶层扫描后（条件同上一行，各 9 次）：responses 10.1 → 8.2 ms（中位数 −17%）；其余五种走的路径没有变（chat 与 messages 的标记扫描由附件预筛先做，见 6.8），最小值相差不到 4%，在噪声范围内。同日稍后附件预筛挪到 `scanRequest` 之后（6.8，改前指 a731bce，新旧二进制交替各 10 次，最小值 / 中位数）：带工具历史的 chat 10.27 → 7.96 ms（−23% / −22%）；messages 10.51 → 8.45 ms（−20% / −21%）；纯文本 chat 6.90 → 6.36 ms（−8% / −12%）；最后一条带图片的 chat 8.52 → 7.96 ms（−7% / −6%）；responses 6.37 → 6.48 ms（+1.8% / +0.9%，22 次；同一个二进制和它的副本交替跑 12 次是 +1.2% / −5.8%，在噪声范围内）；Gemini −1%；分配都不变（5.32 MB，约 200 次）。100KB 的 chat、messages 快 3%–8%，2KB 都在噪声范围内。再稍后加文件块标记（6.8，改前指 b6416b7，新旧二进制交替，最小值 / 中位数），5MB（8 次）：带工具历史的 chat 7.98 → 6.95 ms（−13% / −12%）；messages 8.57 → 7.10 ms（−17% / −18%）；纯文本 chat 6.50 → 5.03 ms（−23% / −23%）；最后一条带图片的 chat 7.91 → 6.47 ms（−18% / −17%）；responses −0.8% / −0.3%；Gemini +2.0% / −0.2%。100KB（6 次）：纯文本 chat −8% / −12%，带工具历史的 chat −5% / −5%，最后一条带图片的 chat −7% / −6%，messages −8% / −9%，responses +1.0% / +0.1%，Gemini −0.4% / +2.4%。2KB（5 次）各种都在 ±4.3% 以内（同一个二进制和它的副本交替跑 6 次相差 7%–10%）。分配都不变 |
 | `BenchmarkRenameEdit`（`inplace_bench_test.go`，5MB 的 Claude Code 形状 messages 请求，带日期的模型名要改名、短名不用改） | 两者之差是改写的成本 | 改名的请求处理时分配 10.6 MB → 5.3 MB，与不改名的相同 |
 | `BenchmarkSkipString`（`skipstring_test.go`，按文本类型） | 记录 GB/s | 代码 3.78 → 4.66 GB/s；转义过的 JSON 0.41 → 0.85 GB/s；正文、base64 不变 |
 | `BenchmarkEstimateGeminiTokens`（`count_bench_test.go`） | 记录 allocs/op | 100 µs / 1401 allocs → 59–67 µs / 0 allocs |
@@ -611,12 +611,11 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 | 位置 | 调用数 | 实际成本 |
 |---|---|---|
-| `topmarks.go:scanTopMarks` | 1 | 仅 chat 与 messages，附件转换开着时（默认）：附件的三个不带引号的词另走一遍（`attachWords`），请求体里有 `.docx"` 时不走。其余标记（图片、不支持的内容块、`.docx"`）都在 `scanRequest` 的顶层扫描里顺带找，不算一遍；三个预筛、`scanRequest` 与 `fitImages` 用同一个结果 |
 | `body.go:initiator` | 1 | 仅 messages，只看最后一条消息的内容（`"tool_result"`，同样走 `scanMarks`） |
 | `images.go:server.fitImages` | 1 | 仅 Gemini 入口：翻译后的请求体一遍 |
 | `gemini_req.go:extractDataURLImages` | 2 | Gemini 请求里每个工具结果的文本一遍，命中后再扫 |
 
-加守卫时（同一天稍早）这张表是 `hasImage` 4、`mayHaveUnsupportedParts` 1（循环 5 个标记）、`mayHaveAttachments` 1（循环 4 个标记）、`initiator` 1、`extractDataURLImages` 2：一个不带图片的 chat 请求除了 `scanTop` 那一遍之外还有 11 遍全文查找。后来降到 1 遍（`body.go:reqInfo.markers` 的标记扫描，开着附件转换器时内部再加一遍）；2026-12-09 起标记扫描并进 `scanTop` 那一遍（见下），只剩开着附件转换器时 chat 与 messages 的附件那一遍。`reqInfo.markers` 从此只在请求体换掉、标记作废之后才会扫，代理里没有这样的调用，改记为 `gated`。要多找一个标记，加进 `scanMarks`（`marksAt`）并在 `reqInfo.want` 里要它，不增加遍数。
+加守卫时（同一天稍早）这张表是 `hasImage` 4、`mayHaveUnsupportedParts` 1（循环 5 个标记）、`mayHaveAttachments` 1（循环 4 个标记）、`initiator` 1、`extractDataURLImages` 2：一个不带图片的 chat 请求除了 `scanTop` 那一遍之外还有 11 遍全文查找。后来降到 1 遍（`body.go:reqInfo.markers` 的标记扫描，开着附件转换器时内部再加一遍）；2026-12-09 起标记扫描并进 `scanTop` 那一遍（见下），只剩开着附件转换器时 chat 与 messages 的附件那一遍（`topmarks.go:scanTopMarks` 1）。`reqInfo.markers` 从此只在请求体换掉、标记作废之后才会扫，代理里没有这样的调用，改记为 `gated`。同日稍后附件那一遍也只在请求体有文件块标记时才走（`mkFile`，见下），改记为 `gated`，表里不再有它。要多找一个标记，加进 `scanMarks`（`marksAt`）并在 `reqInfo.want` 里要它，不增加遍数。
 
 **标记扫描（`markers.go`，2026-12-08 加入）**
 
@@ -629,18 +628,19 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `mkImageURL` / `mkInputImage` / `mkTypeImage` | `"image_url"`；`"input_image"`；`"type":"image"`、`"type": "image"` | chat / responses / messages 的 vision 标记与 `fitImages` 的预筛 |
 | `mkParts` | `"input_audio"`、`"audio_url"`、`"video_url"`、`"type":"file"`、`"type": "file"` | 剔除不支持的内容块的预筛 |
 | `mkToolResult` | `"tool_result"` | messages 的 initiator |
-| `mkAttach` | `.docx"`、`wordprocessingml`、`application/octet-stream`、`application/zip` | 附件转换的预筛 |
+| `mkAttach` | `.docx"`、`wordprocessingml`、`application/octet-stream`、`application/zip` | 附件转换的预筛；与 `mkFile` 一起要时只在 `mkFile` 也在时才算有（下面） |
+| `mkFile` | `"file_data"`；`"type"` 后面任意 JSON 空白、冒号、任意空白，再接一个可能解码成 `document` 的字符串（`document` 加引号，或 `document` 的前 0 到 7 个字母加反斜杠） | `findAttachments` 返回的每个块都有其中之一，附件预筛的另一半（2026-12-09 稍后加入，见下） |
 
 做法与等价性：
 
 - **按引号走一遍**。前三行的每个标记都以 `"` 开头，`.docx"` 以 `"` 结尾，所以任何一次出现都从（或到）某个引号的位置开始；逐个看请求体里的每个引号，在该位置比对全部标记（按下一个字节分支），找到的与 `bytes.Contains` 找到的完全相同，不多不少。它不依赖 JSON 是否合法，也不区分引号是否被转义，与原来一样是纯子串语义。引号之间的字节用 `IndexByte` 跳过，base64 负载因此是 memchr 的速度；引号密集的地方（JSON 结构）先 8 字节一组地看，32 字节内没有引号才调 `IndexByte`（进入一次约 15 ns，每个引号都付就太贵）。
-- **另外三个附件标记**不含引号，只在要 `mkAttach` 且 `.docx"` 没有命中时再走一遍（`attachWords`）：三个标记各有一个后面跟着特征字节的 `p`（`word-pr-ocessingml`、`a-pp-lication/`），于是只找 `p`，在每个 `p` 处核对前后文。每次出现都含这个 `p`，所以同样是精确的。三者共有的字母里 `p` 在正文中最少。
+- **另外三个附件标记**不含引号，只在要 `mkAttach` 且 `.docx"` 没有命中时再走一遍（`attachWords`）；同时要 `mkFile` 时（代理就是这样要的），还要找到过 `mkFile` 的标记才走（`wordsWanted`）。三个标记各有一个后面跟着特征字节的 `p`（`word-pr-ocessingml`、`a-pp-lication/`），于是只找 `p`，在每个 `p` 处核对前后文。每次出现都含这个 `p`，所以同样是精确的。三者共有的字母里 `p` 在正文中最少。
 - **一个请求只扫一遍**。`handleGenerate` 把要的位放进 `reqInfo.want`，结果记在 `reqInfo` 里（`marks`、`marked`），由 `reqInfo.markers` 取用；2026-12-09 起由 `scanRequest` 的顶层扫描顺带算出（见下）。附件转换替换了请求体时结果作废，对新的字节重扫，所以每个预筛看到的仍是它原来看到的那份字节。之后每一处替换或改写请求体的地方（改写、`fitImages`、重试前的清理）也都把结果作废。
 - **改写之后的 `fitImages`**。原来对改写后的请求体再调一次 `hasImage`。现在：改写前没有图片标记时，只扫各条改写写入的字节及其两侧各 32 字节（`marksInEdits`）。标记若整个落在原样保留的字节里，改写前就已存在，与前提矛盾；所以新请求体里的任何标记必然碰到某条改写，32 不小于最长的标记，窗口一定盖住它。结果与整遍重扫相同。位置是按 `applyEdits` 就地排好序的那个切片算的；传进来的改写若不是有序且互不重叠，就整遍重扫。改写前有图片标记时（改写可能把它删掉），对新请求体整遍重扫。两种情况都与原来的结果相同，没有用「宁可多报」来换。
 - **没有改成按消息结构判断**。vision 标记决定 `Copilot-Vision-Request` 头，不只是预筛；标记也会出现在 `messages` 之外（比如工具定义里名叫 `image_url` 的参数）。按结构判断会改变现有行为，所以只换了查找的办法，没有换判断的内容。
 - **`extractDataURLImages` 没有动**。它找的 `data:image` 以 `d` 开头，实测 1.5 到 5 GB/s；换成按 `:` 找在 base64 和正文上更快，在代码和 JSON 文本上更慢，没有净收益。
 
-等价性由 `markers_test.go` 保证：原来的三个预筛原样留在测试文件里作参照，对每个输入、每一种 `want`（64 种）比对。输入包括每个标记放在缓冲区开头和结尾、被缓冲区末尾截短、自身重叠、与其它标记两两重叠、被填充字节（引号、反斜杠、`p`、base64）隔开；由标记碎片、转义和结构字节随机拼成的 6 万个请求体；真实形状的请求体在随机位置插入每个标记；`marksInEdits` 对随机改写与整遍重扫比对；另有模糊测试 `FuzzScanMarks`。
+等价性由 `markers_test.go` 保证：原来的三个预筛原样留在测试文件里作参照，对每个输入、每一种 `want`（64 种；加了 `mkFile` 之后 128 种，它的参照是一个正则表达式，见下）比对。输入包括每个标记放在缓冲区开头和结尾、被缓冲区末尾截短、自身重叠、与其它标记两两重叠、被填充字节（引号、反斜杠、`p`、base64）隔开；由标记碎片、转义和结构字节随机拼成的 6 万个请求体；真实形状的请求体在随机位置插入每个标记；`marksInEdits` 对随机改写与整遍重扫比对；另有模糊测试 `FuzzScanMarks`。
 
 实测（arm64，5MB 请求体，标记不出现；`old` 是原来三个预筛按请求实际调用的次数合计）：
 
@@ -676,6 +676,25 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
   另外，手写的请求体在默认配置和附件转换关掉时各走一遍完整的 `ServeHTTP`（1650 次），比对假上游收到的字节与 `X-Initiator`、`Copilot-Vision-Request` 两个头，以及没有转发的请求的回应。故意去掉 `ri` 的恢复，或让 `markEnd` 漏掉一种情形，这些测试都会失败。
 - 效果（5MB，见 6.7）：合成的一遍只比单独的顶层扫描多 0.1–0.7 ms（messages 最多，每个 `"type"` 键都要核对）；`BenchmarkScanRequestReal` 五种形状都快了约一半，带工具历史的 chat 5.15 → 2.52 ms，messages 5.01 → 2.86 ms，responses 4.50 → 2.22 ms；`BenchmarkServeReal` 的 responses 10.1 → 8.2 ms，其余几种走的路径没有变，在噪声范围内。附件预筛挪到后面以后（改前指 a731bce）：`BenchmarkServeReal` 5MB 带工具历史的 chat 10.27 → 7.96 ms（−23%），messages 10.51 → 8.45 ms（−20%），纯文本 chat −8%，最后一条带图片的 chat −7%，responses 与 Gemini 在噪声范围内，分配不变；只算发往上游之前的工作（`BenchmarkPrepareReal`），带工具历史的 chat 快 33%，messages 快 26%。代价是不要附件组时多了 `.docx"` 的检查：`BenchmarkScanRequestReal` 慢 1%–3%（0.01–0.07 ms），在 `ServeHTTP` 里看不出来。检查放在 `skipString` 出口的写法，比在四个调用处各加一个内联的辅助函数，带附件组时快 4%–9%，不要附件组时两者相同。
+
+**附件预筛加文件块标记**（`mkFile`，2026-12-09 稍后）。上面的改动之后，附件转换开着时 chat 与 messages 请求还剩一遍：请求体里没有 `.docx"`（几乎所有请求都没有）时，三个不带引号的词要另走一遍（`attachWords`）。5MB 真实形状的请求体上这一遍约 1.4–1.6 ms（改前 `BenchmarkScanRequestAttach` 与 `BenchmarkScanRequestReal` 之差），占整个处理函数（`BenchmarkServeReal`）的 13%–23%。Claude Code 走 messages，每个大请求都要付，而这些请求几乎都不带文件。
+
+- 做法：加一组标记 `mkFile`（见上面的表），两个标记都以引号开头，在顶层扫描里顺带找：`markLead` 加 `f`，`markLead2` 的 `i` 多一位，`"type"` 原来就在筛选里。`mkAttach` 与 `mkFile` 一起要时，三个词只在找到过 `mkFile` 的标记、又没有 `.docx"` 时才找（`wordsWanted`），`mkAttach` 也只在 `mkFile` 在时才算有（`narrowAttach`）。代理两个一起要（`prepareGenerate`），转换换掉请求体之后两个都不再要。不要 `mkFile` 时 `mkAttach` 的含义不变，所以参照流水线（只要 `mkAttach`）照旧按原来的预筛走。
+- 为什么结果不变：原来预筛打开（记作 G：四个附件标记之一）就调 `convertAttachments`，现在要 G 并且 F（`mkFile` 的标记之一）。没有 F 的请求体上 `findAttachments` 一个块也找不到，`convertAttachments` 什么都不做就返回 nil：不跑转换器，不计数，不记日志，也不写转换缓存，与原来预筛打开而没有块可转换时完全一样。所以只要 `findAttachments` 返回的每个块都有 F 的一个标记，结果就逐项相同：
+  - chat：块里的 `field(b, field(b, blk, "file"), "file_data")` 是字符串。`field` 用 `scanTop` 找键，按原始字节比较，所以请求体里一定有原样的 `"file_data"`。
+  - messages：`strValue(b, field(b, blk, "type"))` 是 `document`。键同样是原样的 `"type"`；`scanTop` 在冒号两边跳过 JSON 空白（空格、制表、回车、换行），值从引号开始，到第一个前面不是奇数个反斜杠的引号结束。字符串里没有反斜杠时 `strValue` 原样返回，值就是 `"document"`。有反斜杠时由 `json.Unmarshal` 解码：第一个反斜杠之前的字节（其中不会有引号）原样输出（不是合法 UTF-8 时变成 U+FFFD，有控制字符时解码失败得到空串），每个转义至少产生一个字符；要得到八个 ASCII 字母 `document`，这些字节只能是它的前 n 个字母，n < 8，后面跟着反斜杠。从键的引号起看，就是表里第二个标记（`typeMarks`、`mayBe`）。
+
+  证明写在 `markers.go` 的 `mkFile` 处。`findAttachments` 的注释写明：它以后多认一种块，就要在这里加一个标记。
+- `reqInfo.marks` 与 `scanMarks(b, want)` 仍逐位相同：`scanMarks` 自己按同一条规则算（`wordsWanted`、`narrowAttach` 两处共用），`scanTopMarks` 与它对全部 128 种 `want` 比对。读 `mkAttach` 的只有附件预筛，它要的正是同时要两组时的含义：有附件词，并且可能有文件块。
+- `mkFile` 的第二个标记允许任意多的空白，可能比 `markSpan` 长，`marksInEdits` 要它时整遍扫（代理不这样要，它只问图片组）。
+- 成本：`"type"` 键原来就要核对（messages 要 `"type":"image"`，chat 要 `"type":"file"`）。客户端都写成 `"type":"`，这种写法在 `marksAt` 里内联判断，只看值的第一个字节：`i` 只可能是 image，`f` 只可能是 file，`d` 或反斜杠才去比 `document`；带空白的写法交给 `typeMarks`。起初全部交给 `typeMarks` 时，`BenchmarkScanRequestReal` 的 messages 慢了 3.6%–4.9%（每个 `"type"` 键多十几纳秒），内联之后在噪声范围内。顶层扫描逐个引号的那几个函数编出的机器码与改前逐条相同。
+- 多久触发一次：基准的六种真实形状的请求体，以及 Claude Code 形状的请求体（缓存的 system、带 JSON schema 的工具定义、thinking、参数里有 `file_path` 的 `tool_use`、文本和图片两种 `tool_result`）都没有 `mkFile` 的标记（`TestFileMarkQuiet`），不再走附件那一遍。会触发的只有带文件块的请求：chat 的 `file` part；messages 的 `document` 块，包括 Claude Code 读 PDF 时发的那种（`application/pdf` 不在 G 里，只是多走附件词那一遍，照旧不转换）；以及某个 `"type"` 的值以 `document` 的前几个字母加转义开头，常见的 JSON 编码器不这样写字母。
+- 测试（`attachgate_test.go`）：
+  - `TestFileMarkCoversAttachments`：43 种块的写法（`findAttachments` 接受的 20 种、差一点接受或不相干的 23 种：键的顺序，冒号两边的空白，值里的 `\u` 转义（含大写十六进制），重复的键，`file_data` 不是字符串，键被转义，`\/`，块套在 `tool_result` 里，图片块等），每种配三种相邻内容（无、附件词、`.docx"`）和两个位置，共 258 个请求体，先核对每种写法在它的端点上确实被接受或不被接受；再把空白和转义随机改写 7740 次（其中 3600 个有块）、随机改一个字节 7740 次、放进随机的 JSON 6000 次，加上 `prepare_equiv_test.go` 的手写与真实形状的请求体：凡是 `findAttachments` 在 chat 或 messages 上找到块的，`scanMarks`、顶层扫描和单独写的正则表达式（`fileMarkRE`）都必须找到 `mkFile`。模糊测试 `FuzzFileMarkCoversAttachments`。
+  - `markers_test.go` 的参照加上 `fileMarkRE` 和同一条规则，`scanMarks`、`scanTopMarks`、两版 `scanRequest` 的比对扩到 128 种 `want`。`mkFile` 的几种写法加进 `allNeedles`，所以 `TestMarkNextExact`、`TestMarkNextExactDocx` 对新的首字节 `f` 同样穷举检查。
+  - `prepare_equiv_test.go` 照旧比对整条流水线与改动前的参照（`prevPrepareGenerate` 只要 `mkAttach`，按原来的预筛走）：`reqInfo` 的每个字段、发往上游的字节、缓冲、错误回应、访问日志项、计数器、日志行。`reqInfo` 里允许的差别只有一处，逐位核对（`fileMarkDiff`）：没有转换时 `want` 多了 `mkFile`，`marks` 里的 `mkFile` 与正则表达式的结果相同，`mkAttach` 只在 `mkFile` 在时保留。新加的 `TestPrepareEquivGate` 在那 258 个请求体上、五个端点、五种配置、带与不带会话头各跑一次（12900 次），附件转换开着的 chat 与 messages 里预筛照旧打开 2800 次，原来打开、现在不开 784 次（有附件词或 `.docx"` 而没有文件块标记）；`TestPrepareThroughProxy` 加上这些请求体走完整的 `ServeHTTP`。原有的 5641 个请求体照旧通过。
+  - 故意去掉 `mayBe` 的转义分支、只认没有空白的写法、去掉 `markLead2` 的新位、去掉 `narrowAttach`、转换之后仍要 `mkFile`，上面的测试都会失败。
+- 效果（改前指 b6416b7，新旧二进制交替，最小值 / 中位数）：`BenchmarkServeReal` 5MB（8 次）带工具历史的 chat 7.98 → 6.95 ms（−13% / −12%），messages 8.57 → 7.10 ms（−17% / −18%），纯文本 chat 6.50 → 5.03 ms（−23% / −23%），最后一条带图片的 chat 7.91 → 6.47 ms（−18% / −17%），responses 与 Gemini 在噪声范围内（−0.8% / −0.3%，+2.0% / −0.2%）；100KB（6 次）chat 与 messages 快 5%–12%，responses、Gemini 在噪声范围内；2KB（5 次）都在 ±4.3% 以内（同一个二进制和它的副本交替跑，相差 7%–10%）。分配都不变。其余数字见 6.7。
 
 上表「整个 `ServeHTTP`」一列是标记扫描那次改动时量的；同日后续改动之后的数字见 6.7 的 `BenchmarkServeReal`。
 
@@ -830,7 +849,7 @@ comet/
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
   inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
-  markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍，见 6.8
+  markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍；附件预筛的文件块标记 mkFile，见 6.8
   topmarks.go             # scanTopMarks：标记扫描并进 scanRequest 的顶层扫描，请求体只读一遍，见 6.8
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
@@ -854,6 +873,7 @@ comet/
   topmarks_attach_test.go # 带附件组的 scanTopMarks 与 scanMarks 的比对，markEnd 的穷举检查
   prepare_ref_test.go     # 改动前（附件预筛在 scanRequest 之前）的 handleGenerate 中段（prevPrepareGenerate），作参照
   prepare_equiv_test.go   # prepareGenerate 与 prevPrepareGenerate 的比对，见 6.8
+  attachgate_test.go      # 文件块标记 mkFile：findAttachments 找到的块都有它；各种块的写法上与 prevPrepareGenerate 比对，见 6.8
   scanparts_bench_test.go # BenchmarkScanRequestParts：顶层扫描、标记扫描、合成的一遍分开量
   prepare_bench_test.go   # BenchmarkScanRequestAttach、BenchmarkPrepareReal：新旧两种顺序同一个二进制里比
   deploy/
@@ -897,7 +917,8 @@ comet/
 | 请求体 | 模型改名后其余字节逐字不变（就地改名时新值后面补空格，补足原片段长度，见 5.3）；就地改写的结果等于把短于片段的 `rep` 补空格后再 `applyEdits` 的结果，拒绝时缓冲不变（`inplace_test.go`）；就地压缩的结果与 `applyEdits` 逐字节相同，裁图、剔除大块内容后发往上游的字节与拷贝时一样（`compact_test.go`、`compact_e2e_test.go`）；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
 | 标记扫描 | `scanMarks` 与原来的三个预筛对每种 `want` 结果相同（`markers_test.go`）；`scanTopMarks` 与 `scanTopEnds` 加 `scanMarks` 结果相同，两版 `scanRequest` 填出的 `reqInfo` 相同（`topmarks_test.go`，参照在 `topmarks_ref_test.go`）；带附件组时同样比对，`markNext`、`markEnd` 的筛选对全部字节组合不漏（`topmarks_attach_test.go`）；模糊测试 `FuzzScanTopMarks`、`FuzzScanTopMarksAttach`；分开量的基准在 `scanparts_bench_test.go`（见 6.7、6.8） |
-| 附件预筛的顺序 | `prepareGenerate` 与改动前的中段（`prepare_ref_test.go`）在五个端点、五种配置下逐项相同：`reqInfo`、发往上游的字节、缓冲、错误回应、访问日志项、计数器、日志行，含真实 .docx 的转换与失败、`scanRequest` 拒绝的请求体；走完整的 `ServeHTTP` 时上游收到的字节和头相同（`prepare_equiv_test.go`，见 6.8） |
+| 附件预筛的顺序 | `prepareGenerate` 与改动前的中段（`prepare_ref_test.go`）在五个端点、五种配置下逐项相同：`reqInfo`（除了 `mkFile` 带来的、逐位核对的差别）、发往上游的字节、缓冲、错误回应、访问日志项、计数器、日志行，含真实 .docx 的转换与失败、`scanRequest` 拒绝的请求体；走完整的 `ServeHTTP` 时上游收到的字节和头相同（`prepare_equiv_test.go`，见 6.8） |
+| 文件块标记 | `findAttachments` 找到块的请求体都有 `mkFile` 的标记：43 种块的写法（转义、空白、键的顺序、重复的键）、随机改写、变异、随机 JSON，模糊测试 `FuzzFileMarkCoversAttachments`；这些写法上整条流水线与改动前相同；基准与 Claude Code 形状的请求体上没有这组标记（`attachgate_test.go`，见 6.8） |
 | 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404；淘汰先挑未验证的账号，有空闲的未验证账号时不动已验证的（`clients_evict_test.go`） |
 | 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等（`firstcheck_test.go`） |
@@ -2006,7 +2027,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
   - 渲染统一在 `attachmentText` 里完成：标题、截断说明，读失败时换成说明文字。
   - 以后加新格式（比如 PDF 转文本）只需要再登记一个转换器，三个入口自动生效。
 - **chat 和 messages 的处理时机**：在别的改写之前替换请求体（`bb.replace`）。2026-12-09 起排在 `scanRequest` 之后（6.8）：替换了就从扫描前的 `reqInfo` 对新字节再跑一遍 `scanRequest`，所以 model 等字段的 span 仍然都基于新的请求体，不会和 `stripChatParts` 的整段改写冲突。
-- **门控**：请求体里不含 `wordprocessingml`、`.docx"`、`application/octet-stream`、`application/zip` 中任何一个时直接跳过。原来这是一遍单独的标记扫描，5 MB 约 0.7 ms，零分配；2026-12-09 起 `.docx"` 在 `scanRequest` 的顶层扫描里顺带找，另外三个词在请求体里没有 `.docx"` 时另走一遍（`attachWords`）。
+- **门控**：请求体里不含 `wordprocessingml`、`.docx"`、`application/octet-stream`、`application/zip` 中任何一个时直接跳过。原来这是一遍单独的标记扫描，5 MB 约 0.7 ms，零分配；2026-12-09 起 `.docx"` 在 `scanRequest` 的顶层扫描里顺带找，另外三个词在请求体里没有 `.docx"` 时另走一遍（`attachWords`）。同日稍后又加一个条件：请求体里还要有文件块标记（`mkFile`：`"file_data"` 键，或值可能解码成 `document` 的 `"type"` 键），也在顶层扫描里顺带找；没有就跳过，三个词那一遍也不走。`findAttachments` 返回的块都有这组标记之一，所以跳过的请求原来也转换不了任何东西，结果不变（证明见 6.8）。
 - **data URL**：判断 MIME 前先把开头的 `\/` 还原成 `/`，因为有的 JSON 编码器会转义斜杠。
 - **转换结果缓存**（`convCache`，2026-12-08）：附件留在对话里，之后每一轮都会再发一次同一个文件。转换器对一个文件的结果按 sha256 缓存，16 MiB，先进先出，单项超过 4 MiB 不缓存。chat 和 messages 用请求体里原样的 base64 字符串（加上写法——裸 base64 还是 data URL——和 MIME）作键，命中时连反转义和解码都省掉；Gemini 和下载来的文件用解码后的字节作键，同一个文件以不同写法到来时各占一项。只缓存由文件字节决定的失败（`docxStableErr`）。计数和失败日志仍是每个请求一次，转出的文字逐字节相同。`BenchmarkConvertAttachmentsRepeatedDocx` 从 16 ms / 5.56 MB / 92,160 allocs 降到 0.17–0.24 ms / 616 KB / 18 allocs；`BenchmarkAttachmentTextRepeatedDocx` 从 15.6 ms 降到 0.05 ms。
 - **实测**：gpt-4.1 走 chat 的 `file` part、claude-haiku-4.5 走 messages 的 `document`，都正确读出了内容。关掉转换时，Copilot 对 messages 入口的 docx 返回 400 `media_type must be application/pdf`。
