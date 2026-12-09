@@ -1,0 +1,8 @@
+{
+  "cli_version": "1.0.123",
+  "api_version": "2026-09-21",
+  "integration_id": "copilot-developer-cli",
+  "package_sha512": "91b4a4b03c852c421de3813fadfc21a53429ccbc839842a55317f8974e143b4b1dd5fdd626cf862aa689ce6ca51b9e5604d2d0e28e874b6600800545cd4e0687",
+  "tested_with_comet": "62b798cc55b5a82824526089d1659253da469227",
+  "verified_at": "2026-12-09T13:24:49Z"
+}
