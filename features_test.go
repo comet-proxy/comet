@@ -23,6 +23,7 @@ import (
 const ctxErr = `{"error":{"message":"prompt token count of 180009 exceeds the limit of 64000","code":"model_max_prompt_tokens_exceeded"}}`
 
 func TestContextErrorsRewritten(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 400, body: ctxErr})
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`, nil)
@@ -49,6 +50,7 @@ func TestContextErrorsRewritten(t *testing.T) {
 }
 
 func TestContextPrecheck(t *testing.T) {
+	t.Parallel()
 	big := `{"contents":[{"parts":[{"text":"` + strings.Repeat("word ", 2000) + `"}]}]}`
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.ContextCheck = true })
 	resp, out := gdo(t, h, "/v1beta/models/gemini-x:generateContent", big, nil)
@@ -323,6 +325,7 @@ func TestWebSearchStream(t *testing.T) {
 }
 
 func TestWebSearchCollectAndLimit(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true; c.SearchRounds = 1 })
 	// round 2 asks to search again past the limit: that call is dropped
 	again := sse(`{"choices":[{"index":0,"delta":{"content":"Answer.","tool_calls":[{"index":0,"id":"call_s2","function":{"name":"comet_web_search","arguments":"{\"query\":\"more\"}"}}]}}]}`,
@@ -356,6 +359,7 @@ func TestWebSearchCollectAndLimit(t *testing.T) {
 }
 
 func TestWebSearchOffAndClientCalls(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	resp, _ := gdo(t, h, "/v1beta/models/gemini-x:generateContent", `{"contents":[{"parts":[{"text":"x"}]}],"tools":[{"googleSearch":{}}]}`, nil)
 	if resp.StatusCode != 400 {
@@ -376,6 +380,7 @@ func TestWebSearchOffAndClientCalls(t *testing.T) {
 }
 
 func TestAlphaSearch(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
 	h.f.push("gho_aaa", reply{status: 200, body: searchResp})
 	resp, out := h.do(t, "/v1/alpha/search", `{"id":"sess1","model":"gpt-5","commands":{"search_query":[{"q":"latest go"}]},"settings":{"search_context_size":"medium"}}`, nil)

@@ -52,9 +52,9 @@ func newGHSim(t *testing.T) *ghSim {
 
 // newSimHarness is a harness whose GitHub is a ghSim; Copilot stays the fake.
 func newSimHarness(t *testing.T, wait time.Duration) (*harness, *ghSim) {
-	shortCheckWait(t, wait)
 	g := newGHSim(t)
 	h := newHarness(t, nil, func(c *Config) { c.GitHubAPI = g.srv.URL })
+	setCheckWait(h, wait)
 	t.Cleanup(g.open) // runs before the servers wait for handlers held here
 	return h, g
 }
@@ -195,6 +195,9 @@ var firstCheckFailures = []struct {
 // without GitHub; a verified token is served throughout; and once GitHub
 // answers again, the next request of a flood token is served.
 func TestFirstCheckFailedThenFlood(t *testing.T) {
+	// parallel: it counts its own "checks busy" access lines, and no other
+	// parallel test makes one (the other first-check tests stay serial)
+	t.Parallel()
 	for _, how := range firstCheckFailures {
 		t.Run(how.name, func(t *testing.T) { floodAfterFailedChecks(t, how.fail) })
 	}

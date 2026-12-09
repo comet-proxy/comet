@@ -36,6 +36,7 @@ func TestAppendIDMatchesQuoteJSON(t *testing.T) {
 // extractDataURLImages and then escaping gives what escaping and then
 // extractDataURLImages gives (hasCtl).
 func TestToolTextExtractCommutesWithQuoting(t *testing.T) {
+	t.Parallel()
 	png := gemGoldenPNG()
 	pieces := []string{
 		`{"a":"`, `"}`, `","b":`, `data:image/png;base64,` + png, `data:image\/png;base64,` + png[:300],
@@ -73,14 +74,14 @@ func TestToolTextExtractCommutesWithQuoting(t *testing.T) {
 	if _, imgs := extractDataURLImages(ctl); len(imgs) != 0 || !hasCtl(ctl) {
 		t.Fatal("escaped control byte: the raw bytes must not yield one, and hasCtl must see it")
 	}
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < rounds(20000); i++ {
 		var b []byte
 		for n := r.Intn(8); n >= 0; n-- {
 			b = append(b, pieces[r.Intn(len(pieces))]...)
 		}
 		check(b)
 	}
-	if found < 1000 {
+	if found < rounds(1000) {
 		t.Fatalf("only %d images found: the generator does not exercise extraction", found)
 	}
 }

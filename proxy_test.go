@@ -62,6 +62,7 @@ func TestChatStreamPassthroughAndHeaders(t *testing.T) {
 }
 
 func TestClientHeadersWin(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`,
 		map[string]string{"X-Request-Id": "rid-1", "X-Initiator": "agent", "OpenAI-Intent": "custom"})
@@ -72,6 +73,7 @@ func TestClientHeadersWin(t *testing.T) {
 }
 
 func TestAgentInitiator(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.do(t, "/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"x"},{"role":"assistant","tool_calls":[]},{"role":"tool","content":"r"}]}`, nil)
 	if got := h.f.requests("/chat/completions")[0].header.Get("X-Initiator"); got != "agent" {
@@ -80,6 +82,7 @@ func TestAgentInitiator(t *testing.T) {
 }
 
 func TestMessagesModelRename(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	body := `{"model":"claude-sonnet-4-5-20250929[1m]","max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`
 	resp, out := h.do(t, "/v1/messages", body, map[string]string{"Authorization": "", "X-Api-Key": "gho_aaa", "Anthropic-Version": "2023-06-01"})
@@ -101,6 +104,7 @@ func TestMessagesModelRename(t *testing.T) {
 }
 
 func TestProtocolMismatch(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"gpt-x","messages":[]}`, nil)
 	if resp.StatusCode != 400 || !strings.Contains(out, "/v1/responses") {
@@ -116,6 +120,7 @@ func TestProtocolMismatch(t *testing.T) {
 }
 
 func TestUpstream429Forwarded(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":"rl"}`})
 	body := `{"model":"chat-m","messages":[{"role":"user","content":"x"}]}`
@@ -133,6 +138,7 @@ func TestUpstream429Forwarded(t *testing.T) {
 }
 
 func TestBadRequestNotRetried(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"bad"}}`})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
@@ -145,6 +151,7 @@ func TestBadRequestNotRetried(t *testing.T) {
 }
 
 func TestQuota402Forwarded(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 402, body: `{"error":"quota"}`})
 	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
@@ -159,6 +166,7 @@ func TestQuota402Forwarded(t *testing.T) {
 // An OAuth token is used as is first; when Copilot refuses it the token is
 // exchanged, and an exchanged token that gets a 401 is exchanged again.
 func TestOAuth401SwitchesToExchange(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 401, body: `unauthorized`})
 	auths := func() string {
@@ -183,6 +191,7 @@ func TestOAuth401SwitchesToExchange(t *testing.T) {
 }
 
 func TestPATUsedDirectly(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"github_pat_xyz"}, nil)
 	resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
 	if resp.StatusCode != 200 {
@@ -197,6 +206,7 @@ func TestPATUsedDirectly(t *testing.T) {
 }
 
 func TestRejectedTokenIs401(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_bad"}, nil)
 	h.f.rejected["gho_bad"] = true
 	// the second and third requests come within catalogRetry of the first
@@ -224,6 +234,7 @@ func TestRejectedTokenIs401(t *testing.T) {
 // The GitHub CLI's gho_ token is refused by the exchange but works as Bearer:
 // it is never exchanged.
 func TestGitHubCLITokenUsedDirectly(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_cli"}, nil)
 	h.f.noExch["gho_cli"] = true
 	for range 2 {
@@ -242,6 +253,7 @@ func TestGitHubCLITokenUsedDirectly(t *testing.T) {
 }
 
 func TestEachClientUsesOwnToken(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	for _, tk := range []string{"gho_aaa", "ghu_bbb", "gho_aaa"} {
 		resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, map[string]string{"Authorization": "Bearer " + tk})
@@ -263,6 +275,7 @@ func TestEachClientUsesOwnToken(t *testing.T) {
 }
 
 func TestNoGitHubToken(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, nil, nil)
 	for _, hdr := range []map[string]string{
 		{"Authorization": ""},
@@ -283,6 +296,7 @@ func TestNoGitHubToken(t *testing.T) {
 }
 
 func TestTokenHeaders(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	for _, hdr := range []map[string]string{
 		{"Authorization": "bearer gho_aaa"},
@@ -302,6 +316,7 @@ func TestTokenHeaders(t *testing.T) {
 }
 
 func TestModelsEndpoint(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	go h.s.maintain(t.Context())
 	req, _ := http.NewRequest("GET", h.srv.URL+"/v1/models", nil)
@@ -318,6 +333,7 @@ func TestModelsEndpoint(t *testing.T) {
 }
 
 func TestStaleReasoningRetried(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.push("gho_aaa", reply{status: 401, body: `{"error":{"message":"encrypted content does not belong to this connection"}}`})
 	body := `{"model":"gpt-x","prompt_cache_key":"k","input":[{"role":"user","content":"hi"},{"type":"reasoning","id":"r1","encrypted_content":"AAAA","summary":[]}]}`
@@ -338,6 +354,7 @@ func TestStaleReasoningRetried(t *testing.T) {
 }
 
 func TestResponsesCacheKeyInjected(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.do(t, "/responses", `{"model":"gpt-x","input":"hi"}`, nil)
 	b := h.f.requests("/responses")[0].body
@@ -414,6 +431,7 @@ func TestClientCancelStopsUpstream(t *testing.T) {
 }
 
 func TestCountTokens(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	resp, out := h.do(t, "/v1/messages/count_tokens", `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello world, this is a test"}]}`, nil)
 	if resp.StatusCode != 200 || !strings.HasPrefix(out, `{"input_tokens":`) {
@@ -422,6 +440,7 @@ func TestCountTokens(t *testing.T) {
 }
 
 func TestBodyTooLarge(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.MaxBody = 100; c.BodyBudget = 1000 })
 	resp, _ := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"`+strings.Repeat("x", 200)+`"}]}`, nil)
 	if resp.StatusCode != 413 {
@@ -486,6 +505,7 @@ func TestClientAccountCache(t *testing.T) {
 }
 
 func TestChatChoicesMerged(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	split := `{"choices":[{"finish_reason":"tool_calls","message":{"content":"ok","role":"assistant"}},{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`
 	h.f.push("gho_aaa", reply{status: 200, body: split}, reply{status: 200, body: split})
@@ -545,6 +565,7 @@ func TestSharedCacheAcrossInstances(t *testing.T) {
 }
 
 func TestCopilotUserPassthrough(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	h.f.rejected["gho_bad"] = true
 	get := func(path, auth string) (int, string) {

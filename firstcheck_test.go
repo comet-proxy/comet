@@ -70,18 +70,19 @@ func (g *ghGate) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// shortCheckWait sets the wait for a slot of servers made after it.
-func shortCheckWait(t *testing.T, d time.Duration) {
-	old := firstCheckWait
-	firstCheckWait = d
-	t.Cleanup(func() { firstCheckWait = old })
+// setCheckWait sets h's wait for a slot, before its first request; the
+// global firstCheckWait stays as it is, so tests that use it may run in
+// parallel.
+func setCheckWait(h *harness, d time.Duration) {
+	h.s.checkWait = d
+	h.s.gh.checkWait = d
 }
 
 // newCheckHarness is a harness whose GitHub is a gate; Copilot stays the fake.
 func newCheckHarness(t *testing.T, wait time.Duration) (*harness, *ghGate) {
-	shortCheckWait(t, wait)
 	g := newGHGate(t)
 	h := newHarness(t, nil, func(c *Config) { c.GitHubAPI = g.srv.URL })
+	setCheckWait(h, wait)
 	t.Cleanup(g.open) // runs before the server waits for handlers held in the gate
 	return h, g
 }

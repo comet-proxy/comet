@@ -168,7 +168,11 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 	fl := w.(http.Flusher)
 	for i, c := range rep.chunks {
 		if i > 0 && rep.gap > 0 {
-			time.Sleep(rep.gap)
+			select { // a client that went away (an idle cut) ends the reply
+			case <-time.After(rep.gap):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		io.WriteString(w, c)
 		fl.Flush()
@@ -210,6 +214,11 @@ func newHarness(t *testing.T, tokens []string, mod func(*Config)) *harness {
 }
 
 // newHarnessOn is newHarness on a fake whose server is already running.
+// With ImageShrink on (the default) newServer calls initImgTools, which
+// clears and sets the global imgToolsCur and logs a line, and resets
+// imgSharedCur. Parallel tests make harnesses at any time, so a test that
+// shrinks images (it reads imgToolsCur) stays serial, and a parallel one
+// whose servers need no shrinking may set ImageShrink to false.
 func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *harness {
 	t.Helper()
 	cfg, err := loadConfig(nil)
@@ -223,10 +232,7 @@ func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *ha
 		mod(cfg)
 	}
 	lc := &logCapture{}
-	logHookMu.Lock()
-	logHook = func(b []byte) { lc.mu.Lock(); lc.buf.Write(b); lc.mu.Unlock() }
-	logHookMu.Unlock()
-	t.Cleanup(func() { logHookMu.Lock(); logHook = nil; logHookMu.Unlock() })
+	addLogSink(t, lc)
 
 	s := newServer(cfg)
 	srv := httptest.NewServer(s)

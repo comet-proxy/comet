@@ -211,6 +211,7 @@ func TestStripJPEGICC(t *testing.T) {
 }
 
 func TestUnknownModel404(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	resp, out := h.do(t, "/v1/chat/completions", `{"model":"no-such","messages":[]}`, nil)
 	if m := mustJSON(t, []byte(out)); resp.StatusCode != 404 || m["error"].(map[string]any)["code"] != "model_not_found" {

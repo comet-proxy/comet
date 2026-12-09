@@ -477,6 +477,7 @@ func TestH2ResendKeepsBody(t *testing.T) {
 // The budget is back at 0 after every way a request can end over HTTP/2,
 // and nothing is held while an answer streams.
 func TestH2BudgetBalanced(t *testing.T) {
+	t.Parallel()
 	pad := strings.Repeat("q", 300<<10)
 	for _, c := range []struct {
 		name string
@@ -606,6 +607,7 @@ func TestH2AnswerBeforeBodySent(t *testing.T) {
 // and when the client goes away during its backoff) gives its reference
 // back when the attempt is over: it no longer holds the budget for good.
 func TestAbandonedReplayReleased(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	sp := spyOn(h)
 	body := h2Chat.body(strings.Repeat("r", 100<<10))

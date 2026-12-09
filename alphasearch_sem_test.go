@@ -14,6 +14,7 @@ import (
 // read or anything is searched: 503 with Retry-After: 1, in the endpoint's
 // error shape. Once a slot is free it is served again.
 func TestAlphaSearchConcurrencyLimit(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true; c.MaxConc = 2 })
 	body := alphaBody(200)
 	h.f.push("gho_aaa", reply{status: 200, body: searchResp})

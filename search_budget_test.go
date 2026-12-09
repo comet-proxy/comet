@@ -53,6 +53,7 @@ func shortSearchWait(t *testing.T, d time.Duration) {
 // Every follow-up round's body is charged while it is sent, and the search
 // requests too; afterwards the budget is back where it started.
 func TestSearchRoundsCharged(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []bool{true, false} {
 		t.Run(map[bool]string{true: "stream", false: "collect"}[stream], func(t *testing.T) {
 			h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true; c.SearchRounds = 3 })

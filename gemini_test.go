@@ -766,6 +766,7 @@ func gdo(t *testing.T, h *harness, path, body string, hdr map[string]string) (*h
 }
 
 func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	turn1 := `{"contents":[{"role":"user","parts":[{"text":"weather?"}]}],"tools":[{"functionDeclarations":[{"name":"get","parameters":{"type":"OBJECT","properties":{"c":{"type":"STRING"}}}}]}]}`
 	sse := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"OPQ1\",\"tool_calls\":[{\"index\":0,\"id\":\"call_up\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"c\\\":\\\"a\\\"}\"}}]}}]}\n\n" +
@@ -808,6 +809,7 @@ func TestGeminiEndToEndSignatureRoundTrip(t *testing.T) {
 }
 
 func TestGeminiErrors(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
 	h.f.push("gho_aaa", reply{status: 400, body: `{"error":{"message":"bad schema","code":"invalid"}}`})

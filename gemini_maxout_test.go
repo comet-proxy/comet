@@ -26,6 +26,7 @@ func maxOutOf(b []byte) int64 {
 // the golden corpus (hand-written cases and their mutations, every option
 // set) and on generationConfig values of every kind.
 func TestGeminiMaxOutMatchesScan(t *testing.T) {
+	t.Parallel()
 	cases := gemGoldenCases(t)
 	for _, v := range []string{`100`, `0`, `8192`, `999999999999999999`, `1234567890123456789`, `12.5`, `-3`, `"64"`, `null`, `1e3`, `[1]`, `{}`, `true`, `007`} {
 		for _, key := range []string{"maxOutputTokens", "max_output_tokens"} {

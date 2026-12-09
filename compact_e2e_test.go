@@ -82,6 +82,7 @@ func TestCompactShrunkImageGrowthFirst(t *testing.T) {
 // padded, so upstream gets exactly what the copy gave; the string stop in
 // front of it grows the body first.
 func TestCompactStrippedPart(t *testing.T) {
+	t.Parallel()
 	audio := strings.Repeat("UklGRg", 2000)
 	body := `{"model":"chat-m","stop":"x","messages":[{"role":"user","content":[{"type":"text","text":"listen"},` +
 		`{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`
