@@ -182,8 +182,10 @@ type clientAcct struct {
 }
 
 type clientAccounts struct {
-    mu sync.Mutex
-    m  map[string]*clientAcct // 以 token 本身为键
+    mu  sync.Mutex   // 只有改动 m 时才拿（新建、淘汰、sweep）
+    m   sync.Map     // token 本身 → *clientAcct
+    n   atomic.Int64 // m 的条目数，只在 mu 内改
+    buf []evictEnt   // 淘汰用的暂存，复用
 }
 func (c *clientAccounts) get(token string) *clientAcct   // 不是 GitHub token 时返回 nil
 func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*http.Request, bool)
@@ -191,12 +193,13 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
 
 - 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
 - `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号放进请求的 context。之后的 `handleGenerate`、`handleGemini`、`/v1/models`、搜索都从 context 取账号（`client(ctx)`），`reqInfo.acct` 指向它。
-- `get` 的顺序：先用 `classifyToken` 查前缀，再在锁内查 map，只有没命中时才 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次 map 查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
+- `get` 的顺序：先用 `classifyToken` 查前缀，再不加锁地查 `sync.Map`，只有没命中时才拿 `mu`、在锁内再查一次（同时到来的几个请求只建一个账号），然后 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次无锁查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
 - 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
 - 上限 1024 个账号。满了再来新 token 时，淘汰最久没用的四分之一空闲账号（`inflight` 为 0 的，按 `lastUsed` 排序）；在途的账号不淘汰。
 - `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
 - 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
-- 没有处理的代价：`clientAccounts.get` 仍是一把全局互斥锁，所有请求在它上面串行；淘汰时 `evictLocked` 在这把锁内排序；`admit` 每个请求仍有两次分配。
+- 并发（2026-12-09 加入）：命中不再拿锁。`m` 是 `sync.Map`（Go 1.24 起是并发哈希前缀树，`Load` 无锁）；对 `m` 的每次改动（新建、淘汰、`sweep`）都在 `mu` 内，所以 `n` 精确，`list`、`sweep`、淘汰在 `mu` 内 `Range` 看到的是固定的一组条目，`count` 直接读 `n`。淘汰只挡住同时发生的其它未命中，不挡命中；它把空闲账号的 `lastUsed` 读一遍放进复用的暂存切片，用 `slices.SortFunc` 排序后删掉最旧的 n 个，与原来选中的账号相同（`clients_ref_test.go` 保留旧实现作对照），不再分配。`clients_bench_test.go` 实测（并发 4）：1024 个已缓存 token 的并发命中 `BenchmarkClientGetParallel` 76–122 → 10.2–10.9 ns；每 256 次查找来一个新 token、缓存已满的 `BenchmarkClientGetParallelChurn` 233–264 → 61–100 ns；单线程 `BenchmarkClientLookup` 不变（196–206 ns）。`sync.RWMutex` 只到 92–110 ns（读者计数所在的缓存行在核间来回），分 16 片的互斥锁 62–69 ns；写时复制的 `atomic.Pointer[map]` 命中最快（8 ns），但每个新 token 都要复制整张表，新 token 占 1/16 时每次查找 3.5–4.2 µs，所以没选。
+- 没有处理的代价：`admit` 每个请求仍有两次分配（`context.WithValue` 与 `r.WithContext`；`http.Request` 的 context 只能经 `WithContext` 换，无法省掉其中一次而不改调用方取账号的方式）。
 
 ### 4.2 每个账号的模型目录（`models.go`）
 
