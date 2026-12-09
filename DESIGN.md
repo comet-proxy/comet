@@ -900,59 +900,60 @@ COMET_LISTEN=0.0.0.0:8787 comet
 
 ### 9.1 包结构
 
-采用仓库根目录下的单个 `main` 包，不用 `internal/...`。理由：没有库的使用者；全部代码约四千行；分包只会为了跨包访问而导出一堆本应私有的类型。`go install github.com/<owner>/comet@latest` 可以直接用。
+采用单个 `main` 包，放在 `cmd/comet/`，不用 `internal/...`。理由：没有库的使用者；分包只会为了跨包访问而导出一堆本应私有的类型，各部分还共用缓冲池、预算、日志钩子等包级状态。放进 `cmd/comet/` 而不是仓库根目录，是为了让根目录只留文档、部署和脚本（v0.8.0 之后；之前在根目录）。从源码安装：`go install github.com/<owner>/comet/cmd/comet@latest`；在仓库里构建：`go build ./cmd/comet`。
 
 ```
 comet/
   go.mod                  # module 声明与 go 1.25，没有 require
-  main.go                 # 子命令分发、监听、信号、优雅退出（drain）、socket 激活、sd_notify
-  swap.go update.go       # comet swap（双实例交接）、comet update（自更新），见 9.8
-  sdlisten.go             # systemd 传入 socket 的监听器（共享描述保持非阻塞），见 9.8
-  capture.go              # 失败请求抽样，见 14.9
-  config.go               # Config 结构，环境变量与标志解析
-  server.go               # 路由、并发与预算限制、错误输出
-  proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
-  headers.go              # 上游请求头
-  clientver.go            # Copilot CLI 版本自动跟随，见 8.5
-  body.go                 # scanRequest、各项改写、会话键、initiator
-  jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
-  inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
-  markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍；附件预筛的文件块标记 mkFile，见 6.8
-  topmarks.go             # scanTopMarks：标记扫描并进 scanRequest 的顶层扫描，请求体只读一遍，见 6.8
-  modelid.go              # 模型名规范化与别名表
-  stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
-  chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
-  sharedcache.go          # 实例间共享的凭据与模型目录（按 token 加密）
-  watchdog.go             # systemd watchdog 自检
-  ghuser.go               # /copilot_internal/user 透传
-  account.go              # account、凭据交换与刷新、githubClient
-  clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
-  models.go               # 单个账号的模型目录与 /v1/models；相同的列表在账号间共用一份，见 4.2
-  count.go                # count_tokens 本地估算
-  stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
-  bufpool.go              # 分级缓冲池、bodyBuf、预算
-  gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
-  gemini_limits.go        # Gemini 请求翻译前的计数与上限，见 13.18
-  *_test.go
-  fakeupstream_test.go    # 假 GitHub 与假 Copilot
-  h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
-  bodyreader_test.go      # body reader 读完即放、提前关、并发关；sends 关掉被丢下的重放
-  keepalive_test.go       # 保活按客户端收到字节的时间计、空闲超时按上游读取计；事件边界、最后一个事件之后、第一个保活、卡住的写，见 5.6、13.9
-  firstcheck_gaps_test.go # 首次检查（4.1）：检查失败后 30 秒内的洪水、/copilot_internal/user 的单飞与验证、降级；ghSim 是可设状态码、可扣住调用的假 GitHub
-  firstcheck_demote_test.go # 首次检查（4.1）：被拒的 token 不因 GitHub 5xx 的刷新重新算作已验证
-  firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
-  bench_test.go
-  gemini_limits_test.go   # 13.18 的计数、上限、工作量与线性循环
-  gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
-  markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
-  topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
-  topmarks_ref_test.go    # 标记扫描并入之前的 scanRequest，作参照
-  topmarks_attach_test.go # 带附件组的 scanTopMarks 与 scanMarks 的比对，markEnd 的穷举检查
-  prepare_ref_test.go     # 改动前（附件预筛在 scanRequest 之前）的 handleGenerate 中段（prevPrepareGenerate），作参照
-  prepare_equiv_test.go   # prepareGenerate 与 prevPrepareGenerate 的比对，见 6.8
-  attachgate_test.go      # 文件块标记 mkFile：findAttachments 找到的块都有它；各种块的写法上与 prevPrepareGenerate 比对，见 6.8
-  scanparts_bench_test.go # BenchmarkScanRequestParts：顶层扫描、标记扫描、合成的一遍分开量
-  prepare_bench_test.go   # BenchmarkScanRequestAttach、BenchmarkPrepareReal：新旧两种顺序同一个二进制里比
+  cmd/comet/              # 全部 Go 源码、测试与 testdata/（单个 main 包）
+    main.go                 # 子命令分发、监听、信号、优雅退出（drain）、socket 激活、sd_notify
+    swap.go update.go       # comet swap（双实例交接）、comet update（自更新），见 9.8
+    sdlisten.go             # systemd 传入 socket 的监听器（共享描述保持非阻塞），见 9.8
+    capture.go              # 失败请求抽样，见 14.9
+    config.go               # Config 结构，环境变量与标志解析
+    server.go               # 路由、并发与预算限制、错误输出
+    proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
+    headers.go              # 上游请求头
+    clientver.go            # Copilot CLI 版本自动跟随，见 8.5
+    body.go                 # scanRequest、各项改写、会话键、initiator
+    jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
+    inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
+    markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍；附件预筛的文件块标记 mkFile，见 6.8
+    topmarks.go             # scanTopMarks：标记扫描并进 scanRequest 的顶层扫描，请求体只读一遍，见 6.8
+    modelid.go              # 模型名规范化与别名表
+    stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
+    chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
+    sharedcache.go          # 实例间共享的凭据与模型目录（按 token 加密）
+    watchdog.go             # systemd watchdog 自检
+    ghuser.go               # /copilot_internal/user 透传
+    account.go              # account、凭据交换与刷新、githubClient
+    clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
+    models.go               # 单个账号的模型目录与 /v1/models；相同的列表在账号间共用一份，见 4.2
+    count.go                # count_tokens 本地估算
+    stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
+    bufpool.go              # 分级缓冲池、bodyBuf、预算
+    gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
+    gemini_limits.go        # Gemini 请求翻译前的计数与上限，见 13.18
+    *_test.go
+    fakeupstream_test.go    # 假 GitHub 与假 Copilot
+    h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
+    bodyreader_test.go      # body reader 读完即放、提前关、并发关；sends 关掉被丢下的重放
+    keepalive_test.go       # 保活按客户端收到字节的时间计、空闲超时按上游读取计；事件边界、最后一个事件之后、第一个保活、卡住的写，见 5.6、13.9
+    firstcheck_gaps_test.go # 首次检查（4.1）：检查失败后 30 秒内的洪水、/copilot_internal/user 的单飞与验证、降级；ghSim 是可设状态码、可扣住调用的假 GitHub
+    firstcheck_demote_test.go # 首次检查（4.1）：被拒的 token 不因 GitHub 5xx 的刷新重新算作已验证
+    firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
+    bench_test.go
+    gemini_limits_test.go   # 13.18 的计数、上限、工作量与线性循环
+    gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
+    markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
+    topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
+    topmarks_ref_test.go    # 标记扫描并入之前的 scanRequest，作参照
+    topmarks_attach_test.go # 带附件组的 scanTopMarks 与 scanMarks 的比对，markEnd 的穷举检查
+    prepare_ref_test.go     # 改动前（附件预筛在 scanRequest 之前）的 handleGenerate 中段（prevPrepareGenerate），作参照
+    prepare_equiv_test.go   # prepareGenerate 与 prevPrepareGenerate 的比对，见 6.8
+    attachgate_test.go      # 文件块标记 mkFile：findAttachments 找到的块都有它；各种块的写法上与 prevPrepareGenerate 比对，见 6.8
+    scanparts_bench_test.go # BenchmarkScanRequestParts：顶层扫描、标记扫描、合成的一遍分开量
+    prepare_bench_test.go   # BenchmarkScanRequestAttach、BenchmarkPrepareReal：新旧两种顺序同一个二进制里比
   deploy/
     comet.service
     comet@.service        # 双实例模板，见 9.8
@@ -1017,7 +1018,7 @@ comet/
 ### 9.4 CI（`.github/workflows/ci.yml`）
 
 - 触发：push 与 pull request。
-- 步骤：`gofmt -l` 无输出；`shellcheck`；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x`（只确认基准能跑）；`python3 -m unittest`（`scripts/test_client_identity.py`）。
+- 步骤：`gofmt -l` 无输出；`shellcheck`；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x ./...`（只确认基准能跑）；`python3 -m unittest`（`scripts/test_client_identity.py`）。
 - 构建矩阵：`linux` 与 `darwin`，各 `amd64` 与 `arm64`，`CGO_ENABLED=0 go build`。
 - 静态链接守卫：linux 构建后用 `file` 断言产物是 statically linked。
 - 只用 `actions/checkout` 与 `actions/setup-go`。
@@ -1031,7 +1032,7 @@ comet/
 不用 goreleaser。打 `v*` 标签时触发，矩阵同上，每个目标执行：
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet ./cmd/comet
 ```
 
 打成 `comet_<tag>_<os>_<arch>.tar.gz`，生成 `SHA256SUMS`，用 `gh release create` 上传。

@@ -4,9 +4,9 @@
 FROM golang:alpine AS build
 WORKDIR /src
 COPY go.mod ./
-COPY *.go ./
+COPY cmd/ ./cmd/
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /comet . \
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /comet ./cmd/comet \
  && apk add --no-cache ca-certificates
 
 FROM scratch

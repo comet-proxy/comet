@@ -1,4 +1,5 @@
 /comet
+/cmd/comet/comet
 /dist/
 *.test
 *.out

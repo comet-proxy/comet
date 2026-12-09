@@ -75,7 +75,7 @@ Run them yourself with `go test -run '^$' -bench . ./...` and `scripts/soak.sh`.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
 # options: sh -s -- --version v0.7.3 --dir ~/.local/bin --systemd [--single]
-# or from source: go install github.com/comet-proxy/comet@latest
+# or from source: go install github.com/comet-proxy/comet/cmd/comet@latest
 
 comet                # listens on 127.0.0.1:8787 (COMET_LISTEN=0.0.0.0:8787 for all interfaces)
 ```

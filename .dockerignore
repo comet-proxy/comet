@@ -1,0 +1,4 @@
+# the build needs go.mod and cmd/ only
+.git
+**/testdata
+**/*_test.go

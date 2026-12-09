@@ -83,7 +83,7 @@ api=$(jq -er '.api_version' "$IDENT") || setup_fail "$IDENT has no api_version"
 integ=$(jq -er '.integration_id' "$IDENT") || setup_fail "$IDENT has no integration_id"
 # the built-in UA template, with this version in it
 here=$(cd "$(dirname "$0")/.." && pwd)
-tmpl=${UA_TEMPLATE:-$(sed -n 's/^[[:space:]]*defUserAgent[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' "$here/config.go")}
+tmpl=${UA_TEMPLATE:-$(sed -n 's/^[[:space:]]*defUserAgent[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' "$here/cmd/comet/config.go")}
 case $tmpl in
   copilot/*' '*) ;;
   *) setup_fail "cannot read the UA template (got '$tmpl')" ;;
