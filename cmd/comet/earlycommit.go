@@ -150,15 +150,18 @@ func (c *commitWriter) finish() {
 	if !c.committed || c.errStatus == 0 {
 		return
 	}
-	ev := streamError(c.ri, c.errStatus, c.errBody)
+	ev := streamError(c.ri, c.errStatus, c.errBody, "")
 	_ = c.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, _ = c.under.Write(ev)
 	_ = c.rc.Flush()
 }
 
 // streamError renders an error response (status, body in the entry
-// protocol's error shape) as that protocol's in-stream error event.
-func streamError(ri *reqInfo, status int, body []byte) []byte {
+// protocol's error shape) as that protocol's in-stream error event. On
+// Responses the event carries respID, the response id the stream's own
+// events had (SDKs' stream helpers reject a response.failed under another
+// id), or resp_<request id> when there was none.
+func streamError(ri *reqInfo, status int, body []byte, respID string) []byte {
 	body = bytes.TrimSpace(body)
 	jsonBody := json1line(body)
 	msg, code, typ := errorFields(body)
@@ -190,8 +193,11 @@ func streamError(ri *reqInfo, status int, body []byte) []byte {
 		if code == "" {
 			code = strconv.Itoa(status)
 		}
-		ev := `{"type":"response.failed","sequence_number":0,"response":{"id":"resp_` + ri.requestID +
-			`","object":"response","status":"failed","output":[],"error":{"code":` + string(quoteJSON(code)) +
+		if respID == "" {
+			respID = "resp_" + ri.requestID
+		}
+		ev := `{"type":"response.failed","sequence_number":0,"response":{"id":` + string(quoteJSON(respID)) +
+			`,"object":"response","status":"failed","output":[],"error":{"code":` + string(quoteJSON(code)) +
 			`,"message":` + string(quoteJSON(msg)) + `}}}`
 		return []byte("event: response.failed\ndata: " + ev + "\n\n")
 	default:

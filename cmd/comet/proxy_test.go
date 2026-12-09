@@ -401,7 +401,7 @@ func TestIdleTimeout(t *testing.T) {
 		chunks: []string{"data: 1\n\n", "data: 2\n\n"}, gap: 400 * time.Millisecond})
 	start := time.Now()
 	_, out := h.do(t, "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
-	want := "data: 1\n\n" + `data: {"error":{"message":"upstream stream idle timeout","type":"api_error","code":"504"}}` + "\n\n"
+	want := "data: 1\n\n" + `data: {"error":{"message":"upstream stream ended early (idle timeout)","type":"api_error","code":"504"}}` + "\n\n"
 	if out != want || time.Since(start) > 350*time.Millisecond {
 		t.Fatalf("idle stream not cut: %q after %v", out, time.Since(start))
 	}

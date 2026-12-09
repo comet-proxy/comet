@@ -18,12 +18,12 @@
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等待上游响应头的时间（推理模型可能迟迟不回头：gpt-5.4-nano 实测 30 秒，Gemini 思考模型在负载高时超过 5 分钟） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求的超时 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用）；断开的流以该协议的错误事件结束 |
-| `COMET_KEEPALIVE` | `25s` | 客户端这么久没收到任何字节时，在 SSE 事件边界发 `: ping`，不管上游是否还在发数据（Gemini 流发空文本块或空白）；设为 `0` 关闭。chat、Responses、messages 的流式响应头等上游的第一批字节一起发，从请求算起最多等这么久，这样上游一个字节都没发就结束时还能回 HTTP 错误；设为 `0` 时立刻发 |
+| `COMET_KEEPALIVE` | `25s` | 客户端这么久没收到任何字节时，在 SSE 事件边界发 `: ping`，不管上游是否还在发数据（Gemini 流发空文本块或空白）；设为 `0` 关闭。chat、Responses、messages 的流式响应头等上游的第一批字节一起发，从请求算起最多等这么久（开着 `COMET_STREAM_EARLY_COMMIT` 时也不超过它），这样上游一个字节都没发就结束时还能回 HTTP 错误；设为 `0` 时立刻发 |
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | 流式请求等上游响应头超过这个时间，就先发响应头和保活；设为 `0` 关闭 |
 | `COMET_DRAIN_IDLE` | `5s`（`comet@.service` 里是 `15s`） | 退出时，在这段时间内给已有长连接上的请求回 `Connection: close`，让客户端自己弃用这些连接，避免和服务端关闭空闲连接撞上；没有空闲连接时提前结束。只在 socket 激活时生效（comet 自己占端口时缩到 1 秒，因为这期间新连接会被拒绝） |
 | `COMET_DRAIN_TIMEOUT` | `60s`（`comet@.service` 里是 `10m`） | 退出时等待在途请求的时间，到时强制断开。单实例时新连接要排队等这么久；双实例（`comet swap`）时由另一个实例接新连接，所以可以设得长 |
 | **日志** | | |
-| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求 |
+| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求。chat、Responses、messages 的流没有以最后一个事件结束、comet 补了错误时，有 `cut`（`eof`、`reset`、`idle`、`no_events`），`/stats` 里的 `stream_cuts` 统计这类请求 |
 | `COMET_LOG_FILE` | – | 日志写入这个文件而不是 stderr（systemd 下 stderr 由 journald 管理） |
 | `COMET_LOG_MAX_SIZE` | `64MiB` | 文件写到这个大小就轮转，最小 1 MiB |
 | `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。双实例（`comet@a`、`comet@b`）时用 journald，或者每个实例一个文件：两个进程不能轮转同一个文件 |

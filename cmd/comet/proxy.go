@@ -28,6 +28,7 @@ type logEntry struct {
 	inTok, outTok, cacheTok, reasonTok int64
 	maxOut                             int64  // output limit the request set
 	finish                             string // finish / stop reason
+	cut                                string // how a passthrough stream ended before its last event (cutReason)
 	err                                string
 }
 
@@ -462,10 +463,16 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 		st.end = endWatch{ep: ri.ep, on: true}
 		// The header waits for upstream's first bytes, so that a stream
 		// upstream ends before sending any still gets an HTTP error, which
-		// SDKs retry. It waits no longer than a keepalive: the client has
-		// had nothing since its request (relay sends it alone then).
+		// SDKs retry. The client has had nothing since its request, so it
+		// waits no longer than a keepalive, nor than early commit would
+		// have, both counted from the request: relay sends it alone when a
+		// keepalive is due, and lastWrite is set back by the difference.
 		if cw, ok := w.(*commitWriter); s.cfg.Keepalive > 0 && !(ok && cw.hasCommitted()) {
-			st.status, st.lastWrite = resp.StatusCode, start
+			hold := s.cfg.Keepalive
+			if ok {
+				hold = min(hold, s.cfg.EarlyCommit)
+			}
+			st.status, st.lastWrite = resp.StatusCode, start.Add(hold-s.cfg.Keepalive)
 		}
 	}
 	if st.status == 0 {
@@ -486,14 +493,21 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 		if err == nil {
 			err = errUnfinished
 		}
-		s.endStream(w, st, ri, err, le)
+		respID := ""
+		if p, ok := pin.(*idPinner); ok {
+			respID = p.respID
+		}
+		s.endStream(w, st, ri, err, respID, le)
 	}
 	le.out = st.written
 	s.stats.streamBytes.Add(uint64(st.written))
 	le.setTail(readTail(st.tail.bytes(), ri.ep))
 	if err != nil {
 		le.err = err.Error()
-		if errors.Is(err, context.Canceled) {
+		switch {
+		case le.status == 499:
+			le.err = "client canceled"
+		case errors.Is(err, context.Canceled):
 			le.err = "client canceled mid-stream"
 		}
 	}
@@ -503,20 +517,29 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 // event (err: errUnfinished, errIdle or the read error) so that the client
 // sees a failure, not a short answer: an HTTP error while nothing at all has
 // been sent (no early commit, header still held), otherwise the protocol's
-// error event (streamError). Never [DONE] or message_stop: the answer is not
-// complete. Nothing is written to a client that is gone.
-func (s *server) endStream(w http.ResponseWriter, st *streamState, ri *reqInfo, err error, le *logEntry) {
+// error event (streamError; on Responses under upstream's response id, when
+// the pinner saw one). Never [DONE] or message_stop: the answer is not
+// complete. Nothing is written to a client that is gone; one that left
+// before the header is logged as 499, as dispatch does. A cut is counted in
+// /stats (stream_cuts) and named on the access line (cut=).
+func (s *server) endStream(w http.ResponseWriter, st *streamState, ri *reqInfo, err error, respID string, le *logEntry) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.broken || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
+		if st.status != 0 {
+			le.status = 499
+		}
 		return
 	}
-	status, msg := 502, err.Error()
-	switch {
-	case errors.Is(err, errIdle):
+	if st.broken {
+		return
+	}
+	reason := cutReason(err, st.end.any)
+	le.cut = reason
+	s.stats.streamCuts.add(ri.ep.String() + " " + reason)
+	status, msg := 502, "upstream stream ended early ("+cutWords[reason]+")"
+	if reason == "idle" {
 		status = 504
-	case !errors.Is(err, errUnfinished):
-		msg = "upstream stream failed: " + msg
 	}
 	if st.status != 0 {
 		st.status = 0
@@ -527,9 +550,29 @@ func (s *server) endStream(w http.ResponseWriter, st *streamState, ri *reqInfo, 
 		le.status = status
 		return
 	}
-	ev := append([]byte(st.end.sep()), streamError(ri, status, []byte(msg))...)
+	ev := append([]byte(st.end.sep()), streamError(ri, status, []byte(msg), respID)...)
 	_ = st.writeLocked(ev, true)
 }
+
+// cutReason names how a passthrough stream that never reached its last event
+// ended: idle (the idle timeout), no_events (not one data line went out),
+// reset (a read error: a reset connection or stream, a truncated body) or
+// eof (upstream closed it cleanly).
+func cutReason(err error, anyData bool) string {
+	switch {
+	case errors.Is(err, errIdle):
+		return "idle"
+	case !anyData:
+		return "no_events"
+	case errors.Is(err, errUnfinished):
+		return "eof"
+	}
+	return "reset"
+}
+
+// cutWords is what the error the client gets says of each reason: fixed
+// words, never the read error, which may name comet's own address.
+var cutWords = map[string]string{"idle": "idle timeout", "no_events": "no events", "reset": "reset", "eof": "eof"}
 
 func describeMask(m uint8) string {
 	var parts []string

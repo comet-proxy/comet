@@ -26,7 +26,7 @@ type streamState struct {
 	w         http.ResponseWriter
 	rc        *http.ResponseController
 	boundary  bool      // last written byte ends an SSE event
-	lastWrite time.Time // last write to the client, keepalives included (mu)
+	lastWrite time.Time // last write to the client, keepalives included; while the header is held, when its hold is timed from (mu)
 	ended     bool      // the client has the stream's last event: no keepalive after it (mu)
 	status    int       // response status whose header waits for the first write; 0 once sent (mu)
 	broken    bool      // a write to the client failed (mu)
@@ -181,7 +181,10 @@ func copyResponseHeaders(dst, src http.Header, sse bool) {
 // A response header held back (st.status) goes out with the first write, or
 // on its own when a keepalive would be due. With st.end on, relay follows
 // what it writes for the protocol's last event; what to do when that never
-// came is the caller's (serveSuccess, endStream).
+// came is the caller's (serveSuccess, endStream). A line filter's half line
+// left at the end of such a stream is written only if the stream would end
+// properly with it; otherwise it would only make the client's parser fail
+// before the error event that follows.
 func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin streamFilter) error {
 	bp := copyBufs.Get().(*[]byte)
 	defer copyBufs.Put(bp)
@@ -285,9 +288,10 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 				err = rerr
 			}
 			if pin != nil {
-				if rest := pin.flush(err); len(rest) > 0 {
-					// the stream's last bytes (gemStream: the closing chunk
-					// or an error), unless a web search round follows
+				// the stream's last bytes (gemStream: the closing chunk or an
+				// error, unless a web search round follows; a line filter:
+				// its half line)
+				if rest := pin.flush(err); len(rest) > 0 && (!st.end.on || st.endsWith(rest)) {
 					if st.writeChunk(rest, sse, ender == nil || ender.ended()) == nil && st.end.on {
 						st.end.scan(rest)
 					}
@@ -304,16 +308,28 @@ var errIdle = errors.New("upstream stream idle timeout")
 // protocol's last event.
 var errUnfinished = errors.New("upstream stream ended unexpectedly")
 
+// endsWith reports whether a passthrough stream would end with its
+// protocol's last event were rest written after what was (relay's goroutine).
+func (st *streamState) endsWith(rest []byte) bool {
+	e := st.end
+	e.scan(rest)
+	st.mu.Lock()
+	t := st.tail
+	st.mu.Unlock()
+	t.add(rest)
+	return e.complete(t.bytes())
+}
+
 var pingComment = []byte(": ping\n\n")
 
 // streamEnds lists, per entry protocol, the event types that end a stream:
 // as the name on an event: line, and as the "type" a data: value starts
-// with. Upstream's own error event ends one too: the client has its failure
-// already. Chat has no types: its end is data: [DONE] (openai-python too
-// takes any data starting with [DONE] as the end), or upstream's
-// data: {"error":...}.
+// with. Upstream's own error event ends one too, in any of the common
+// shapes (event: error, {"type":"error"..., {"error":{...}): the client has
+// its failure already. Chat's own end is data: [DONE] (openai-python too
+// takes any data starting with [DONE] as the end).
 var streamEnds = [...][]string{
-	epChat:      nil,
+	epChat:      {"error"},
 	epResponses: {"response.completed", "response.failed", "response.incomplete", "error"},
 	epMessages:  {"message_stop", "error"},
 }
@@ -331,6 +347,7 @@ type endWatch struct {
 	seen bool // the stream's last event went out whole
 	term bool // the event being written is the last one
 	data bool // the event being written has a data line
+	any  bool // a data line went out
 	n    int  // bytes of the line being written, capped at len(head)+1
 	head [40]byte
 }
@@ -377,30 +394,54 @@ func (e *endWatch) line(l []byte) {
 		return
 	}
 	if v, ok := sseField(l, "data"); ok {
-		e.data = true
+		e.data, e.any = true, true
 		e.term = e.term || e.endData(v)
 	} else if v, ok := sseField(l, "event"); ok {
 		e.term = e.term || e.endName(v)
 	}
 }
 
-// endData: a data: value that starts the stream's last event.
+// endData: a data: value that starts the stream's last event: chat's
+// [DONE]; {"type":"<a name in streamEnds>"; an {"error": that is not null.
+// Spaces may follow the colon (Python's json.dumps writes one).
 func (e *endWatch) endData(v []byte) bool {
-	if e.ep == epChat {
-		return hasPrefix(v, "[DONE]") || hasPrefix(v, `{"error"`)
-	}
-	const typ = `{"type":"`
-	if !hasPrefix(v, typ) {
+	if t, ok := firstMember(v, "type"); ok {
+		if len(t) == 0 || t[0] != '"' {
+			return false
+		}
+		t = t[1:]
+		for _, name := range streamEnds[e.ep] {
+			// the closing quote first: it rules out nearly every other type
+			if len(t) > len(name) && t[len(name)] == '"' && string(t[:len(name)]) == name {
+				return true
+			}
+		}
 		return false
 	}
-	v = v[len(typ):]
-	for _, name := range streamEnds[e.ep] {
-		// the closing quote first: it rules out nearly every other type
-		if len(v) > len(name) && v[len(name)] == '"' && string(v[:len(name)]) == name {
-			return true
-		}
+	if x, ok := firstMember(v, "error"); ok {
+		return len(x) > 0 && x[0] != 'n'
 	}
-	return false
+	return e.ep == epChat && hasPrefix(v, "[DONE]")
+}
+
+// firstMember: v starts with the object member "key": ; what follows the
+// colon and the spaces after it.
+func firstMember(v []byte, key string) ([]byte, bool) {
+	if len(v) < len(key)+4 || v[0] != '{' || v[1] != '"' || v[len(key)+2] != '"' || string(v[2:len(key)+2]) != key {
+		return nil, false
+	}
+	v = trimSpaces(v[len(key)+3:])
+	if len(v) == 0 || v[0] != ':' {
+		return nil, false
+	}
+	return trimSpaces(v[1:]), true
+}
+
+func trimSpaces(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
+		b = b[1:]
+	}
+	return b
 }
 
 // endName: a type that ends the stream.
@@ -428,19 +469,47 @@ func sseField(l []byte, name string) ([]byte, bool) {
 }
 
 // complete reports whether the stream ended with its protocol's last event.
-// Besides what scan saw, two ends count: that event whole but for its blank
-// line; and, read once from the tail window as readTail does, a last event
+// Besides what scan saw, more ends count, read once from the tail window
+// (as readTail does): that event whole but for its blank line; a last event
 // whose "type" comes at the end of its data (Copilot writes JSON keys in
-// alphabetical order, data: lines may come without event: lines) or, on
-// chat, a finish_reason that is not null.
+// alphabetical order, data: lines may come without event: lines); on chat,
+// a finish_reason that is not null; and a last data line, when it starts
+// inside the window, whose top-level "type" ends the stream or whose
+// top-level "error" is not null, wherever in the object they are.
 func (e *endWatch) complete(tail []byte) bool {
 	if e.seen || (e.term && e.data && e.n == 0) {
 		return true
 	}
-	if e.ep == epChat {
-		return lastStrAfter(tail, "finish_reason") != ""
+	if e.ep == epChat && lastStrAfter(tail, "finish_reason") != "" {
+		return true
 	}
-	return e.endName([]byte(lastStrAfter(tail, "type")))
+	return e.endName([]byte(lastStrAfter(tail, "type"))) || e.lastDataEnds(tail)
+}
+
+// lastDataEnds: the last data line in tail is whole there and ends the stream.
+func (e *endWatch) lastDataEnds(tail []byte) bool {
+	i := bytes.LastIndex(tail, []byte("\ndata:")) + 1
+	if i == 0 && !hasPrefix(tail, "data:") {
+		return false
+	}
+	l := tail[i:]
+	if j := bytes.IndexByte(l, '\n'); j >= 0 {
+		l = l[:j]
+	}
+	v, _ := sseField(bytes.TrimRight(l, "\r"), "data")
+	v = trimSpaces(v)
+	var m [2]member
+	if !scanTop(v, m[:], "type", "error") {
+		return false
+	}
+	if isString(v, m[0].value) {
+		for _, name := range streamEnds[e.ep] {
+			if strEquals(v, m[0].value, name) {
+				return true
+			}
+		}
+	}
+	return m[1].found() && v[m[1].value.start] != 'n'
 }
 
 // sep is what must come before an event comet adds after the stream was cut,

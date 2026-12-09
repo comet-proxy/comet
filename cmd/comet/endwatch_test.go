@@ -30,6 +30,15 @@ var endCases = []struct {
 	{epChat, "data: {\"a\":1}\n\n: ping\n\n", false, ""},
 	{epChat, "data: [DONE]x\n\n", true, ""}, // as openai-python: any data starting with [DONE]
 	{epChat, "event: x\ndata: " + strings.Repeat("y", 100) + "[DONE]\n\n", false, ""},
+	// upstream's error in the common shapes, spaced or not; a null error is none
+	{epChat, "data: {\"error\": {\"message\": \"x\"}}\n\n", true, ""},
+	{epChat, "data: {\"error\" :{\"message\":\"x\"}}\n\n", true, ""},
+	{epChat, "data: {\"error\": {\"message\": \"" + strings.Repeat("z", 5000) + "\"}}\n\n", true, ""},
+	{epChat, "data: {\"error\":null,\"choices\":[]}\n\n", false, ""},
+	{epChat, "data: {\"errors\":{}}\n\n", false, ""},
+	{epChat, "event: error\ndata: {\"message\":\"x\"}\n\n", true, ""},
+	{epChat, "data: {\"type\":\"error\",\"error\":{}}\n\n", true, ""},
+	{epChat, "data: {\"code\":500,\"error\":{\"message\":\"x\"}}\n\n", true, ""}, // not first: the last data line, read whole
 
 	{epMessages, "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", true, ""},
 	{epMessages, "event: message_stop\ndata: {}\n\n", true, ""},
@@ -47,6 +56,13 @@ var endCases = []struct {
 	{epMessages, "event: content_block_delta\nda", false, "\n"},
 	{epMessages, "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"type\":\"message_delta\"}\n\n", false, ""},
 	{epMessages, "event: " + strings.Repeat("m", 50) + "message_stop\ndata: {}\n\n", false, ""},
+	{epMessages, "data: {\"type\": \"message_stop\"}\n\n", true, ""},
+	{epMessages, "data: {\"type\" : \"message_stop\"}\n\n", true, ""},
+	{epMessages, "data: {\"type\": \"message_delta\"}\n\n", false, ""},
+	// type mid-object, a nested type after it: the last data line, read whole
+	{epMessages, "data: {\"index\":0,\"type\":\"message_stop\",\"usage\":{\"type\":\"x\"}}\n\n", true, ""},
+	{epMessages, "data: {\"index\":0,\"type\":\"content_block_stop\",\"usage\":{\"type\":\"x\"}}\n\n", false, ""},
+	{epMessages, "data: {\"index\":0,\"type\":\"message_stop\",\"usage\":{\"type\":\"x\"}}\n\ndata: {\"index\":1}\n\n", false, ""},
 
 	{epResponses, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"text\":\"" + strings.Repeat("z", 5000) + "\"}]}}\n\n", true, ""},
 	{epResponses, "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"text\":\"" + strings.Repeat("z", 5000) + "\"}]}}\n\n", true, ""},
@@ -58,6 +74,14 @@ var endCases = []struct {
 	{epResponses, "data: {\"type\":\"error\",\"code\":\"x\"}\n\n", true, ""},
 	{epResponses, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n", false, ""},
 	{epResponses, "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\"}\n\n", false, ""},
+	{epResponses, "data: {\"type\": \"response.completed\", \"response\": {}}\n\n", true, ""},
+	{epResponses, "data: {\"type\":  \"response.incomplete\", \"response\": {}}\n\n", true, ""},
+	// spaced and longer than the window: only the line's start shows the end
+	{epResponses, "data: {\"type\": \"response.completed\", \"response\": {\"output\": [{\"type\": \"message\", \"text\": \"" + strings.Repeat("z", 5000) + "\"}]}}\n\n", true, ""},
+	{epResponses, "data: {\"type\": \"response.output_text.delta\", \"delta\": \"x\"}\n\n", false, ""},
+	// a nested error that is null is no error; a top-level one ends the stream
+	{epResponses, "data: {\"response\":{\"error\":null,\"id\":\"r\"},\"sequence_number\":0,\"type\":\"response.created\"}\n\n", false, ""},
+	{epResponses, "data: {\"code\":\"server_error\",\"error\":{\"message\":\"x\"},\"sequence_number\":3}\n\n", true, ""},
 }
 
 func watch(ep endpoint, chunks ...[]byte) *endWatch {
