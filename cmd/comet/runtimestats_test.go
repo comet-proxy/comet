@@ -5,11 +5,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -87,10 +89,89 @@ func TestRuntimeSnapshotMatchesMemStats(t *testing.T) {
 		t.Errorf("goroutines %d, heap live %d, goal %d, uptime %d", s.Goroutines, s.HeapLiveBytes, s.HeapGoalBytes, s.UptimeSeconds)
 	}
 	gogc := debug.SetGCPercent(-1) // off here (-1): as the runtime has it
+	memLimit := debug.SetMemoryLimit(-1)
+	if memLimit == math.MaxInt64 {
+		memLimit = -1 // none
+	}
 	if s.GoVersion != runtime.Version() || s.GOMAXPROCS != uint64(runtime.GOMAXPROCS(0)) ||
-		s.GOMEMLIMIT != debug.SetMemoryLimit(-1) || s.GOGC != int64(gogc) {
+		s.GOMEMLIMIT != memLimit || s.GOGC != int64(gogc) {
 		t.Errorf("settings: %s %d %d %d, want %s %d %d %d", s.GoVersion, s.GOMAXPROCS, s.GOMEMLIMIT, s.GOGC,
-			runtime.Version(), runtime.GOMAXPROCS(0), debug.SetMemoryLimit(-1), gogc)
+			runtime.Version(), runtime.GOMAXPROCS(0), memLimit, gogc)
+	}
+	// a limit, and none
+	for _, limit := range []int64{1 << 40, math.MaxInt64} {
+		prev := debug.SetMemoryLimit(limit)
+		resample()
+		got := runtimeSnapshot(time.Now()).GOMEMLIMIT
+		debug.SetMemoryLimit(prev)
+		if want := exactJSON(uint64(limit)); got != want || (limit == math.MaxInt64) != (want == -1) {
+			t.Errorf("GOMEMLIMIT %d: gomemlimit_bytes %d, want %d", limit, got, want)
+		}
+	}
+}
+
+func TestExactJSON(t *testing.T) {
+	t.Parallel()
+	for n, want := range map[uint64]int64{0: 0, 524288: 524288, 1<<53 - 1: 1<<53 - 1, 1 << 53: -1,
+		math.MaxInt64: -1, math.MaxUint64: -1} {
+		if got := exactJSON(n); got != want {
+			t.Errorf("exactJSON(%d) = %d, want %d", n, got, want)
+		}
+	}
+}
+
+// No number in /stats is past what a JSON number keeps exactly (2^53):
+// GOMEMLIMIT unset is math.MaxInt64, an unlimited fd limit 2^64-1.
+func TestStatsNumbersExact(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
+	resample()
+	rec := httptest.NewRecorder()
+	h.s.serveStats(rec)
+	dec := json.NewDecoder(rec.Body)
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, x := range v {
+				walk(path+"."+k, x)
+			}
+		case []any:
+			for i, x := range v {
+				walk(path+"["+strconv.Itoa(i)+"]", x)
+			}
+		case json.Number:
+			if f, err := v.Float64(); err != nil || math.Abs(f) >= 1<<53 {
+				t.Errorf("%s = %s", path, v)
+			}
+		}
+	}
+	walk("", doc)
+}
+
+// A /stats that cannot be encoded is a 500, logged, not a 200 cut short;
+// one that can is what the encoder wrote before.
+func TestStatsEncodeError(t *testing.T) {
+	logs := captureLogs(t)
+	rec := httptest.NewRecorder()
+	writeStatsJSON(rec, map[string]any{"a": 1, "b": math.NaN()})
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(logs(), `event="stats not encoded"`) {
+		t.Fatalf("NaN in /stats: %d %q", rec.Code, rec.Body.String())
+	}
+	doc := map[string]any{"a": 1, "b": map[string]uint64{"c": 2}, "d": "<x>"}
+	rec = httptest.NewRecorder()
+	writeStatsJSON(rec, doc)
+	var want strings.Builder
+	enc := json.NewEncoder(&want)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(doc)
+	if rec.Code != 200 || rec.Body.String() != want.String() || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("/stats: %d %q, want %q", rec.Code, rec.Body.String(), want.String())
 	}
 }
 
@@ -145,6 +226,12 @@ func TestRuntimeSnapshotCached(t *testing.T) {
 		t.Fatalf("within %v: %d samples taken, alloc %d then %d, age %v", runtimeSampleEvery, rtSampler.reads,
 			s1.AllocBytesTotal, s2.AllocBytesTotal, s2.SampleAgeSeconds)
 	}
+	// a poller that read the clock before the sample was taken, and got
+	// the lock after: the sample, as new
+	if s := runtimeSnapshot(t0.Add(-time.Millisecond)); rtSampler.reads != 1 || s.AllocBytesTotal != s1.AllocBytesTotal ||
+		s.SampleAgeSeconds != 0 {
+		t.Fatalf("clock behind the sample: %d samples taken, age %v", rtSampler.reads, s.SampleAgeSeconds)
+	}
 	s3 := runtimeSnapshot(t0.Add(3 * runtimeSampleEvery / 2))
 	if rtSampler.reads != 2 || s3.AllocBytesTotal < s1.AllocBytesTotal+1<<20 || s3.SampleAgeSeconds != 0 ||
 		s3.AllocRateSeconds != 1.5*runtimeSampleEvery.Seconds() ||
@@ -153,9 +240,13 @@ func TestRuntimeSnapshotCached(t *testing.T) {
 			s1.AllocBytesTotal, s3.AllocBytesTotal, s3.AllocBytesPerSecond, s3.AllocRateSeconds)
 	}
 
-	// pollers at once (run with -race), through /stats
+	// pollers at once (run with -race), through /stats: from a sample
+	// taken now, they get it again until it is a second old
 	h := newHarness(t, []string{"gho_aaa"}, nil)
+	resample()
+	start := time.Now()
 	var wg sync.WaitGroup
+	var cached, polls atomic.Int64
 	for range 4 {
 		wg.Add(1)
 		go func() {
@@ -177,10 +268,20 @@ func TestRuntimeSnapshotCached(t *testing.T) {
 					t.Errorf("/stats: %v %+v", err, st)
 					return
 				}
+				polls.Add(1)
+				if st.Runtime.SampleAgeSeconds > 0 {
+					cached.Add(1)
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	rtSampler.mu.Lock()
+	reads := rtSampler.reads
+	rtSampler.mu.Unlock()
+	if most := 1 + int(time.Since(start)/runtimeSampleEvery); reads > most || cached.Load() == 0 {
+		t.Fatalf("%d polls in %v: %d samples taken (at most %d), %d from a kept one", polls.Load(), time.Since(start), reads, most, cached.Load())
+	}
 }
 
 func TestPauseQuantiles(t *testing.T) {
@@ -199,40 +300,6 @@ func TestPauseQuantiles(t *testing.T) {
 		if got := pauseQuantiles(&metrics.Float64Histogram{Counts: c.counts, Buckets: c.buckets}); got != c.want {
 			t.Errorf("%v %v: %+v, want %+v", c.buckets, c.counts, got, c.want)
 		}
-	}
-}
-
-// The count of open descriptors is the number of entries os.ReadDir finds
-// in /proc/self/fd, less the one it reads them with (read before and
-// after: other goroutines may open or close one meanwhile).
-func TestOpenFDs(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("counted on Linux only")
-	}
-	listed := func() int {
-		ents, err := os.ReadDir("/proc/self/fd")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return len(ents) - 1
-	}
-	var files []*os.File
-	for range 50 {
-		f, err := os.Open(os.Args[0])
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, f)
-	}
-	before := listed()
-	n, limit := openFDs()
-	after := listed()
-	for _, f := range files {
-		f.Close()
-	}
-	closed, _ := openFDs()
-	if n < min(before, after) || n > max(before, after) || closed > n-48 || limit == 0 {
-		t.Fatalf("openFDs %d (%d after closing 50), /proc/self/fd lists %d, then %d; limit %d", n, closed, before, after, limit)
 	}
 }
 

@@ -123,10 +123,21 @@ func (s *server) serveStats(w http.ResponseWriter) {
 	if s.client != nil {
 		doc["client"] = s.client.stats()
 	}
+	writeStatsJSON(w, doc)
+}
+
+// writeStatsJSON writes doc, indented, or a 500 when it cannot be encoded
+// (a NaN, say), which it logs. A failed write is the poller's connection
+// failing: nothing to do about it.
+func writeStatsJSON(w http.ResponseWriter, doc any) {
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		logEvent("stats not encoded", "err", err.Error())
+		http.Error(w, "stats not encoded", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(doc)
+	_, _ = w.Write(append(b, '\n'))
 }
 
 func (s *server) featureStats() map[string]uint64 {

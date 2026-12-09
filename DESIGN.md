@@ -828,12 +828,14 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 - `tool_schema_cache`：Gemini 工具翻译的缓存，见 13.19。
 - 不含任何单个账号的数据，永远不出现 token 或其任何片段。
 
-**`runtime`**（2026-12-09 加入，`runtimestats.go`）。数字取自 `runtime/metrics`，读的时候不停世界。原来每次 `/stats` 都调 `runtime.ReadMemStats`，它要停世界，轮询得越勤停得越多。一份采样保留 1 秒（`runtimeSampleEvery`），其间的轮询拿同一份，所以频繁轮询只花一次加锁和拷贝，数文件描述符（随描述符数线性）每秒最多一次。`sample_age_seconds` 是这份采样的年龄；顶层的 `heap_alloc`、`sys` 也来自它，含义与原来的 `MemStats.HeapAlloc`、`Sys` 相同，最多晚 1 秒。
+**`runtime`**（2026-12-09 加入，`runtimestats.go`）。数字取自 `runtime/metrics`，读的时候不停世界。原来每次 `/stats` 都调 `runtime.ReadMemStats`，它要停世界，轮询得越勤停得越多。一份采样保留 1 秒（`runtimeSampleEvery`），其间的轮询拿同一份，所以频繁轮询只花一次加锁和拷贝，数文件描述符每秒最多一次。轮询者先读时钟再等锁：读时钟早于这份采样的（另一个轮询者先拿到锁取了新采样），拿这份采样、年龄算 0，不重新采样，采样时间也不会往回走。`sample_age_seconds` 是这份采样的年龄；顶层的 `heap_alloc`、`sys` 也来自它，含义与原来的 `MemStats.HeapAlloc`、`Sys` 相同，最多晚 1 秒。`/stats` 先编码再写出：编码不了（比如出现 NaN）时回 500，并记 `stats not encoded`。
+
+数字都不超过 2^53：JSON 数字超过 2^53 时，按 float64 解析的客户端（JavaScript 等）拿到的值可能不准。表示“没有上限”的大数因此报为 -1。
 
 | 字段 | 含义 |
 |---|---|
 | `go_version`、`uptime_seconds` | Go 版本；进程运行的秒数 |
-| `gomaxprocs`、`gomemlimit_bytes`、`gogc_percent` | 生效中的设置。`gomemlimit_bytes` 为 9223372036854775807 表示没有限制；`gogc_percent` 为 -1 表示关闭 |
+| `gomaxprocs`、`gomemlimit_bytes`、`gogc_percent` | 生效中的设置。`gomemlimit_bytes` 为 -1 表示没有限制（运行时给的是 `math.MaxInt64`；2^53 字节即 8 PiB 以上的限制也报为 -1）；`gogc_percent` 为 -1 表示关闭 |
 | `goroutines` | `runtime.NumGoroutine()`，不含运行时自己的（go1.27 的 `/sched/goroutines:goroutines` 含） |
 | `heap_objects_bytes` | 堆上的对象，活的和还没清扫的死对象，同 `MemStats.HeapAlloc` |
 | `heap_inuse_bytes` | 在用的 span，同 `HeapInuse` |
@@ -845,7 +847,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `gc_cycles` | 完成的 GC 轮数 |
 | `gc_pause_seconds` | 启动以来 GC 停世界暂停（每轮两次）的 `p50`、`p90`、`p99`、`max`，取运行时直方图里所在桶的上界 |
 | `gc_cpu_fraction`、`gc_cpu_fraction_busy` | 启动以来 GC 用的 CPU 占可用 CPU（GOMAXPROCS 乘时长，同 `MemStats.GCCPUFraction`）和占实际用掉的 CPU（去掉空闲）的比例。运行时在每轮 GC 结束时更新这几个数 |
-| `open_fds`、`fd_limit` | 只在 Linux 上有：打开的文件描述符数（`/proc/self/fd` 的项数，用 `getdents64` 数，不建名字；读不了时为 -1）；`RLIMIT_NOFILE` 的软上限 |
+| `open_fds`、`fd_limit` | 只在 Linux 上有。`open_fds` 是打开的文件描述符数：Linux 6.2 起是 `/proc/self/fd` 的大小，一次 `stat`，不占描述符，描述符用完时照样数得出；更早的内核那里大小为 0，改为用 `getdents64` 数它的项（不建名字），这要打开目录，描述符用完时为 -1。`fd_limit` 是 `RLIMIT_NOFILE` 的软上限，-1 表示不限 |
 | `sample_age_seconds` | 这份采样的年龄 |
 
 实测（arm64，GOMAXPROCS=4，`BenchmarkServeStats`，空闲的进程）：原来每次 `/stats` 40 µs、109 次分配、8.5 KB，停世界 1 次；现在用保留的采样 37 µs，取新采样 49 µs，约 123 次分配、12 KB（多出来的是 `runtime` 一节），都不停世界。轮询者自己的耗时差不多，省掉的是停世界：每次都要等所有在跑的 goroutine 停下，处理请求的也在内。`TestStatsDoNotStopTheWorld` 用 `/sched/pauses/total/other:seconds` 检查 `/stats` 不停世界（同一个计数里 `ReadMemStats` 每次加 1）。
@@ -1011,6 +1013,7 @@ comet/
     gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
     gemini_toolcache_test.go toolcache_bench_test.go  # 13.19：用不用缓存的译文逐字相同（含上限）、上界与淘汰、并发；BenchmarkGeminiTools
     runtimestats_test.go    # 7.2 的 runtime 一节：与 MemStats 一致、不停世界、采样保留；BenchmarkServeStats
+    fds_linux_test.go       # 打开的描述符数与 /proc/self/fd 的项一致，描述符用完时也数得出
     markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
     topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
     topmarks_ref_test.go    # 标记扫描并入之前的 scanRequest，作参照
@@ -2301,7 +2304,7 @@ agent 每轮都带同一个 `tools` 数组，翻译这种请求的时间大多�
 - schema 工作量：命中时照样扣掉这一遍当初用掉的单位数和字节数，所以一个请求过不过、`responseSchema` 还剩多少，都不取决于缓存。请求剩下的预算不够扣时（字节的预算随 `generationConfig` 的大小变），不用缓存，重新翻译，在原来会用完的地方用完、回同样的 400。只存没有用完预算的翻译。
 - 清理不收敛的日志每个请求照样记，命中也记。
 
-**上界与并发**：全部项最多 32 MiB（按存下的 schema 字节、声明记录、名字，每项另加 256 字节算）、1024 项，一项（两格合计）最多 4 MiB；超出时淘汰最久没用的。项一经放入只读；锁只在查找和放入时持有，数值和翻译都不持锁。两个请求同时对同一组 `tools` 未命中时都翻译，先放进去的留下。
+**上界与并发**：全部项最多 32 MiB（按存下的 schema 字节、声明记录、名字和 `toolDecls` 本身算，每项另加项本身、链表元素和它在 map 里的份额，共 208 字节；`TestToolCacheBytesAccounted` 量得 1024 个小项记的字节是它们占的堆的 0.98，16 个各 20 个真实工具的项 1.00）、1024 项，一项（两格合计）最多 4 MiB；超出时淘汰最久没用的。项一经放入只读；锁只在查找和放入时持有，数值和翻译都不持锁。两个请求同时对同一组 `tools` 未命中时都翻译，先放进去的留下。
 
 `/stats` 的 `tool_schema_cache`：`hits`、`misses`（有键的请求重新翻译了工具，包括预算不够扣的）、`evictions`、`entries`、`bytes`。没有配置项，缓存一直开着。
 

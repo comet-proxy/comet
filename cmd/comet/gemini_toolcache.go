@@ -44,7 +44,10 @@ const (
 	toolCacheMaxTools   = 4 << 20  // bytes of tools, and of an entry; larger ones are done each time
 	toolCacheMaxBytes   = 32 << 20 // all entries
 	toolCacheMaxEntries = 1024
-	toolCacheEntryCost  = 256 // an entry without its declarations: the key, list and map entries
+	// an entry without its declarations: itself, its list element (48 bytes
+	// as allocated) and its share of the map (a 40-byte slot and a control
+	// byte, at a load between 7/16 and 7/8: up to about 96)
+	toolCacheEntryCost = int(unsafe.Sizeof(toolCacheEntry{})) + 48 + 96
 )
 
 type toolCacheEntry struct {
@@ -139,9 +142,9 @@ func toolCacheGet(key [32]byte, gemini bool) *toolDecls {
 	return e.Value.(*toolCacheEntry).decls[rulesSlot(gemini)]
 }
 
-// declsCost is about what d holds.
+// declsCost is about what d holds, itself included.
 func declsCost(d *toolDecls) int {
-	n := cap(d.schemas) + cap(d.decls)*int(unsafe.Sizeof(toolDecl{})) + len(d.builtin) + cap(d.unconverged)*16
+	n := int(unsafe.Sizeof(*d)) + cap(d.schemas) + cap(d.decls)*int(unsafe.Sizeof(toolDecl{})) + len(d.builtin) + cap(d.unconverged)*16
 	for _, dc := range d.decls {
 		n += len(dc.name)
 	}

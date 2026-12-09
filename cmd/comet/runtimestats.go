@@ -67,7 +67,7 @@ type runtimeStats struct {
 	GoVersion     string `json:"go_version"`
 	UptimeSeconds int64  `json:"uptime_seconds"` // of the process
 	GOMAXPROCS    uint64 `json:"gomaxprocs"`
-	GOMEMLIMIT    int64  `json:"gomemlimit_bytes"` // math.MaxInt64: no limit
+	GOMEMLIMIT    int64  `json:"gomemlimit_bytes"` // -1: no limit (exactJSON)
 	GOGC          int64  `json:"gogc_percent"`     // -1: off
 
 	Goroutines       int    `json:"goroutines"`         // runtime.NumGoroutine: the runtime's own not counted
@@ -88,10 +88,21 @@ type runtimeStats struct {
 	GCCPUFraction   float64    `json:"gc_cpu_fraction"`      // of the CPU time available (MemStats.GCCPUFraction)
 	GCCPUOfBusyTime float64    `json:"gc_cpu_fraction_busy"` // of the CPU time used
 
-	OpenFDs int    `json:"open_fds,omitempty"` // Linux
-	FDLimit uint64 `json:"fd_limit,omitempty"` // RLIMIT_NOFILE, soft
+	OpenFDs int   `json:"open_fds,omitempty"` // Linux; -1: not counted
+	FDLimit int64 `json:"fd_limit,omitempty"` // Linux: RLIMIT_NOFILE, soft; -1: none (exactJSON)
 
 	SampleAgeSeconds float64 `json:"sample_age_seconds"`
+}
+
+// exactJSON is n, or -1 when it is 2^53 or more: a JSON number past 2^53
+// may not keep its value (a float64 holds integers exactly up to 2^53), and
+// a limit that large means none (GOMEMLIMIT unset is math.MaxInt64,
+// RLIM_INFINITY 2^64-1).
+func exactJSON(n uint64) int64 {
+	if n >= 1<<53 {
+		return -1
+	}
+	return int64(n)
 }
 
 // gcPauseQts are quantiles of the collector's stop-the-world pauses since
@@ -112,14 +123,16 @@ var rtSampler struct {
 }
 
 // runtimeSnapshot is the runtime section at now: the sample taken within
-// runtimeSampleEvery before, or a new one.
+// runtimeSampleEvery before, or a new one. A sample taken after now (the
+// caller read the clock, then another poller took the lock and sampled) is
+// as new as it gets: it is taken as of age 0, so r.at never goes back.
 func runtimeSnapshot(now time.Time) runtimeStats {
 	r := &rtSampler
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if age := now.Sub(r.at); r.reads > 0 && age >= 0 && age < runtimeSampleEvery {
+	if age := now.Sub(r.at); r.reads > 0 && age < runtimeSampleEvery {
 		s := r.snap
-		s.SampleAgeSeconds = age.Seconds()
+		s.SampleAgeSeconds = max(age, 0).Seconds()
 		return s
 	}
 	if r.samples == nil {
@@ -145,7 +158,7 @@ func runtimeSnapshot(now time.Time) runtimeStats {
 		GoVersion:         runtime.Version(),
 		UptimeSeconds:     int64(now.Sub(processStart).Seconds()),
 		GOMAXPROCS:        u(rmGOMAXPROCS),
-		GOMEMLIMIT:        int64(min(u(rmGOMEMLIMIT), math.MaxInt64)),
+		GOMEMLIMIT:        exactJSON(u(rmGOMEMLIMIT)),
 		GOGC:              int64(u(rmGOGC)),       // off is -1, read as a uint64
 		Goroutines:        runtime.NumGoroutine(), // /sched/goroutines:goroutines counts the runtime's own too (go1.27)
 		HeapObjectsBytes:  u(rmHeapObjectsBytes),

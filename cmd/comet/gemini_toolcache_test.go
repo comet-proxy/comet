@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,14 +33,20 @@ func toolCacheReset() {
 }
 
 // toolCacheCheck: the map, the list and the byte count agree and are within
-// the bounds, and /stats reports the same.
+// the bounds, and /stats reports the same. Nothing under the lock can panic
+// or loop: the tests' cleanups take it again.
 func toolCacheCheck(t *testing.T) {
 	t.Helper()
 	c := &toolCache
 	c.mu.Lock()
 	n, total, sum, listed := len(c.m), c.bytes, 0, 0
-	for e := c.lru.Front(); e != nil; e = e.Next() {
-		en := e.Value.(*toolCacheEntry)
+	for e := c.lru.Front(); e != nil && listed <= n; e = e.Next() {
+		en, ok := e.Value.(*toolCacheEntry)
+		if !ok {
+			t.Errorf("list entry %T", e.Value)
+			listed++
+			continue
+		}
 		if c.m[en.key] != e {
 			t.Errorf("list entry %x is not the map's", en.key[:4])
 		}
@@ -534,6 +542,61 @@ func TestToolCacheBytesBound(t *testing.T) {
 	toolCacheCheck(t)
 }
 
+// What toolCache counts for its entries is about the heap they hold, so
+// toolCacheMaxBytes bounds it: small entries are mostly the entry, its list
+// element, its share of the map and the toolDecls, large ones their schemas.
+func TestToolCacheBytesAccounted(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	t.Cleanup(toolCacheReset)
+	heap := func() uint64 {
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	o := gemOpts{clientModel: "g", upModel: "gemini-x"}
+	for _, c := range []struct {
+		name   string
+		bodies [][]byte
+	}{
+		{"1024 small", func() (b [][]byte) {
+			for i := range toolCacheMaxEntries {
+				b = append(b, toolCacheBody(20000+i))
+			}
+			return b
+		}()},
+		{"16 of 20 realistic tools", func() (b [][]byte) {
+			for i := range 16 {
+				b = append(b, []byte(`{"tools":`+realisticTools(rand.New(rand.NewSource(int64(i))), 20)+
+					`,"contents":[{"role":"user","parts":[{"text":"x"}]}]}`))
+			}
+			return b
+		}()},
+	} {
+		toolCacheReset()
+		dst := make([]byte, 0, 1<<20)
+		before := heap()
+		for _, b := range c.bodies {
+			if _, _, err := translateGemini(b, dst[:0], o); err != nil {
+				t.Fatal(err.msg)
+			}
+		}
+		held := heap()
+		toolCache.mu.Lock()
+		accounted, n := toolCache.bytes, toolCache.lru.Len()
+		toolCache.mu.Unlock()
+		toolCacheReset()
+		freed := held - heap()
+		runtime.KeepAlive(c.bodies)
+		runtime.KeepAlive(dst)
+		ratio := float64(accounted) / float64(freed)
+		t.Logf("%s: %d entries, %d bytes accounted, %d held (%d over the start), %.2f", c.name, n, accounted, freed, held-before, ratio)
+		if n != len(c.bodies) || ratio < 0.9 || ratio > 1.25 {
+			t.Errorf("%s: %d entries account for %d bytes, hold %d", c.name, n, accounted, freed)
+		}
+	}
+}
+
 // Hits, misses, inserts and evictions from several goroutines at once (run
 // with -race): every translation is the one without the cache, and the
 // bookkeeping holds.
@@ -581,12 +644,20 @@ func TestToolCacheLogsPerRequest(t *testing.T) {
 	// schema is known to do that)
 	g, _ := readGemini(body)
 	key := toolCacheKey(body[g.m[gkTools].value.start:g.m[gkTools].value.end])
+	// nothing under the lock may fail: the cleanup takes it again
+	var kept *toolDecls
 	toolCache.mu.Lock()
-	e := toolCache.m[key].Value.(*toolCacheEntry)
-	d := *e.decls[1]
-	d.unconverged = []string{"lru_-3"}
-	e.decls[1] = &d
+	if el := toolCache.m[key]; el != nil {
+		if e, ok := el.Value.(*toolCacheEntry); ok && e.decls[1] != nil {
+			d := *e.decls[1]
+			d.unconverged = []string{"lru_-3"}
+			e.decls[1], kept = &d, &d
+		}
+	}
 	toolCache.mu.Unlock()
+	if kept == nil {
+		t.Fatal("the translation was not kept: no test")
+	}
 	logs()
 	hits := toolCache.hits.Load()
 	translateFor(body, o, nil)
