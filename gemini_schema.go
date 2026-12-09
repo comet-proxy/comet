@@ -79,9 +79,10 @@ func parseONode(b []byte, sp span, depth int) (*onode, bool) {
 //   - left, in units: a visit (walkSchema) takes one plus what the rules
 //     read at the node (visitCost: its members, their elements or members,
 //     the union branches' members and type names, a unit per value and
-//     per 64 bytes of key or scalar); a node written (appendONode,
-//     commonSchema), a name or property placed by propertyOrdering and an
-//     element moved by a rule that reaches further down take one each;
+//     per 64 bytes of key or scalar); a node written (appendONode), a
+//     name or property placed by propertyOrdering and an element moved by
+//     a rule that reaches further down take one each; a tuple element
+//     compared (commonSchema) one per node and per 64 bytes;
 //   - out, in bytes: what appendONode writes (keys, scalars, punctuation),
 //     the size of the schemas in the request and a little more
 //     (schemaWorkFor): a tree writes about its size, a graph each path.
@@ -968,6 +969,27 @@ func dropNodes(vals []*onode, k int, drop func(*onode) bool) []*onode {
 	return out
 }
 
+// compareBytes appends n as appendONode writes it, to compare, not to
+// output: it takes a unit of w per node and one per 64 bytes, as a visit
+// does for what it reads, and nothing of the write budget, which is the
+// output's (charged there, a tuple nested k deep counted k+1 times its
+// size). Each level of nesting compares again and pays again.
+func compareBytes(dst []byte, n *onode, w *schemaWork) []byte {
+	if w == nil {
+		return appendONode(dst, n, nil)
+	}
+	at := len(dst)
+	c := schemaWork{left: w.left, out: math.MaxInt}
+	dst = appendONode(dst, n, &c)
+	w.left = c.left
+	if c.over {
+		w.left, w.over = 0, true
+		return dst
+	}
+	w.take((len(dst) - at) / 64)
+	return dst
+}
+
 func allStrNodes(e *onode) bool {
 	for _, v := range e.vals {
 		if !v.isStr() {
@@ -979,16 +1001,19 @@ func allStrNodes(e *onode) bool {
 
 // commonSchema merges positional item schemas into one: the distinct ones
 // (by their bytes, the first of each kept), in order. seen is a set: a scan
-// of the distinct ones per item was quadratic. Writing the items takes units
-// of w; when it runs out the result does not matter (the request fails).
+// of the distinct ones per item was quadratic. Comparing the items takes
+// units of w (compareBytes); when it runs out the result does not matter
+// (the request fails).
 func commonSchema(list *onode, w *schemaWork) *onode {
 	var distinct []*onode
 	seen := make(map[string]struct{}, len(list.vals))
+	var buf []byte
 	for _, v := range list.vals {
-		b := appendONode(nil, v, w)
+		b := compareBytes(buf[:0], v, w)
 		if w.spent() {
 			return objNode()
 		}
+		buf = b
 		if _, dup := seen[string(b)]; !dup {
 			seen[string(b)] = struct{}{}
 			distinct = append(distinct, v)

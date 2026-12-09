@@ -1079,11 +1079,89 @@ func TestSchemaBudgetsRealisticTools(t *testing.T) {
 		units, written := schemaSpend(t, body, gemini)
 		t.Logf("%d tools, %d bytes, %d values, %s: %d units (%.2f a value; budget %d), %d bytes written (%.2f of the size; budget %d)",
 			n, len(tools), vc.n, up, units, float64(units)/float64(vc.n), budget.left, written, float64(written)/float64(len(tools)), budget.out)
-		if units > budget.left/2 || written > len(tools) {
-			t.Errorf("%s: %d units of %d, %d bytes written of %d: too close to the limits", up, units, budget.left, written, budget.out)
+		// per tool, so that it holds at any n: 1000 such tools take at
+		// most half of gemSchemaWork
+		if units > n*(gemSchemaWork/2/1000) || written > len(tools) {
+			t.Errorf("%s: %d units for %d tools (at most %d a tool), %d bytes written of %d: too close to the limits",
+				up, units, n, gemSchemaWork/2/1000, written, len(tools))
 		}
 		if _, _, gerr := translateGemini(body, nil, gemOpts{upModel: up, clientModel: "g"}); gerr != nil {
 			t.Fatalf("%d tools to %s: %v", n, up, gerr)
+		}
+	}
+}
+
+// Tuples (prefixItems, list items) are merged by comparing their elements'
+// bytes; comparing is charged as work, not as output. Charged as written,
+// these tool sets wrote about twice their size (and a tuple nested k deep
+// k+1 times), over the allowance of their size plus 1 MiB: 400 on a Gemini
+// upstream, though what they write is about their size.
+func TestSchemaTupleCompareNotWritten(t *testing.T) {
+	t.Parallel()
+	var coords, objs strings.Builder
+	coords.WriteString(`[{"functionDeclarations":[`)
+	for i := range 760 {
+		if i > 0 {
+			coords.WriteByte(',')
+		}
+		coords.WriteString(`{"name":"route_` + strconv.Itoa(i) + `","parameters":{"type":"object","properties":{`)
+		for k := range 12 {
+			if k > 0 {
+				coords.WriteByte(',')
+			}
+			coords.WriteString(`"p` + strconv.Itoa(k) + `":{"type":"array","prefixItems":[` +
+				`{"type":"number","description":"latitude of the point in degrees"},{"type":"number","description":"longitude of the point in degrees"}]}`)
+		}
+		coords.WriteString(`}}}`)
+	}
+	coords.WriteString(`]}]`)
+	objs.WriteString(`[{"functionDeclarations":[`)
+	for i := range 60 {
+		if i > 0 {
+			objs.WriteByte(',')
+		}
+		objs.WriteString(`{"name":"diff_` + strconv.Itoa(i) + `","parameters":{"type":"object","properties":{"pair":{"type":"array","prefixItems":[`)
+		for side := range 2 {
+			if side > 0 {
+				objs.WriteByte(',')
+			}
+			objs.WriteString(`{"type":"object","properties":{`)
+			for k := range 100 {
+				if k > 0 {
+					objs.WriteByte(',')
+				}
+				objs.WriteString(`"field_` + strconv.Itoa(side) + `_` + strconv.Itoa(k) +
+					`":{"type":"string","description":"value of this field on that side of the pair"}`)
+			}
+			objs.WriteString(`}}`)
+		}
+		objs.WriteString(`]}}}}`)
+	}
+	objs.WriteString(`]}]`)
+	nested := `{"type":"string","description":"` + strings.Repeat("d", 300_000) + `"}`
+	for range 4 {
+		nested = `{"type":"array","prefixItems":[` + nested + `,{"type":"null"}]}`
+	}
+	cases := []struct{ name, tools string }{
+		{"a 300 KB description under 4 nested tuples", `[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"p":` +
+			nested + `}}}]}]`},
+		{"760 tools of 12 coordinate pairs", coords.String()},
+		{"60 tools of a pair of 100-property objects", objs.String()},
+	}
+	if raceEnabled || testing.Short() {
+		cases = cases[:1] // the others are about a MB by design (the allowance is absolute)
+	}
+	for _, c := range cases {
+		body := []byte(`{"tools":` + c.tools + `,"contents":[{"role":"user","parts":[{"text":"x"}]}]}`)
+		if _, _, gerr := translateGemini(body, nil, gemOpts{upModel: "gemini-2.5-pro", clientModel: "g"}); gerr != nil {
+			t.Errorf("%s, %d bytes of tools: %s", c.name, len(c.tools), gerr.msg)
+			continue
+		}
+		units, written := schemaSpend(t, body, true)
+		t.Logf("%s: %d bytes of tools, %d written (%.2f), %d units", c.name, len(c.tools), written,
+			float64(written)/float64(len(c.tools)), units)
+		if written > len(c.tools)+len(c.tools)/10 { // a tuple becomes items with an anyOf
+			t.Errorf("%s: wrote %d bytes for %d", c.name, written, len(c.tools))
 		}
 	}
 }
