@@ -15,6 +15,17 @@ All notable changes to comet are listed here, newest first. The format follows
   release on, the old root path `github.com/comet-proxy/comet@latest` no longer
   builds comet.
 
+### Fixed
+
+- A chat, Responses or messages stream that upstream ended early (closed, reset,
+  idle, or nothing at all) reached the client as a clean end, which many SDKs take
+  for a complete or empty answer. It now ends with the protocol's error event, or
+  an HTTP 502 / 504 when nothing was sent yet; streams that end properly are
+  passed on unchanged. Cuts are logged (`cut=`) and counted in `/stats`
+  (`stream_cuts`).
+- A Gemini `streamGenerateContent` request without `alt=sse` whose web search round
+  got an unreadable answer ended with `]]`, which is not valid JSON.
+
 ## [0.8.0] - 2026-12-09
 
 No configuration changes are needed; changed defaults are listed under Changed.

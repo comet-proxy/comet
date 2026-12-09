@@ -13,6 +13,15 @@ comet 的主要变更都记在这里，新版本在前。格式参照
   `go install github.com/comet-proxy/comet/cmd/comet@latest`。从下一个版本起，原来的根路径
   `github.com/comet-proxy/comet@latest` 不再能构建出 comet。
 
+### 修复
+
+- 上游提前结束的 chat、Responses、Messages 流（关闭、重置、空闲超时，或者什么都没发）到了
+  客户端是正常的结尾，很多 SDK 会当成完整或空的回答。现在以该协议的错误事件结束，一个字节
+  都还没发时回 HTTP 502 / 504；正常结束的流原样透传。这类流记在日志里（`cut=`），`/stats`
+  里有计数（`stream_cuts`）。
+- 不带 `alt=sse` 的 Gemini `streamGenerateContent` 请求，联网搜索某一轮拿到读不懂的回答时以
+  `]]` 结尾，不是合法的 JSON。
+
 ## [0.8.0] - 2026-12-09
 
 不需要改配置；默认值的变化列在"变更"里。
