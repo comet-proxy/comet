@@ -139,6 +139,8 @@ func (s *server) featureStats() map[string]uint64 {
 		"image_tool_shrinks":       imgToolOK.Load(),
 		"image_tool_fallbacks":     imgToolFallbacks.Load(),
 		"image_retries":            st.imageRetries.Load(),
+		"shared_lock_timeouts":     sharedLockTimeouts.Load(),
+		"shared_lock_skips":        sharedLockSkips.Load(),
 		"video_converted":          st.videoConverted.Load(),
 		"video_failed":             st.videoFailed.Load(),
 		"svg_rendered":             st.svgRendered.Load(),

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,9 +24,35 @@ import (
 // a hash of the token, and its content is sealed (AES-256-GCM) with a key
 // derived from the token, so it opens only for a request that presents the
 // token itself, which is worth more than anything inside.
+//
+// Writes take the directory's lock (.lock) and rename a complete temp file
+// into place, so reads take no lock and never see a partial file. The lock is
+// waited for at most sharedLockWait (lockFile): an instance stuck while
+// holding it (stopped, frozen, about to be killed by its watchdog) must not
+// stall the requests that refresh a credential or load a catalog, nor those
+// queued behind them on the account. Without the lock nothing is written: the
+// instance keeps what it has in memory and the others fetch for themselves.
 type sharedCache struct {
-	dir string
+	dir  string
+	lock lockBound // zero: sharedLockWait, sharedLockSkip
 }
+
+// lockBound bounds the wait for a shared directory's lock (lockFile): wait at
+// most wait, and after a wait that ran out go on without the lock for skip
+// without trying again. Zero fields take sharedLockWait and sharedLockSkip.
+type lockBound struct{ wait, skip time.Duration }
+
+// The lock is held only while a small file is written: a wait of seconds
+// means the holder is stuck.
+const (
+	sharedLockWait = 2 * time.Second
+	sharedLockSkip = 10 * time.Second
+)
+
+var (
+	sharedLockTimeouts atomic.Uint64 // waits for a shared directory's lock that ran out
+	sharedLockSkips    atomic.Uint64 // operations that did not try it, within sharedLockSkip of a timeout
+)
 
 type sharedEntry struct {
 	Bearer    string          `json:"bearer,omitempty"`
@@ -79,12 +106,18 @@ func (c *sharedCache) load(gh string) (sharedEntry, bool) {
 
 // update applies fn to the stored entry (empty when there is none) and writes
 // it back atomically, under a lock all instances take, so a credential and a
-// model list written at once both survive.
+// model list written at once both survive. When the wait for the lock runs
+// out nothing is written (fn is not called): written unlocked, the entry
+// could be overwritten with the holder's older copy once it resumes.
 func (c *sharedCache) update(gh string, fn func(*sharedEntry)) {
 	if c == nil {
 		return
 	}
-	defer lockFile(filepath.Join(c.dir, ".lock"))()
+	unlock, ok := lockFile(filepath.Join(c.dir, ".lock"), c.lock)
+	if !ok {
+		return
+	}
+	defer unlock()
 	e, _ := c.load(gh)
 	fn(&e)
 	plain, err := json.Marshal(e)
@@ -111,11 +144,18 @@ func (c *sharedCache) update(gh string, fn func(*sharedEntry)) {
 	}
 }
 
+// remove deletes the entry (a credential GitHub or Copilot refused). When
+// the wait for the lock runs out it deletes all the same: a delete leaves no
+// partial file, and the most an update running meanwhile can do is write the
+// entry back, which is what skipping the delete would leave. The lock only
+// orders the delete after such an update.
 func (c *sharedCache) remove(gh string) {
 	if c == nil {
 		return
 	}
-	defer lockFile(filepath.Join(c.dir, ".lock"))()
+	if unlock, ok := lockFile(filepath.Join(c.dir, ".lock"), c.lock); ok {
+		defer unlock()
+	}
 	file, _ := c.paths(gh)
 	os.Remove(file)
 }
