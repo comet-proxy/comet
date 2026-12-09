@@ -227,7 +227,10 @@ func (c *capturer) write(j captureJob) error {
 	return err
 }
 
-// prune deletes the oldest samples beyond the file and size caps.
+// prune deletes the oldest samples beyond the file and size caps. Instances
+// given the same directory may prune it at the same time: a sample already
+// gone counts as deleted (removeGone), or each would delete more than the
+// caps ask.
 func (c *capturer) prune() {
 	ents, err := os.ReadDir(c.dir)
 	if err != nil {
@@ -253,7 +256,7 @@ func (c *capturer) prune() {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
 	for len(files) > 1 && (len(files) > c.maxFiles || (c.maxBytes > 0 && total > c.maxBytes)) {
-		if os.Remove(filepath.Join(c.dir, files[0].name)) == nil {
+		if removeGone(filepath.Join(c.dir, files[0].name)) {
 			total -= files[0].size
 		}
 		files = files[1:]

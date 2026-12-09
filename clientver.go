@@ -91,6 +91,7 @@ type clientIdent struct {
 	dir            string // shared dir; "" = none
 	hc             *http.Client
 	now            func() time.Time
+	lock           lockBound // the shared dir's lock (zero: the defaults)
 
 	mu          sync.Mutex // one check at a time (tests call tick directly); guards the fields below
 	identFails  int        // failed identity file checks in a row
@@ -315,6 +316,8 @@ func (c *clientIdent) loadShared(nu *clientUA) {
 // identity file's values (already checked) are written as they are, so
 // siblings follow a rollback. npm's version is written only over an older
 // one from npm (or an unreadable file), never over the identity file's.
+// When the wait for the lock runs out nothing is written: the siblings check
+// for themselves.
 func (c *clientIdent) storeShared(s sharedIdent) {
 	f := c.sharedFile()
 	if f == "" {
@@ -323,7 +326,11 @@ func (c *clientIdent) storeShared(s sharedIdent) {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return
 	}
-	defer lockFile(filepath.Join(c.dir, ".lock"))()
+	unlock, ok := lockFile(filepath.Join(c.dir, ".lock"), c.lock)
+	if !ok {
+		return
+	}
+	defer unlock()
 	have := readShared(f)
 	if s == have || s.Source == sharedFromNPM && (!plainVersion(s.CLIVersion) || have.Source == sharedFromIdentity ||
 		plainVersion(have.CLIVersion) && !newerVersion(s.CLIVersion, have.CLIVersion)) {
