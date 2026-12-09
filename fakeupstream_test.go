@@ -168,7 +168,11 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 	fl := w.(http.Flusher)
 	for i, c := range rep.chunks {
 		if i > 0 && rep.gap > 0 {
-			time.Sleep(rep.gap)
+			select { // a client that went away (an idle cut) ends the reply
+			case <-time.After(rep.gap):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		io.WriteString(w, c)
 		fl.Flush()

@@ -67,12 +67,14 @@ func TestKeepaliveStopsWithRelay(t *testing.T) {
 	s := &server{cfg: &Config{Keepalive: 50 * time.Millisecond, IdleTimeout: 10 * time.Second}}
 	w := &stallWriter{hdr: http.Header{}, release: make(chan struct{})}
 	st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
-	go func() { time.Sleep(200 * time.Millisecond); close(w.release) }()
+	// the timer (50 ms) fires at least twice while the first write is stuck:
+	// its callback waits for st.mu, which is not observable from here
+	go func() { time.Sleep(120 * time.Millisecond); close(w.release) }()
 	if err := s.relay(st, &oneChunk{stop: make(chan struct{})}, true, func() {}, nil); err == nil {
 		t.Fatal("expected the write error")
 	}
 	w.returned.Store(true)
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // four timer periods
 	if n := w.late.Load(); n != 0 {
 		t.Fatalf("%d writes after relay returned", n)
 	}

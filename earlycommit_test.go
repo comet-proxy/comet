@@ -61,17 +61,20 @@ func TestEarlyCommitErrors(t *testing.T) {
 		{"/v1beta/models/chat-m:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, []string{"\n[{\"error\":{\"code\":400", "]"}},
 	}
 	for _, c := range cases {
-		h := newHarness(t, []string{"gho_aaa"}, func(cf *Config) { cf.EarlyCommit = 30 * time.Millisecond })
-		h.f.push("gho_aaa", reply{status: 400, delay: 100 * time.Millisecond, body: ctxErr})
-		resp, body, _ := streamReq(t, h, c.path, c.body, map[string]string{"anthropic-version": "2023-06-01", "x-goog-api-key": "gho_aaa"})
-		if resp.StatusCode != 200 {
-			t.Fatalf("%s: status %d", c.path, resp.StatusCode)
-		}
-		for _, w := range c.want {
-			if !strings.Contains(body, w) {
-				t.Fatalf("%s: want %q in %q", c.path, w, body)
+		t.Run(c.path, func(t *testing.T) {
+			t.Parallel() // a server each: the cases wait their 100 ms side by side
+			h := newHarness(t, []string{"gho_aaa"}, func(cf *Config) { cf.EarlyCommit = 30 * time.Millisecond })
+			h.f.push("gho_aaa", reply{status: 400, delay: 100 * time.Millisecond, body: ctxErr})
+			resp, body, _ := streamReq(t, h, c.path, c.body, map[string]string{"anthropic-version": "2023-06-01", "x-goog-api-key": "gho_aaa"})
+			if resp.StatusCode != 200 {
+				t.Fatalf("%s: status %d", c.path, resp.StatusCode)
 			}
-		}
+			for _, w := range c.want {
+				if !strings.Contains(body, w) {
+					t.Fatalf("%s: want %q in %q", c.path, w, body)
+				}
+			}
+		})
 	}
 }
 
