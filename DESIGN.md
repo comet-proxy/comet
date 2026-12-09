@@ -893,6 +893,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet
 
 两阶段：`golang` 镜像里构建，产物放进 `scratch`。
 
+- 构建镜像用不固定版本的 `golang:alpine`，与 CI 和发布工作流的 `stable` 一致，始终是仍在维护、能收到安全修复的 Go（Go 只维护最新的两个大版本）。go.mod 里的 `go 1.25` 是能构建 comet 的最低版本，也决定 GODEBUG 的默认行为，换新工具链不改变这些默认值。
+
 - 运行阶段需要从构建阶段拷贝 CA 证书（`/etc/ssl/certs/ca-certificates.crt`），因为要访问 HTTPS 上游。
 - 以非 root 的数字 UID 运行。
 - 容器内默认 `COMET_LISTEN=0.0.0.0:8787`。

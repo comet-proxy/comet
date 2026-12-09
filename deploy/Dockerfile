@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.25-alpine AS build
+# The current Go release, as CI and the release workflow use (setup-go "stable"):
+# go.mod's "go 1.25" is the oldest toolchain that builds comet, not a pin.
+FROM golang:alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
