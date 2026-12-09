@@ -379,6 +379,33 @@ func TestWebSearchOffAndClientCalls(t *testing.T) {
 	}
 }
 
+// A web search round answered with JSON comet cannot read ends a JSON-array
+// stream with one error element and one ']', in the first round as in a
+// later one, whose array is already open.
+func TestSearchUnreadableRoundArray(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
+		bad := reply{status: 200, body: "not json"}
+		if later {
+			h.f.push("gho_aaa", searchRound1("web_search"), reply{status: 200, body: searchResp}, bad)
+		} else {
+			h.f.push("gho_aaa", bad)
+		}
+		body := `{"contents":[{"role":"user","parts":[{"text":"latest Go?"}]}],"tools":[{"googleSearch":{}}]}`
+		resp, out := gdo(t, h, "/v1beta/models/gemini-x:streamGenerateContent", body, nil)
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(out), &arr); err != nil || resp.StatusCode != 200 {
+			t.Fatalf("later round %v: %d, not a JSON array (%v): %q", later, resp.StatusCode, err, out)
+		}
+		if e, _ := arr[len(arr)-1]["error"].(map[string]any); e == nil || e["code"] != 502.0 {
+			t.Fatalf("later round %v: last element %v", later, arr[len(arr)-1])
+		}
+		if later && (len(arr) < 2 || !strings.Contains(out, "Let me look. ")) {
+			t.Fatalf("the first round is lost: %q", out)
+		}
+	}
+}
+
 func TestAlphaSearch(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })

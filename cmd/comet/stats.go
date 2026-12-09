@@ -57,6 +57,7 @@ type stats struct {
 	requests     counterVec // "endpoint status"
 	attempts     counterVec // result
 	tokenRefresh counterVec
+	streamCuts   counterVec // "endpoint reason": passthrough streams that ended before their last event (cutReason)
 	retries      atomic.Uint64
 
 	contextErrors   atomic.Uint64 // upstream over-limit errors rewritten
@@ -110,6 +111,7 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"requests":        s.stats.requests.snapshot(),
 		"attempts":        s.stats.attempts.snapshot(),
 		"token_refresh":   s.stats.tokenRefresh.snapshot(),
+		"stream_cuts":     s.stats.streamCuts.snapshot(),
 		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
 	}
@@ -182,6 +184,18 @@ func (s *server) serveMetrics(w http.ResponseWriter) {
 		var ep, st string
 		fmt.Sscanf(k, "%s %s", &ep, &st)
 		line(`comet_requests_total{endpoint=%q,status=%q} %d`, ep, st, req[k])
+	}
+	line("# TYPE comet_stream_cuts_total counter")
+	cuts := s.stats.streamCuts.snapshot()
+	keys = keys[:0]
+	for k := range cuts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		var ep, reason string
+		fmt.Sscanf(k, "%s %s", &ep, &reason)
+		line(`comet_stream_cuts_total{endpoint=%q,reason=%q} %d`, ep, reason, cuts[k])
 	}
 	line("# TYPE comet_upstream_attempts_total counter")
 	for k, v := range s.stats.attempts.snapshot() {
@@ -333,6 +347,9 @@ func (s *server) logAccess(le *logEntry) {
 	}
 	if le.finish != "" {
 		b = appendKV(b, "finish", le.finish)
+	}
+	if le.cut != "" {
+		b = appendKV(b, "cut", le.cut)
 	}
 	if le.err != "" {
 		b = appendKV(b, "err", le.err)

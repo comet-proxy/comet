@@ -82,7 +82,7 @@ func TestEarlyCommitErrors(t *testing.T) {
 func TestEarlyCommitRetry(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.EarlyCommit = 30 * time.Millisecond })
 	h.f.push("gho_aaa", reply{status: 401, delay: 80 * time.Millisecond, body: `{"error":{"message":"expired"}}`})
-	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{"data: {\"ok\":1}\n\n"}})
+	h.f.push("cop-gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"}, chunks: []string{"data: {\"ok\":1}\n\ndata: [DONE]\n\n"}})
 	resp, body, _ := streamReq(t, h, "/v1/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
 	if resp.StatusCode != 200 || !strings.Contains(body, `{"ok":1}`) || strings.Contains(body, "error") || len(h.f.requests("/chat/completions")) != 2 {
 		t.Fatalf("%d %q", resp.StatusCode, body)

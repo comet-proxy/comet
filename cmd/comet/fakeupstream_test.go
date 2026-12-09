@@ -21,6 +21,7 @@ type reply struct {
 	chunks []string // SSE chunks, written with gap between them
 	gap    time.Duration
 	delay  time.Duration // before the headers
+	sent   chan struct{} // closed once the chunks are out (before hold)
 	hold   chan struct{} // after the chunks: keep the stream open until closed (or the client goes)
 	tail   string        // written after hold
 	abort  bool          // after hold: reset the stream instead of ending it
@@ -176,6 +177,9 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		io.WriteString(w, c)
 		fl.Flush()
+	}
+	if rep.sent != nil {
+		close(rep.sent)
 	}
 	if rep.hold != nil {
 		select {

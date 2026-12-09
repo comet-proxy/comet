@@ -47,23 +47,26 @@ func sseEvent200(b *testing.B, prefix, suffix string) []byte {
 // common case), and the Responses id pinner. For the pinner the stream has
 // already announced the item (output_item.added, id msg_1) and every delta
 // carries another item_id, as Copilot's do, so each line is parsed and its
-// item_id rewritten (same length, so the output size is unchanged).
+// item_id rewritten (same length, so the output size is unchanged). Each
+// stream is watched for its protocol's last event (endWatch), as serveSuccess
+// watches it.
 func BenchmarkRelaySSE(b *testing.B) {
 	cfg, _ := loadConfig(nil) // defaults: keepalive and idle timer armed, as in production
 	s := &server{cfg: cfg}
 	cases := []struct {
 		name   string
+		ep     endpoint
 		ev     []byte
 		filter func() streamFilter
 		prime  string // fed to the filter before the timed chunks
 	}{
-		{"passthrough", sseEvent200(b,
+		{"passthrough", epMessages, sseEvent200(b,
 			`event: content_block_delta`+"\n"+`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"`,
 			`"}}`+"\n\n"), nil, ""},
-		{"chat", sseEvent200(b,
+		{"chat", epChat, sseEvent200(b,
 			`data: {"id":"c1","model":"gpt-x","choices":[{"index":0,"delta":{"content":"`,
 			`"}}]}`+"\n\n"), func() streamFilter { return newToolIndexer() }, ""},
-		{"responses", sseEvent200(b,
+		{"responses", epResponses, sseEvent200(b,
 			`event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","item_id":"msg_2","output_index":0,"content_index":0,"delta":"`,
 			`"}`+"\n\n"), func() streamFilter { return newIDPinner() },
 			`event: response.output_item.added` + "\n" +
@@ -77,7 +80,7 @@ func BenchmarkRelaySSE(b *testing.B) {
 				pin.feed([]byte(c.prime))
 			}
 			w := &flushDiscard{hdr: http.Header{}}
-			st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
+			st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true, end: endWatch{ep: c.ep, on: true}}
 			pr, pw := io.Pipe()
 			go func() {
 				for i := 0; i < b.N; i++ {

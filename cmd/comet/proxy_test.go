@@ -387,20 +387,22 @@ func TestResponsesCompactForwarded(t *testing.T) {
 func TestKeepalivePing(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.Keepalive = 40 * time.Millisecond })
 	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
-		chunks: []string{"data: 1\n\n", "data: 2\n\n"}, gap: 150 * time.Millisecond})
+		chunks: []string{"data: 1\n\n", "data: 2\n\ndata: [DONE]\n\n"}, gap: 150 * time.Millisecond})
 	_, out := h.do(t, "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
-	if !strings.HasPrefix(out, "data: 1\n\n: ping\n\n") || !strings.HasSuffix(out, "data: 2\n\n") {
+	if !strings.HasPrefix(out, "data: 1\n\n: ping\n\n") || !strings.HasSuffix(out, "data: 2\n\ndata: [DONE]\n\n") {
 		t.Fatalf("unexpected stream %q", out)
 	}
 }
 
+// A stream cut by the idle timeout ends with the protocol's error event.
 func TestIdleTimeout(t *testing.T) {
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.IdleTimeout = 60 * time.Millisecond })
 	h.f.push("gho_aaa", reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
 		chunks: []string{"data: 1\n\n", "data: 2\n\n"}, gap: 400 * time.Millisecond})
 	start := time.Now()
 	_, out := h.do(t, "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil)
-	if out != "data: 1\n\n" || time.Since(start) > 350*time.Millisecond {
+	want := "data: 1\n\n" + `data: {"error":{"message":"upstream stream ended early (idle timeout)","type":"api_error","code":"504"}}` + "\n\n"
+	if out != want || time.Since(start) > 350*time.Millisecond {
 		t.Fatalf("idle stream not cut: %q after %v", out, time.Since(start))
 	}
 }

@@ -505,8 +505,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 			if clientStream {
 				var out []byte
 				switch {
-				case !ok: // fail framed the error event; close ends an array
-					f.close()
+				case !ok: // fail framed the error event and closed an array ('[' too when none was open)
 					out = f.out
 				case !array:
 					out = append(append([]byte("data: "), conv...), "\n\n"...)
