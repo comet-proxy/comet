@@ -54,9 +54,10 @@ type searchRound struct {
 	calls []gemCallAcc
 }
 
-// searchBudgetWait is how long a follow-up round's body waits for budget:
-// the 5 seconds an ordinary request waits (handleGemini, readRequest). A
-// variable only so tests need not wait that long.
+// searchBudgetWait is how long a follow-up round's body, and the body of a
+// /v1/alpha/search request, wait for budget: the 5 seconds an ordinary
+// request waits (handleGemini, readRequest). A variable only so tests need
+// not wait that long.
 var searchBudgetWait = 5 * time.Second
 
 // sideBody wraps a small body comet made itself (a search request) and
@@ -341,6 +342,10 @@ func searchTurn(name string, rd *searchRound, res []searchOutcome) []byte {
 
 // --- Codex /v1/alpha/search ---
 
+// alphaSearchMaxBody is this endpoint's body limit, whatever COMET_MAX_BODY
+// allows the others: a search request is small.
+const alphaSearchMaxBody = 1 << 20
+
 func isAlphaSearchPath(p string) bool {
 	return p == "/alpha/search" || strings.HasSuffix(p, "/codex/alpha/search")
 }
@@ -360,19 +365,39 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request, ca *cl
 		fail(405, "method not allowed")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
-	if err != nil || len(body) > 1<<20 {
-		fail(400, "cannot read request body")
+	// The body is read as readRequest reads the others (pooled buffer,
+	// budget, stall deadline), with this endpoint's own size limit.
+	rc := http.NewResponseController(w)
+	bb, err := readBody(r.Context(), &stallReader{r: r.Body, rc: rc}, r.ContentLength, alphaSearchMaxBody, s.bud, searchBudgetWait)
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil {
+		switch {
+		case errors.Is(err, errTooLarge):
+			fail(413, "request body too large")
+		case errors.Is(err, errBudget):
+			w.Header().Set("Retry-After", "5")
+			fail(503, "server busy, retry later")
+		default:
+			fail(400, "cannot read request body")
+		}
 		return
 	}
-	le.in = int64(len(body))
+	le.in = int64(len(bb.b))
 	var req struct {
 		ID       string `json:"id"`
 		Settings struct {
 			SearchContextSize string `json:"search_context_size"`
 		} `json:"settings"`
 	}
-	if json.Unmarshal(body, &req) != nil {
+	var prompt string
+	err = json.Unmarshal(bb.b, &req)
+	if err == nil {
+		prompt = alphaSearchPrompt(bb.b)
+	}
+	// The search needs only the strings copied out above: the body and its
+	// reservation go back now, not after the search.
+	bb.release()
+	if err != nil {
 		fail(400, "request body is not JSON")
 		return
 	}
@@ -385,7 +410,7 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request, ca *cl
 		sess = hashStr(le.id)
 	}
 	s.stats.alphaSearches.Add(1)
-	res, err := s.webSearch(r.Context(), ca.a, alphaSearchPrompt(body), size, sess)
+	res, err := s.webSearch(r.Context(), ca.a, prompt, size, sess)
 	if err != nil {
 		s.stats.searchErrors.Add(1)
 		fail(502, "web search failed: "+err.Error())
