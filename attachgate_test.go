@@ -228,13 +228,13 @@ func TestFileMarkCoversAttachments(t *testing.T) {
 		}
 		fileMarkCovers(t, []byte(g.body))
 	}
-	rounds := 30
+	passes := 30
 	if testing.Short() || raceEnabled {
-		rounds = 4
+		passes = 4
 	}
 	respelled, respelledFound, mutated, spliced, splicedFound := 0, 0, 0, 0, 0
 	const special = "[]{},\"\\: \t\nx1u"
-	for i := 0; i < rounds; i++ {
+	for i := 0; i < passes; i++ {
 		for _, g := range corpus {
 			b := respell(r, g.body)
 			respelled++
@@ -261,7 +261,7 @@ func TestFileMarkCoversAttachments(t *testing.T) {
 	}
 	// a block among random values in a message, and spliced into random
 	// bodies anywhere
-	for i := 0; i < 200*rounds; i++ {
+	for i := 0; i < 200*passes; i++ {
 		blk := respell(r, strings.NewReplacer("%U", "data:;base64,UEsDBA==", "%B", "UEsDBA==", "%M", "", "%P", "QUJD").Replace(gateShapes[r.Intn(len(gateShapes))].tmpl))
 		var b []byte
 		switch i % 3 {
@@ -285,7 +285,7 @@ func TestFileMarkCoversAttachments(t *testing.T) {
 			splicedFound++
 		}
 	}
-	// floors well under the rates seen (about 46% and 4%-6%; 4 rounds under
+	// floors well under the rates seen (about 46% and 4%-6%; 4 passes under
 	// -short and -race), to catch a generator that stops making blocks
 	if respelledFound < respelled/4 || splicedFound < spliced/40 {
 		t.Fatalf("%d of %d respelled bodies and %d of %d random ones have a block: the generators have drifted", respelledFound, respelled, splicedFound, spliced)

@@ -250,7 +250,8 @@ accepts h2c from such a proxy.
 ## Development
 
 ```sh
-go test -race ./...
+go test ./...
+go test -race ./...     # random and differential tests run a tenth of their rounds
 go test -run '^$' -bench . ./...
 scripts/soak.sh        # 200 slow streams for 5 min with a memory check
 python3 -m unittest discover -s scripts -p 'test_*.py'

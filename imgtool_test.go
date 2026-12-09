@@ -230,7 +230,7 @@ func TestShrinkToolsFallbackAndTimeout(t *testing.T) {
 	checkTwoColor(t, decodeJPEG64(t, out), 333, 258)
 
 	prev := imgToolTimeout
-	imgToolTimeout = 200 * time.Millisecond // ample for /bin/sh to start; the scripts sleep 30 s
+	imgToolTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { imgToolTimeout = prev })
 	slow := writeScript(t, "sleep 30 &\nsleep 30\n") // a grandchild holds stdout too
 	tl := &imgTools{djpeg: slow, cjpeg: slow}

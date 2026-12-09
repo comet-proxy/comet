@@ -8,6 +8,7 @@ package main
 import (
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -355,7 +356,7 @@ func TestTopMarksRealBodies(t *testing.T) {
 		if !checkTopMarks(t, c.body, wantsNoAttach, wantsAll, []string{"", "sess-1"}, true) {
 			return
 		}
-		for _, nd := range append(allNeedles, `"type": "image"`, `\"image_url\"`) {
+		for _, nd := range slices.Concat(allNeedles, []string{`"type": "image"`, `\"image_url\"`}) {
 			for _, at := range []int{1, len(c.body) - 2, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
 				b := append(append(append([]byte(nil), c.body[:at]...), nd...), c.body[at:]...)
 				if !checkTopMarks(t, b, wantsFew, wantsFew, []string{""}, false) ||
