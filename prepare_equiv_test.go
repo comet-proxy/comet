@@ -125,8 +125,8 @@ func newPrepEnvs(t *testing.T) []prepEnv {
 		}
 		envs = append(envs, prepEnv{c.name, h, ca})
 	}
-	// The log hook is global and each harness took it over in turn: one
-	// capture for all of them.
+	// One capture for all of them, in place of the shared hook of the
+	// harnesses (logcapture_test.go): runPrepare reads the lines each call adds.
 	lc := &logCapture{}
 	logHookMu.Lock()
 	logHook = func(b []byte) { lc.mu.Lock(); lc.buf.Write(b); lc.mu.Unlock() }

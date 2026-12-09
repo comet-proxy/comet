@@ -214,6 +214,11 @@ func newHarness(t *testing.T, tokens []string, mod func(*Config)) *harness {
 }
 
 // newHarnessOn is newHarness on a fake whose server is already running.
+// With ImageShrink on (the default) newServer calls initImgTools, which
+// clears and sets the global imgToolsCur and logs a line, and resets
+// imgSharedCur. Parallel tests make harnesses at any time, so a test that
+// shrinks images (it reads imgToolsCur) stays serial, and a parallel one
+// whose servers need no shrinking may set ImageShrink to false.
 func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *harness {
 	t.Helper()
 	cfg, err := loadConfig(nil)

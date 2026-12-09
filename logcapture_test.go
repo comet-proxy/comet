@@ -29,22 +29,24 @@ func broadcastLog(b []byte) {
 
 // addLogSink sends every line logged from now until the end of the test
 // to lc as well.
+// The hook is set and cleared while logSinks is held (always logSinks, then
+// logHookMu), so a capture added while the last one goes cannot be left
+// with no hook.
 func addLogSink(t testing.TB, lc *logCapture) {
 	logSinks.Lock()
+	defer logSinks.Unlock()
 	if logSinks.m == nil {
 		logSinks.m = map[*logCapture]struct{}{}
 	}
 	logSinks.m[lc] = struct{}{}
-	logSinks.Unlock()
 	logHookMu.Lock()
 	logHook = broadcastLog
 	logHookMu.Unlock()
 	t.Cleanup(func() {
 		logSinks.Lock()
+		defer logSinks.Unlock()
 		delete(logSinks.m, lc)
-		last := len(logSinks.m) == 0
-		logSinks.Unlock()
-		if last {
+		if len(logSinks.m) == 0 {
 			logHookMu.Lock()
 			logHook = nil
 			logHookMu.Unlock()
