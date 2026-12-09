@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -128,22 +130,32 @@ func (c *imgShared) put(k [32]byte, enc, v string) {
 
 // sweep drops entries unused for imgSharedIdle and stray temp files, then the
 // oldest entries while there are more than imgSharedMaxBytes or
-// imgSharedMaxFiles. Every instance runs it; removing twice is harmless.
+// imgSharedMaxFiles. Every instance runs it, often at the same time: what the
+// other instance removed first counts as removed here (trimImgShared).
 func (c *imgShared) sweep(now time.Time) {
 	if c == nil {
 		return
 	}
 	c.written.Store(0)
+	keep, total := c.scan(now)
+	trimImgShared(keep, total, imgSharedMaxBytes, imgSharedMaxFiles)
+}
+
+type imgSharedFile struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+// scan removes entries unused for imgSharedIdle and stray temp files, and
+// returns the other entries with their total size. A file gone between the
+// listing and its stat (the other instance's sweep) is skipped.
+func (c *imgShared) scan(now time.Time) ([]imgSharedFile, int64) {
 	ents, err := os.ReadDir(c.dir)
 	if err != nil {
-		return
+		return nil, 0
 	}
-	type fe struct {
-		path string
-		mod  time.Time
-		size int64
-	}
-	var keep []fe
+	var keep []imgSharedFile
 	var total int64
 	for _, d := range ents {
 		n := d.Name()
@@ -160,22 +172,37 @@ func (c *imgShared) sweep(now time.Time) {
 			continue
 		}
 		if strings.HasSuffix(n, ".img") {
-			keep = append(keep, fe{p, info.ModTime(), info.Size()})
+			keep = append(keep, imgSharedFile{p, info.ModTime(), info.Size()})
 			total += info.Size()
 		}
 	}
-	if total <= imgSharedMaxBytes && len(keep) <= imgSharedMaxFiles {
+	return keep, total
+}
+
+// trimImgShared removes the oldest of keep while they are more than maxBytes
+// or maxFiles. A file already gone counts as removed: the other instance
+// trimming the same directory got there first, and counting it as still there
+// would make this sweep remove newer entries as well, as many again.
+func trimImgShared(keep []imgSharedFile, total, maxBytes int64, maxFiles int) {
+	if total <= maxBytes && len(keep) <= maxFiles {
 		return
 	}
 	sort.Slice(keep, func(i, j int) bool { return keep[i].mod.Before(keep[j].mod) })
 	files := len(keep)
 	for _, f := range keep {
-		if total <= imgSharedMaxBytes && files <= imgSharedMaxFiles {
+		if total <= maxBytes && files <= maxFiles {
 			break
 		}
-		if os.Remove(f.path) == nil {
+		if removeGone(f.path) {
 			total -= f.size
 			files--
 		}
 	}
+}
+
+// removeGone removes path and reports whether it is gone: removed now, or
+// already (by another instance sweeping the same directory).
+func removeGone(path string) bool {
+	err := os.Remove(path)
+	return err == nil || errors.Is(err, fs.ErrNotExist)
 }
