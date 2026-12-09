@@ -1,10 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,63 +37,82 @@ type clientAcct struct {
 
 // clientAccounts caches one account per token, so the exchanged Copilot
 // token and the model list are reused across requests.
+//
+// Lookups of a cached token take no lock: m is a sync.Map (a concurrent hash
+// trie), so hits on different tokens, or on the same one, do not wait for
+// each other or for a miss. Every change to m (store, evict, sweep) is made
+// under mu, so a miss re-checks under mu before it builds an account (one
+// account per token however many requests race on it), n is exact, and a
+// Range under mu sees a fixed set of entries.
 type clientAccounts struct {
-	mu sync.Mutex
-	m  map[string]*clientAcct
+	mu  sync.Mutex
+	m   sync.Map     // token -> *clientAcct
+	n   atomic.Int64 // entries in m; changed only under mu
+	buf []evictEnt   // evict's scratch, reused; guarded by mu
+}
+
+type evictEnt struct {
+	k    string
+	used int64
 }
 
 // get returns the token's account, creating it on first sight; nil if the
-// value is not a GitHub token. A cached token costs one map lookup: the
+// value is not a GitHub token. A cached token costs one lock-free lookup: the
 // account (and its sha256-derived id) is built only on a miss.
 func (c *clientAccounts) get(token string) *clientAcct {
 	if _, ok := classifyToken(token); !ok {
 		return nil
 	}
+	if v, ok := c.m.Load(token); ok {
+		return v.(*clientAcct)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ca := c.m[token]; ca != nil {
-		return ca
+	if v, ok := c.m.Load(token); ok {
+		return v.(*clientAcct) // stored by a request that raced with this one
 	}
 	a, ok := newAccount(token)
 	if !ok {
 		return nil
 	}
-	if c.m == nil {
-		c.m = map[string]*clientAcct{}
-	}
-	if len(c.m) >= clientAcctMax {
+	if c.n.Load() >= clientAcctMax {
 		c.evictLocked(clientAcctMax / 4)
 	}
 	ca := &clientAcct{a: a}
-	c.m[token] = ca
+	c.m.Store(token, ca)
+	c.n.Add(1)
 	return ca
 }
 
-// evictLocked drops up to n of the least recently used idle accounts.
+// evictLocked drops up to n of the least recently used idle accounts. It
+// runs under mu, which only other misses wait for; lookups of cached tokens
+// go on meanwhile. Each account's inflight and lastUsed are read once, as
+// before; ties in lastUsed at the cut are broken arbitrarily, as before.
 func (c *clientAccounts) evictLocked(n int) {
-	type ent struct {
-		k    string
-		used int64
-	}
-	es := make([]ent, 0, len(c.m))
-	for k, ca := range c.m {
-		if ca.a.inflight.Load() == 0 {
-			es = append(es, ent{k, ca.a.lastUsed.Load()})
+	es := c.buf[:0]
+	c.m.Range(func(k, v any) bool {
+		if a := v.(*clientAcct).a; a.inflight.Load() == 0 {
+			es = append(es, evictEnt{k.(string), a.lastUsed.Load()})
 		}
-	}
-	sort.Slice(es, func(i, j int) bool { return es[i].used < es[j].used })
+		return true
+	})
+	slices.SortFunc(es, func(x, y evictEnt) int { return cmp.Compare(x.used, y.used) })
 	for _, e := range es[:min(len(es), n)] {
-		delete(c.m, e.k)
+		c.m.Delete(e.k)
+		c.n.Add(-1)
 	}
+	clear(es) // keep no tokens alive in the scratch
+	c.buf = es[:0]
 }
 
 func (c *clientAccounts) list() []*clientAcct {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]*clientAcct, 0, len(c.m))
-	for _, ca := range c.m {
-		out = append(out, ca)
-	}
+	out := make([]*clientAcct, 0, c.n.Load())
+	c.m.Range(func(_, v any) bool {
+		out = append(out, v.(*clientAcct))
+		return true
+	})
 	return out
 }
 
@@ -100,18 +120,16 @@ func (c *clientAccounts) list() []*clientAcct {
 func (c *clientAccounts) sweep(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, ca := range c.m {
-		if ca.a.inflight.Load() == 0 && now.UnixNano()-ca.a.lastUsed.Load() > int64(clientIdle) {
-			delete(c.m, k)
+	c.m.Range(func(k, v any) bool {
+		if a := v.(*clientAcct).a; a.inflight.Load() == 0 && now.UnixNano()-a.lastUsed.Load() > int64(clientIdle) {
+			c.m.Delete(k)
+			c.n.Add(-1)
 		}
-	}
+		return true
+	})
 }
 
-func (c *clientAccounts) count() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.m)
-}
+func (c *clientAccounts) count() int { return int(c.n.Load()) }
 
 type clientKey struct{}
 
