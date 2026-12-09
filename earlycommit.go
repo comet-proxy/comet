@@ -35,6 +35,7 @@ type commitWriter struct {
 	deadline  time.Time // first commit at
 	waiting   bool      // an attempt is waiting for upstream headers
 	committed bool      // headers sent by comet
+	sent      time.Time // the last keepalive (or the headers) the timer wrote
 	closed    bool      // dispatch returned: never write again
 	errStatus int       // an error response is being buffered
 	errBody   []byte
@@ -112,12 +113,22 @@ func (c *commitWriter) tick() {
 			_, _ = c.under.Write(pingComment)
 		}
 		_ = c.rc.Flush()
+		c.sent = time.Now()
 	}
 	period := c.s.cfg.Keepalive
 	if period <= 0 || period > 20*time.Second {
 		period = 20 * time.Second
 	}
 	c.timer.Reset(period)
+}
+
+// sentAt is when the timer last wrote to the client, zero if it never did.
+// The stream's own headers are swallowed after a commit, so relay times its
+// first keepalive from this (streamState.sinceLastWrite).
+func (c *commitWriter) sentAt() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sent
 }
 
 // finish stops the timer for good and, after a commit, turns a buffered

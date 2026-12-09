@@ -379,3 +379,154 @@ func TestKeepaliveStopsWithRelayWhileDropping(t *testing.T) {
 		t.Fatalf("%d keepalives while dropping, %d writes after relay returned", pings, w.late.Load())
 	}
 }
+
+// stampWriter records when each write began and returned; its first write
+// blocks for hold, as on a client that stopped reading for a while.
+type stampWriter struct {
+	hdr    http.Header
+	hold   time.Duration
+	mu     sync.Mutex
+	writes []stampedWrite
+}
+
+type stampedWrite struct {
+	at, done time.Time
+	p        string
+}
+
+func (w *stampWriter) Header() http.Header              { return w.hdr }
+func (w *stampWriter) WriteHeader(int)                  {}
+func (w *stampWriter) Flush()                           {}
+func (w *stampWriter) SetWriteDeadline(time.Time) error { return nil }
+func (w *stampWriter) Write(p []byte) (int, error) {
+	at := time.Now()
+	w.mu.Lock()
+	first := len(w.writes) == 0
+	w.mu.Unlock()
+	if first {
+		time.Sleep(w.hold)
+	}
+	w.mu.Lock()
+	w.writes = append(w.writes, stampedWrite{at, time.Now(), string(p)})
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *stampWriter) got() []stampedWrite {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]stampedWrite(nil), w.writes...)
+}
+
+// silentBody sends first (if any), then nothing for d, then ends.
+func silentBody(first string, d time.Duration) io.Reader {
+	pr, pw := io.Pipe()
+	go func() {
+		if first != "" {
+			_, _ = io.WriteString(pw, first)
+		}
+		time.Sleep(d)
+		pw.Close()
+	}()
+	return pr
+}
+
+// A write that blocks (a client that stopped reading for a while) is not
+// silence: the next keepalive is due a period after it returned, not at once.
+func TestNoKeepaliveRightAfterABlockedWrite(t *testing.T) {
+	t.Parallel()
+	const ka = 20 * time.Millisecond
+	s := &server{cfg: &Config{Keepalive: ka, IdleTimeout: time.Second}}
+	w := &stampWriter{hdr: http.Header{}, hold: 5 * ka}
+	st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
+	if err := s.relay(st, silentBody("data: 1\n\n", 8*ka), true, func() {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ws := w.got()
+	if len(ws) < 2 || ws[0].p != "data: 1\n\n" || ws[1].p != string(pingComment) {
+		t.Fatalf("writes %+v", ws)
+	}
+	if gap := ws[1].at.Sub(ws[0].done); gap < ka/2 {
+		t.Fatalf("a keepalive %v after a write that blocked %v (keepalive %v)", gap, w.hold, ka)
+	}
+}
+
+// The first keepalive is due a period after the client's last byte, which
+// may come well before relay (or withPings) starts: the round before, in a
+// web search; early commit's last keepalive, the stream's own headers being
+// swallowed after a commit.
+func TestFirstKeepaliveDueFromLastByte(t *testing.T) {
+	t.Parallel()
+	const ka = 60 * time.Millisecond
+	ago := time.Now().Add(-ka * 9 / 10) // the client's last byte: due in about ka/10
+	cases := []struct {
+		name string
+		run  func(s *server, w *stampWriter)
+	}{
+		{"relay after an earlier round", func(s *server, w *stampWriter) {
+			st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true, lastWrite: ago}
+			_ = s.relay(st, silentBody("", 2*ka), true, func() {}, nil)
+		}},
+		{"relay after early commit", func(s *server, w *stampWriter) {
+			cw := &commitWriter{under: w, rc: http.NewResponseController(w), committed: true, sent: ago}
+			st := &streamState{w: cw, rc: http.NewResponseController(cw), boundary: true}
+			_ = s.relay(st, silentBody("", 2*ka), true, func() {}, nil)
+		}},
+		{"withPings between rounds", func(s *server, w *stampWriter) {
+			st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true, lastWrite: ago, ping: geminiPingSSE}
+			s.withPings(st, func() { time.Sleep(2 * ka) })
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := &server{cfg: &Config{Keepalive: ka, IdleTimeout: time.Second}}
+			w := &stampWriter{hdr: http.Header{}}
+			start := time.Now()
+			c.run(s, w)
+			ws := w.got()
+			if len(ws) == 0 {
+				t.Fatal("no keepalive")
+			}
+			if d := ws[0].at.Sub(start); d > ka/2 {
+				t.Fatalf("first keepalive %v after the start, %v after the client's last byte (keepalive %v)", d, ws[0].at.Sub(ago), ka)
+			}
+		})
+	}
+}
+
+// COMET_KEEPALIVE longer than the idle timeout, and 0, while upstream sends
+// only what the translator drops.
+func TestKeepaliveSettings(t *testing.T) {
+	t.Parallel()
+	busy := append(reasoning(100), chatEv(`"content":"Done."`), chatEnd)
+	cases := []struct {
+		name      string
+		ka, idle  time.Duration
+		rep       reply
+		wantPings bool
+		last      string // in the last event
+	}{
+		{"keepalive longer than the idle timeout", 90 * time.Millisecond, 45 * time.Millisecond,
+			drip(kaGap, busy...), true, `"finishReason":"STOP"`},
+		{"keepalive longer than the idle timeout, upstream silent", 90 * time.Millisecond, 45 * time.Millisecond,
+			func() reply { r := drip(0, chatEv(`"content":"Hi"`)); r.hold = make(chan struct{}); return r }(), false, "DEADLINE_EXCEEDED"},
+		{"keepalive off", 0, kaIdle, drip(kaGap, busy...), false, `"finishReason":"STOP"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			h := kaHarness(t, func(cf *Config) { cf.Keepalive, cf.IdleTimeout = c.ka, c.idle })
+			h.f.push("gho_aaa", c.rep)
+			r := timedGemini(t, h, gemStreamPath(true), `{"contents":[{"parts":[{"text":"x"}]}]}`)
+			_, pings := gemAnswer(t, r.out, true)
+			frames := strings.Split(strings.TrimSuffix(r.out, "\n\n"), "\n\n")
+			if (pings > 0) != c.wantPings || !strings.Contains(frames[len(frames)-1], c.last) {
+				t.Fatalf("%d keepalives in %v: %q", pings, r.elapsed, r.out)
+			}
+			if c.wantPings && r.maxGap >= 3*c.ka {
+				t.Fatalf("the client waited %v for a byte (keepalive %v)", r.maxGap, c.ka)
+			}
+		})
+	}
+}

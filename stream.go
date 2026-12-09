@@ -97,19 +97,39 @@ func (st *streamState) writeChunk(p []byte, flush, last bool) error {
 }
 
 func (st *streamState) writeLocked(p []byte, flush bool) error {
-	now := time.Now()
-	_ = st.rc.SetWriteDeadline(now.Add(writeTimeout))
+	_ = st.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	n, err := st.w.Write(p)
 	st.written += int64(n)
-	if n > 0 {
-		st.boundary = bytes.HasSuffix(p[:n], []byte("\n\n"))
-		st.tail.add(p[:n])
-		st.lastWrite = now
-	}
 	if err == nil && flush {
 		err = st.rc.Flush()
 	}
+	if n > 0 {
+		st.boundary = bytes.HasSuffix(p[:n], []byte("\n\n"))
+		st.tail.add(p[:n])
+		// stamped once the bytes are out: a write that blocked (a slow
+		// client) is not silence, and no keepalive follows it at once
+		st.lastWrite = time.Now()
+	}
 	return err
+}
+
+// sinceLastWrite is how long the client has had nothing, as relay or
+// withPings start. Before relay's first round the last bytes were the
+// response headers, sent just before, unless early commit sent its own long
+// before: those were swallowed, and the client last got that writer's
+// keepalive (earlycommit.go).
+func (st *streamState) sinceLastWrite() time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.lastWrite.IsZero() {
+		st.lastWrite = time.Now()
+		if cw, ok := st.w.(*commitWriter); ok {
+			if t := cw.sentAt(); !t.IsZero() {
+				st.lastWrite = t
+			}
+		}
+	}
+	return time.Since(st.lastWrite)
 }
 
 // copyResponseHeaders copies whitelisted upstream response headers.
@@ -140,17 +160,20 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 	defer copyBufs.Put(bp)
 	buf := *bp
 	st.lastData.Store(time.Now().UnixNano())
-	st.mu.Lock()
-	if st.lastWrite.IsZero() {
-		st.lastWrite = time.Now() // the response headers, sent just before
-	}
-	st.mu.Unlock()
+	since := st.sinceLastWrite()
 	if sse || s.cfg.IdleTimeout > 0 {
 		period := s.cfg.Keepalive
 		if !sse || period <= 0 || (s.cfg.IdleTimeout > 0 && s.cfg.IdleTimeout < period) {
 			period = s.cfg.IdleTimeout
 		}
 		if period > 0 {
+			first := period
+			if sse && s.cfg.Keepalive > 0 {
+				// due a keepalive period after the client's last byte, which
+				// may be well before relay began (an earlier search round,
+				// early commit)
+				first = min(first, max(s.cfg.Keepalive-since, 0))
+			}
 			// done (guarded by st.mu) ends the timer for good: Stop does not
 			// wait for a callback already running, and a callback must never
 			// write or re-arm after relay returned (the handler may be gone).
@@ -161,7 +184,7 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 				st.mu.Unlock()
 			}()
 			var tp atomic.Pointer[time.Timer]
-			tp.Store(time.AfterFunc(period, func() {
+			tp.Store(time.AfterFunc(first, func() {
 				quiet := time.Duration(time.Now().UnixNano() - st.lastData.Load())
 				st.mu.Lock()
 				defer st.mu.Unlock()
@@ -196,7 +219,8 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			defer tp.Load().Stop()
 		}
 	}
-	end, _ := pin.(filterEnd)
+	ender, _ := pin.(filterEnd)
+	ended := false
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
@@ -205,14 +229,12 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			if pin != nil {
 				chunk = pin.feed(chunk)
 			}
-			last := end != nil && end.ended()
+			last := !ended && ender != nil && ender.ended()
 			if len(chunk) > 0 || last {
 				if err := st.writeChunk(chunk, sse, last); err != nil {
 					return err
 				}
-				if last {
-					end = nil
-				}
+				ended = ended || last
 			}
 		}
 		if rerr != nil {
@@ -226,7 +248,9 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			}
 			if pin != nil {
 				if rest := pin.flush(err); len(rest) > 0 {
-					_ = st.write(rest, sse)
+					// the stream's last bytes (gemStream: the closing chunk
+					// or an error), unless a web search round follows
+					_ = st.writeChunk(rest, sse, ender == nil || ender.ended())
 				}
 			}
 			return err
