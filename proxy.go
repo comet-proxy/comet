@@ -247,8 +247,10 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		w = cw
 		defer cw.finish()
 	}
-	// no model (images only: the other endpoints refuse that) is Copilot's to judge
-	if _, known := ri.acct.cat.lookup(ri.upModel); ri.upModel != "" && ri.acct.cat.loaded() && !known {
+	// an image request without a model is Copilot's to judge; on the other
+	// endpoints an empty name (e.g. "[1m]" normalised) is not in the catalog
+	noModel := ri.ep == epImages && ri.upModel == ""
+	if _, known := ri.acct.cat.lookup(ri.upModel); !noModel && ri.acct.cat.loaded() && !known {
 		le.status = 404
 		s.writeModelNotFound(w, ri.ep, ri.upModel)
 		return

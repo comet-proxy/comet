@@ -78,18 +78,6 @@
 
 理由：不透明地翻译会让客户端拿到形状正确但语义有损的结果；明确的 400 让用户改一行配置就能走原生路径。
 
-### 2.6 图片端点（`imagesapi.go`，2026-12-09 加入）
-
-实测：Copilot 目录里的 gpt-image 模型 `supported_endpoints` 为 `["/v1/images/generations","/v1/images/edits"]`；`POST {api}/v1/images/generations` 收 OpenAI 的请求体，回 OpenAI 的 JSON（`data[].b64_json` 约 1 MB，`usage`，另有 `copilot_usage`）；`"stream":true` 回 400，错误体是 JSON 但 `Content-Type: text/plain`。
-
-- 与其他 POST 端点一样经过 `admit`、并发名额、`readBody`（`COMET_MAX_BODY` 与请求体预算），超限 413。不做标记扫描、附件转换、图片缩放、上下文预检、模型映射。
-- 只读 `model`：generations（以及 JSON 形式的 edits）用 `scanTop`；multipart 的 edits 用 `mime/multipart` 在已读入内存的字节上找 `model` 字段，文件部分只跳过不复制。请求体原样发往上游，multipart 的 `Content-Type`（含 boundary）原样转发（`reqInfo.ctype`）。
-- 模型检查：目录里该模型的掩码不含所请求的图片端点时回 400（同 2.2）；目录里没有的模型 404（`writeModelNotFound`）；没有 `model` 时不拦，交给 Copilot。
-- `"stream":true` 照样转发。上游错误体是 JSON 而类型不是 `application/json` 时改标为 `application/json`（`jsonErrorType`，只用于图片端点），OpenAI SDK 才能解析。
-- 成功响应走普通的 `serveSuccess` 原样转发，不经 SSE 过滤。401 换 token 重发与其他端点相同；multipart 请求体不进 4xx 采样（`COMET_CAPTURE_DIR`），因为采样文件是 JSON。
-- 统计标签 `images`，访问日志的 `ep` 为 `images_generations` 或 `images_edits`。用量只从响应末尾读（`readTail`），`data` 在 `usage` 之后时读不到。
-- `/v1/images/variations` Copilot 没有，回 404 `not served by Copilot`。
-
 ### 2.3 翻译层
 
 只有一处：Gemini 兼容层，见第 13 节。chat 到 responses 的桥已取消。
@@ -114,6 +102,20 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 - Anthropic 端点：`{"type":"error","error":{"type":"...","message":"..."}}`
 
 上游返回的错误体原样转发，不改写。
+
+
+### 2.6 图片端点（`imagesapi.go`，2026-12-09 加入）
+
+实测：Copilot 目录里的 gpt-image 模型 `supported_endpoints` 为 `["/v1/images/generations","/v1/images/edits"]`；`POST {api}/v1/images/generations` 收 OpenAI 的请求体，回 OpenAI 的 JSON（`data[].b64_json` 约 1 MB，`usage`，另有 `copilot_usage`）；`"stream":true` 回 400，错误体是 JSON 但 `Content-Type: text/plain`。
+
+- 与其他 POST 端点一样经过 `admit`、并发名额、`readBody`（`COMET_MAX_BODY` 与请求体预算），超限 413。不做标记扫描、附件转换、图片缩放、上下文预检、模型映射。
+- 只读 `model`：generations（以及 JSON 形式的 edits）用 `scanTop`；multipart 的 edits 由 `multipartModel` 在已读入内存的字节上手工找分隔符 `\r\n--boundary`，从上一部分的结尾接着找，合计一遍，除 `model` 的值以外不复制；最多看 64 个部分，每个部分的头最多 8 KiB，`model` 的值最多 256 字节，超出或读不懂时返回空，交给 Copilot（原先用 `mime/multipart`，16 MB 的小部分请求体要 0.9 s CPU 和 455 MB 分配，不计入请求体预算）。请求体原样发往上游，multipart 的 `Content-Type`（含 boundary）原样转发（`reqInfo.ctype`）。
+- 模型检查：目录里该模型的掩码不含所请求的图片端点时回 400（同 2.2）；目录里没有的模型 404（`writeModelNotFound`）；没有 `model` 时不拦，交给 Copilot。
+- `"stream":true` 照样转发。上游错误体是 JSON 而类型不是 `application/json` 时改标为 `application/json`（`jsonErrorType`，只用于图片端点），OpenAI SDK 才能解析。
+- 成功响应走普通的 `serveSuccess` 原样转发，不经 SSE 过滤。401 换 token 重发与其他端点相同；multipart 请求体不进 4xx 采样（`COMET_CAPTURE_DIR`），因为采样文件是 JSON。
+- 统计标签 `images`，访问日志的 `ep` 为 `images_generations` 或 `images_edits`。用量只从响应末尾读（`readTail`），`data` 在 `usage` 之后时读不到。
+- `/v1/images/variations` Copilot 没有，回 404 `not served by Copilot`。
+- 客户端发了 `"stream":true`（JSON 请求体）时访问日志记 `stream=1`。
 
 ---
 
@@ -646,7 +648,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 `hot` 还有两条额外的规则，都是针对下面说的那次返工：
 
-- `hot` 的调用不能写在循环里（按标记循环就是每个标记一遍）。例外记在 `hotScanLoops` 里并写明理由，目前只有 `extractDataURLImages`（从上一次命中的位置接着找，合计一遍）。
+- `hot` 的调用不能写在循环里（按标记循环就是每个标记一遍）。例外记在 `hotScanLoops` 里并写明理由，目前有 `extractDataURLImages`（从上一次命中的位置接着找，合计一遍）和 `multipartModel`（同理，见 2.6）。
 - `hot` 的 `bytes.Contains` / `Index` / `LastIndex` / `Count` 不能找以 `"` 开头的标记，报错里指向 `scanMarks`。能认出的写法：就地的字面量、用这种字面量（或其列表）声明的包级变量与常量、对这种列表 `range` 出来或由它们赋值的局部变量。运行时拼出来的标记认不出，属于下面说的盲区。
 
 当前的 `hot` 预算：
@@ -656,6 +658,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `body.go:initiator` | 1 | 仅 messages，只看最后一条消息的内容（`"tool_result"`，同样走 `scanMarks`） |
 | `images.go:server.fitImages` | 1 | 仅 Gemini 入口：翻译后的请求体一遍 |
 | `gemini_req.go:extractDataURLImages` | 2 | Gemini 请求里每个工具结果的文本一遍，命中后再扫 |
+| `imagesapi.go:multipartModel` | 2 | 仅 multipart 的图片请求：前导部分一次，之后各分隔符从上一部分的结尾接着找，合计一遍，最多 64 个部分（见 2.6；也记在 `hotScanLoops` 里） |
 
 加守卫时（同一天稍早）这张表是 `hasImage` 4、`mayHaveUnsupportedParts` 1（循环 5 个标记）、`mayHaveAttachments` 1（循环 4 个标记）、`initiator` 1、`extractDataURLImages` 2：一个不带图片的 chat 请求除了 `scanTop` 那一遍之外还有 11 遍全文查找。后来降到 1 遍（`body.go:reqInfo.markers` 的标记扫描，开着附件转换器时内部再加一遍）；2026-12-09 起标记扫描并进 `scanTop` 那一遍（见下），只剩开着附件转换器时 chat 与 messages 的附件那一遍（`topmarks.go:scanTopMarks` 1）。`reqInfo.markers` 从此只在请求体换掉、标记作废之后才会扫，代理里没有这样的调用，改记为 `gated`。同日稍后附件那一遍也只在请求体有文件块标记时才走（`mkFile`，见下），改记为 `gated`，表里不再有它。要多找一个标记，加进 `scanMarks`（`marksAt`）并在 `reqInfo.want` 里要它，不增加遍数。
 

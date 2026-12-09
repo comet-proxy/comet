@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,18 +106,23 @@ func catTableLen() int {
 func endpointMask(eps []string) uint8 {
 	var m uint8
 	for _, e := range eps {
+		// one spelling per endpoint: no "ws:" (Responses over WebSocket), no "/v1"
+		e = strings.TrimPrefix(e, "ws:")
+		if strings.HasPrefix(e, "/v1/") {
+			e = e[3:]
+		}
 		switch e {
-		case "/chat/completions", "/v1/chat/completions":
+		case "/chat/completions":
 			m |= bitChat
-		case "/responses", "ws:/responses", "/v1/responses":
+		case "/responses":
 			m |= bitResponses
-		case "/v1/messages", "/messages":
+		case "/messages":
 			m |= bitMessages
-		case "/v1/images/generations", "/images/generations":
+		case "/images/generations":
 			m |= bitImageGen
-		case "/v1/images/edits", "/images/edits":
+		case "/images/edits":
 			m |= bitImageEdit
-		case "/embeddings", "/v1/embeddings":
+		case "/embeddings":
 			m |= bitEmbeddings
 		default:
 			m |= bitOther

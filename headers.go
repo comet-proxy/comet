@@ -68,8 +68,6 @@ func (e endpoint) bit() uint8 {
 		return bitResponses
 	case epMessages:
 		return bitMessages
-	case epImages:
-		return bitImageGen | bitImageEdit // handleImages checks the path's own bit
 	}
 	return 0
 }

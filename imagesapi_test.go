@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // imgModels is testModels plus an image model and a model served only on
@@ -363,6 +364,8 @@ func TestEndpointMaskKnowsEveryRow(t *testing.T) {
 		{[]string{"/v1/decisions", "/v1/systemone"}, bitOther},
 		{[]string{"/embeddings"}, bitEmbeddings},
 		{[]string{"/chat/completions", "/v1/whatever"}, bitChat | bitOther},
+		{[]string{"/v1/chat/completions", "ws:/v1/responses", "/messages"}, bitChat | bitResponses | bitMessages},
+		{[]string{"images/generations"}, bitOther},
 	} {
 		if got := endpointMask(c.eps); got != c.want {
 			t.Errorf("endpointMask(%q) = %08b, want %08b", c.eps, got, c.want)
@@ -427,5 +430,115 @@ func TestJSONErrorType(t *testing.T) {
 		if got := f.header.Get("Content-Type"); got != c.want {
 			t.Errorf("%q %q: got %q, want %q", c.ct, c.body, got, c.want)
 		}
+	}
+}
+
+func TestMultipartModelBounded(t *testing.T) { // not parallel: AllocsPerRun
+	const boundary = "XyZ"
+	// 16 MB of tiny parts, the model last: past mpMaxParts, so not found
+	var b bytes.Buffer
+	for b.Len() < 16<<20 {
+		b.WriteString("--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n")
+	}
+	b.WriteString("--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-t\r\n--XyZ--\r\n")
+	tiny := b.Bytes()
+	// a 16 MB header line
+	huge := []byte("--XyZ\r\nContent-Disposition: form-data; name=\"model\"; x=\"" + strings.Repeat("a", 16<<20) + "\"\r\n\r\ngpt-image-t\r\n--XyZ--\r\n")
+	for name, body := range map[string][]byte{"tiny parts": tiny, "huge header": huge} {
+		var got string
+		start := time.Now()
+		allocs := testing.AllocsPerRun(3, func() { got = multipartModel(body, boundary) })
+		if got != "" {
+			t.Errorf("%s: model %q, want none", name, got)
+		}
+		if allocs > 8 {
+			t.Errorf("%s: %v allocs", name, allocs)
+		}
+		if d := time.Since(start); d > 2*time.Second { // 4 runs; microseconds when bounded
+			t.Errorf("%s: %v", name, d)
+		}
+	}
+	// a long model value is not read
+	long := []byte("--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + strings.Repeat("m", 1000) + "\r\n--XyZ--\r\n")
+	if got := multipartModel(long, boundary); got != "" {
+		t.Errorf("long model: %q", got)
+	}
+}
+
+func TestMultipartModelPlaces(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"first":          "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm1\r\n--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--B--\r\n",
+		"after file":     "--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNG--B\r\n\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm1\r\n--B--\r\n",
+		"preamble":       "hello\r\n--B\r\ncontent-disposition: form-data; name=model\r\n\r\nm1\r\n--B--",
+		"no-header part": "--B\r\n\r\nxx\r\n--B  \r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm1\r\n--B--",
+	} {
+		if got := multipartModel([]byte(body), "B"); got != "m1" {
+			t.Errorf("%s: model %q", name, got)
+		}
+	}
+	for name, body := range map[string]string{
+		"model as file": "--B\r\nContent-Disposition: form-data; name=\"model\"; filename=\"m\"\r\n\r\nm1\r\n--B--",
+		"no model":      "--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nm1\r\n--B--",
+		"unterminated":  "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm1",
+	} {
+		if got := multipartModel([]byte(body), "B"); got != "" {
+			t.Errorf("%s: model %q", name, got)
+		}
+	}
+}
+
+func TestEmptyModelStillNotFound(t *testing.T) {
+	h := newImgHarness(t, nil)
+	for _, c := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"[1m]","messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/messages", `{"model":"[1m]","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		resp, out := h.do(t, c.path, c.body, nil)
+		if resp.StatusCode != 404 {
+			t.Errorf("%s: status %d: %s", c.path, resp.StatusCode, out)
+		}
+	}
+	if n := len(h.f.requests("")); n != 0 {
+		t.Fatalf("%d requests went upstream", n)
+	}
+}
+
+func TestImagesEditsJSONAndMultipartGenerations(t *testing.T) {
+	h := newImgHarness(t, nil)
+	// an edit as JSON (OpenAI's newer form): model checked, sent as JSON
+	body := `{"model":"gpt-image-t","prompt":"blue","images":[{"image_url":"data:image/png;base64,AAAA"}]}`
+	resp, out := h.do(t, "/v1/images/edits", body, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("json edit: status %d: %s", resp.StatusCode, out)
+	}
+	r := h.f.requests("/v1/images/edits")
+	if len(r) != 1 || string(r[0].body) != body || r[0].header.Get("Content-Type") != "application/json" {
+		t.Fatalf("json edit not forwarded as is: %v", r)
+	}
+	if resp, out := h.do(t, "/v1/images/edits", `{"model":"gen-only","prompt":"x"}`, nil); resp.StatusCode != 400 || !strings.Contains(out, "only served via /v1/images/generations") {
+		t.Errorf("json edit, gen-only model: status %d: %s", resp.StatusCode, out)
+	}
+	// multipart sent to generations: forwarded with its type, model checked
+	ct, mp := multipartEdit(t, "gpt-image-t", 1000)
+	if resp, out := h.doRaw(t, "/v1/images/generations", ct, mp); resp.StatusCode != 200 {
+		t.Fatalf("multipart generations: status %d: %s", resp.StatusCode, out)
+	}
+	r = h.f.requests("/v1/images/generations")
+	if len(r) != 1 || !bytes.Equal(r[0].body, mp) || r[0].header.Get("Content-Type") != ct {
+		t.Fatalf("multipart generations not forwarded as is")
+	}
+	ct, mp = multipartEdit(t, "chat-m", 1000)
+	if resp, out := h.doRaw(t, "/v1/images/generations", ct, mp); resp.StatusCode != 400 || !strings.Contains(string(out), "only served via /v1/chat/completions") {
+		t.Errorf("multipart generations, chat model: status %d: %s", resp.StatusCode, out)
+	}
+}
+
+func TestImagesStreamLogged(t *testing.T) {
+	h := newImgHarness(t, nil)
+	h.f.push("gho_aaa", reply{status: 400, header: map[string]string{"Content-Type": "text/plain"}, body: `{"error":{"message":"no"}}`})
+	h.do(t, "/v1/images/generations", `{"model":"gpt-image-t","prompt":"x","stream":true}`, nil)
+	if logs := h.logs.String(); !strings.Contains(logs, "ep=images_generations") || !strings.Contains(logs, "stream=1") {
+		t.Fatalf("access log: %s", logs)
 	}
 }
