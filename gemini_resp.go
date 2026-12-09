@@ -889,6 +889,10 @@ func quoteInterior(b []byte) []byte {
 	return append(out, '"')
 }
 
+// ended: the closing chunk or an error event is out (filterEnd). A search
+// round's end (gsRound) is not: the next round follows.
+func (t *gemStream) ended() bool { return t.state == gsDone }
+
 func (t *gemStream) close() {
 	if t.array {
 		if t.events == 0 {
