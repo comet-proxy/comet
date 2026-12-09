@@ -161,20 +161,14 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		// longer than what it replaces (the model rename of every Claude Code
 		// request) is padded with spaces; one that grows the body (the
 		// prompt_cache_key member) uses the headroom readBody left in front
-		// of it. Same buffer either way. Otherwise copy. Either way the
-		// handler is the sole holder of the body (no reader exists yet).
-		if !bb.editInPlace(edits) {
-			dst := getBuf(len(bb.b) + 256)
-			out := applyEdits(bb.b, edits, dst)
-			if cap(out) != cap(dst) {
-				putBuf(dst)
-			}
-			// Nothing below uses spans of the old bytes: ri.modelSpan and
-			// ri.edits are done with, the edits' rep are copies, marksInEdits
-			// works on out. The old buffer goes back at once and the
-			// reservation follows len(out).
-			bb.replace(out)
-		}
+		// of it. Where the spaces would be too many (stripChatParts dropping
+		// a large part) the body is compacted in the same buffer instead;
+		// only growth beyond the headroom is copied. The handler is the sole
+		// holder of the body: no reader exists yet. Nothing below uses spans
+		// of the old bytes: ri.modelSpan and ri.edits are done with, the
+		// edits' rep are copies, and apply leaves the edits describing the
+		// new body for marksInEdits.
+		bb.apply(edits, true)
 		ri.marked = false
 		switch {
 		case !fit:
