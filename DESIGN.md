@@ -969,6 +969,8 @@ comet/
   .github/workflows/client-identity.yml  # 每天发布客户端身份到 client-identity 分支
   README.md
   README.zh-CN.md
+  CHANGELOG.md            # 各版本的变更，Keep a Changelog 格式
+  CHANGELOG.zh-CN.md
   DESIGN.md
   LICENSE
 ```
@@ -1036,6 +1038,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet 
 ```
 
 打成 `comet_<tag>_<os>_<arch>.tar.gz`，生成 `SHA256SUMS`，用 `gh release create` 上传。
+
+打标签之前，先在 `CHANGELOG.md` 和 `CHANGELOG.zh-CN.md` 里把 `[Unreleased]` 的内容移进这个版本的小节（带日期），并更新文末的比较链接。
 
 ### 9.6 Dockerfile
 
