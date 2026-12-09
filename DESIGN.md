@@ -494,6 +494,8 @@ type streamState struct {
    | 512 KiB 请求体，HTTP/2，修复前 | 1.2 MiB（整块 1 MiB 的池缓冲） | 6 MiB |
    | 修复后，以上各种 | 0.09–0.19 MiB | 0 |
 
+   例外是有意的：开着 `COMET_WEB_SEARCH` 时，带搜索工具的 Gemini 请求在每一轮的流期间都留着它的请求体，因为下一轮的请求体要从这些字节拼出来（`nextRoundBody`，14.3）。
+
    重发要求字节在可能重发的整段时间里都在。Transport 只在 `Do` 返回之前用 `GetBody` 要新的 reader（HTTP/2 收到 GOAWAY 或 REFUSED_STREAM、复用的连接已经断了、307/308）；同账号重试（重换 token、剥离 reasoning、清洗图片，4.4）也都在 `Do` 返回之后、处理函数放掉引用之前。所以某个 reader 读完放掉自己的引用时，处理函数的引用还在，重放拿到的是同样的字节。`reader()` 在计数已经归零时返回错误而不是把它加回 1，最后一个引用没了就再也拿不到 reader。Transport 可能在另一个 goroutine 里关掉正在读的 reader（HTTP/2 会），读和关用一把锁串起来；关掉之后再读返回错误，不会读到已经还给池的缓冲。
 
    被丢下的重放：HTTP/2 Transport 从 `GetBody` 拿到 reader 之后，如果没有连接可用（GOAWAY 让唯一的连接作废，net/http 会再要一个 reader 去拨新连接），或者在退避等待时请求的 context 结束，就把这个 reader 扔掉，既不读也不 `Close`。以前它的引用永远不放，那份请求体的额度从此丢掉，每次 GOAWAY 撞上在途请求都会漏一份。现在一次尝试交出去的 reader 都记在 `sends` 里，`Do` 返回后，除了被应答的那个请求的 reader（最后交出去的那个，Transport 可能还在发它），其余全部关掉；`Do` 出错时全部关掉。
@@ -954,7 +956,7 @@ comet/
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404；淘汰先挑未验证的账号，有空闲的未验证账号时不动已验证的（`clients_evict_test.go`） |
 | 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等，用不带请求体的 GET 测，因为 net/http 要等请求体读完才察觉客户端断开（`firstcheck_test.go`）。第一次检查因 5xx、断连、超时失败后，30 秒内大量未验证 token 的请求：同时到达 GitHub 的不超过 4 个，其余等待后回 503（各协议形状、日志、计数），不用凭据的请求不问 GitHub，已验证的 token 始终照常；同一 token 的并发请求一次只问一次 GitHub；`/copilot_internal/user` 对同一新 token 的并发调用一次只有一个到达 GitHub，200 之后不再占名额、淘汰时与已验证的一组，401 照旧拒绝并退避；经它验证、后来被换 token 拒绝的账号降级；拉成功过目录、后来在处理函数里换 token 被拒的账号立即降级（`firstcheck_gaps_test.go`）。被拒的账号遇到 GitHub 502 的后台刷新仍是被拒、未验证，GitHub 重新接受后才恢复（`firstcheck_demote_test.go`）。`credential` 在名额全满时对未验证账号回 `errCheckBusy` 而不问 GitHub，后台刷新与已验证账号不占名额，名额在 GitHub 回答后归还；`noteVerdict` 的状态转换（`firstcheck_cred_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
-| 请求体生命周期 | 上游走 HTTP/2 时，12 条打开着、还在回答的流不占预算，每条流占的堆不超过 512 KiB（HTTP/1.1 同样）；GOAWAY 后 Transport 用 `GetBody` 的重放、重换 token 后的重发与原请求逐字节相同，剥离 reasoning、清洗图片的重发是改过的字节，应答期间预算都为 0；正常结束、客户端中途断开、上游中途重置、上游报错之后预算归零；被丢下的重放不占预算；reader 读完即放、`Close` 幂等、与读并发时不读已归还的缓冲（`h2body_test.go`、`bodyreader_test.go`） |
+| 请求体生命周期 | 上游走 HTTP/2 时，12 条打开着、还在回答的流不占预算，每条流占的堆不超过 512 KiB（HTTP/1.1 同样）；GOAWAY 后 Transport 用 `GetBody` 的重放、重换 token 后的重发与原请求逐字节相同，剥离 reasoning、清洗图片的重发是改过的字节，应答期间预算都为 0；上游先回 2xx、请求体还卡在流控上时，被应答的那个 reader 留着字节和额度，上游后来收到的字节与原请求相同；正常结束、客户端中途断开、上游中途重置、上游报错之后预算归零；被丢下的重放不占预算；reader 读完即放、`Close` 幂等、与读并发时不读已归还的缓冲（`h2body_test.go`、`bodyreader_test.go`） |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
 | 泄漏检查 | 测试期间捕获全部日志输出与 `/stats`，断言不含任何测试 token 的子串 |

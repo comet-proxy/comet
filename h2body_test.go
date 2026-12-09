@@ -24,15 +24,32 @@ import (
 	"time"
 )
 
-// newH2Harness wires comet to the fake served over TLS with HTTP/2. wrap, if
-// set, wraps the fake's TCP listener (before TLS).
-func newH2Harness(t *testing.T, mod func(*Config), wrap func(net.Listener) net.Listener) *harness {
+// h2Opts adjusts the fake's HTTP/2 server.
+type h2Opts struct {
+	wrap func(net.Listener) net.Listener // wraps its TCP listener (before TLS)
+	conf *http.HTTP2Config               // its HTTP/2 settings
+	gen  http.HandlerFunc                // answers /chat/completions in place of the script
+}
+
+// newH2Harness wires comet to the fake served over TLS with HTTP/2.
+func newH2Harness(t *testing.T, mod func(*Config), o h2Opts) *harness {
 	t.Helper()
 	f := initFake(t)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(f.handle))
+	handle := f.handle
+	if o.gen != nil {
+		handle = func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/chat/completions" {
+				o.gen(w, r)
+				return
+			}
+			f.handle(w, r)
+		}
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(handle))
 	srv.EnableHTTP2 = true
-	if wrap != nil {
-		srv.Listener = wrap(srv.Listener)
+	srv.Config.HTTP2 = o.conf
+	if o.wrap != nil {
+		srv.Listener = o.wrap(srv.Listener)
 	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
@@ -128,7 +145,7 @@ var (
 // buffer) and its reservation until its answer ended: 12 streams of 3 MiB
 // held 36 MiB of budget and 3.2 to 3.6 MiB of heap each. Over HTTP/1.1 the
 // budget came back, but deferred closures kept the body's bytes reachable:
-// 3.5 MiB each.
+// 3.1 MiB each. The heap is not measured under -race or -short.
 func TestOpenStreamsHoldNoBody(t *testing.T) {
 	const n = 12
 	for _, c := range []struct {
@@ -145,7 +162,7 @@ func TestOpenStreamsHoldNoBody(t *testing.T) {
 		t.Run(fmt.Sprintf("HTTP/%d %s %dKiB", c.proto, c.e.name, c.size>>10), func(t *testing.T) {
 			var h *harness
 			if c.proto == 2 {
-				h = newH2Harness(t, nil, nil)
+				h = newH2Harness(t, nil, h2Opts{})
 			} else {
 				h = newHarness(t, []string{"gho_aaa"}, nil)
 			}
@@ -164,8 +181,9 @@ func TestOpenStreamsHoldNoBody(t *testing.T) {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			waitBudgetZero(t, h.s.bud)
+			measure := !raceEnabled && !testing.Short()
 			var before uint64
-			if !raceEnabled {
+			if measure {
 				before = heapInUse()
 			}
 
@@ -197,7 +215,7 @@ func TestOpenStreamsHoldNoBody(t *testing.T) {
 			}
 			inUse := budgetAfter(h.s.bud, 0, 2*time.Second)
 			var per int64
-			if !raceEnabled {
+			if measure {
 				per = (int64(heapInUse()) - int64(before)) / n
 			}
 			release()
@@ -213,8 +231,8 @@ func TestOpenStreamsHoldNoBody(t *testing.T) {
 				}
 			}
 			heap := fmt.Sprintf("%.2f MiB", float64(per)/(1<<20))
-			if raceEnabled {
-				heap = "not measured under -race"
+			if !measure {
+				heap = "not measured"
 			}
 			t.Logf("%d streams of %d KiB open: body budget in use %d, retained per stream %s", n, c.size>>10, inUse, heap)
 			if inUse != 0 {
@@ -387,7 +405,7 @@ func TestH2ResendKeepsBody(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			gl := &goAwayListener{got: make(chan []byte, 1)}
-			h := newH2Harness(t, nil, func(l net.Listener) net.Listener { gl.Listener = l; return gl })
+			h := newH2Harness(t, nil, h2Opts{wrap: func(l net.Listener) net.Listener { gl.Listener = l; return gl }})
 			gl.certs = h.f.srv.TLS.Certificates
 			client := newTestClient(t)
 			ctx := context.Background()
@@ -482,7 +500,7 @@ func TestH2BudgetBalanced(t *testing.T) {
 		}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			h := newH2Harness(t, nil, nil)
+			h := newH2Harness(t, nil, h2Opts{})
 			client := newTestClient(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -510,7 +528,7 @@ func TestH2BudgetBalanced(t *testing.T) {
 		})
 	}
 	t.Run("upstream error", func(t *testing.T) {
-		h := newH2Harness(t, nil, nil)
+		h := newH2Harness(t, nil, h2Opts{})
 		h.f.push("gho_aaa", reply{status: 500, body: `{"error":{"message":"boom"}}`})
 		resp, out := h.do(t, "/v1/chat/completions", h2Chat.body(pad), nil)
 		if resp.StatusCode != 500 {
@@ -518,6 +536,69 @@ func TestH2BudgetBalanced(t *testing.T) {
 		}
 		waitBudgetZero(t, h.s.bud)
 	})
+}
+
+// A 2xx can arrive while the request body is still being sent: HTTP/2 goes
+// on sending after a 2xx. The handler lets go of the body at the 2xx, so
+// the answered request's reader is then its only holder: it keeps the
+// bytes and their charge until the transport has taken the last byte, and
+// sends.done must leave it open. Here the upstream answers before it reads
+// anything, and its 64 KiB windows stall the body until the test lets it
+// read.
+func TestH2AnswerBeforeBodySent(t *testing.T) {
+	read := make(chan struct{})
+	var once sync.Once
+	letRead := func() { once.Do(func() { close(read) }) }
+	defer letRead()
+	got := make(chan []byte, 1)
+	gen := func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			http.Error(w, "want HTTP/2", 505)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		io.WriteString(w, h2Delta)
+		w.(http.Flusher).Flush()
+		select {
+		case <-read:
+		case <-r.Context().Done():
+			got <- nil
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		got <- b
+		io.WriteString(w, h2End)
+	}
+	h := newH2Harness(t, nil, h2Opts{
+		conf: &http.HTTP2Config{MaxReceiveBufferPerStream: 64 << 10, MaxReceiveBufferPerConnection: 64 << 10},
+		gen:  gen,
+	})
+	body := h2Chat.body(strings.Repeat("s", 700<<10)) // a pooled buffer (the 1 MiB tier)
+	resp, err := openStream(context.Background(), newTestClient(t), h.srv.URL+h2Chat.path, h2Chat.hdr, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	// answered, body not yet sent: the reader holds it, and it is charged
+	if n := budgetAfter(h.s.bud, int64(len(body)), time.Second); n != int64(len(body)) {
+		t.Errorf("answer streaming, body still being sent: %d bytes of body budget in use, want %d", n, len(body))
+	}
+	scribble() // a buffer back in the pool too early is overwritten now
+	letRead()
+	var up []byte
+	select {
+	case up = <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream never got the body")
+	}
+	if !bytes.Equal(up, []byte(body)) {
+		t.Errorf("upstream got %d bytes, want %d (identical: %v)", len(up), len(body), len(up) == len(body))
+	}
+	if rest, _ := io.ReadAll(resp.Body); !bytes.Contains(rest, []byte("[DONE]")) {
+		t.Errorf("answer did not finish: %.300q", rest)
+	}
+	waitBudgetZero(t, h.s.bud)
 }
 
 // A reader the transport takes through GetBody and then drops without
