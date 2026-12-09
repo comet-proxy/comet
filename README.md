@@ -258,8 +258,9 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 
 Maintainers: the `client-identity` workflow (`.github/workflows/client-identity.yml`)
 needs the repository secret `COPILOT_SMOKE_TOKEN`, a GitHub token with Copilot
-access, for its smoke test, and it writes the `client-identity` branch: do not edit
-or protect that branch. See DESIGN.md 8.5 and 9.4.1.
+access, for its smoke test, and it writes the `client-identity` branch: do not
+protect that branch, and edit it only to roll an identity back. See DESIGN.md 8.5
+and 9.4.1.
 
 ## Acknowledgements
 
