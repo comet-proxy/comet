@@ -228,10 +228,7 @@ func TestAttachWordsFallback(t *testing.T) {
 
 func TestMarksRandom(t *testing.T) {
 	r := rand.New(rand.NewSource(20261208))
-	n := 60000
-	if testing.Short() || raceEnabled {
-		n = 6000
-	}
+	n := rounds(60000)
 	hits := map[markSet]int{}
 	for i := 0; i < n; i++ {
 		b := randomMarkBody(r, 1+r.Intn(30))
@@ -274,10 +271,7 @@ func TestMarksRealBodies(t *testing.T) {
 // the whole answer whenever the body had no marker before.
 func TestMarksInEdits(t *testing.T) {
 	r := rand.New(rand.NewSource(99))
-	n := 100000
-	if testing.Short() || raceEnabled {
-		n = 10000
-	}
+	n := rounds(100000)
 	clean, added := 0, 0
 	for i := 0; i < n; i++ {
 		b := randomMarkBody(r, 1+r.Intn(12))

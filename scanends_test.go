@@ -201,10 +201,7 @@ func randScanBody(r *rand.Rand) []byte {
 
 func TestScanEndsRandom(t *testing.T) {
 	r := rand.New(rand.NewSource(7))
-	n := 60000
-	if testing.Short() {
-		n = 5000
-	}
+	n := rounds(60000)
 	for i := 0; i < n; i++ {
 		if !checkScanEquiv(t, randScanBody(r)) {
 			return
@@ -221,7 +218,7 @@ func TestScanEndsRealBodies(t *testing.T) {
 		if !checkScanEquiv(t, c.body) {
 			return
 		}
-		for i := 0; i < 300; i++ {
+		for i := 0; i < rounds(300); i++ {
 			b := append([]byte(nil), c.body...)
 			p := r.Intn(len(b))
 			switch r.Intn(3) {

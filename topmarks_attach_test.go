@@ -123,10 +123,7 @@ func TestTopMarksAttachPlacement(t *testing.T) {
 
 func TestTopMarksAttachRandom(t *testing.T) {
 	r := rand.New(rand.NewSource(20261210))
-	n := 30000
-	if testing.Short() || raceEnabled {
-		n = 3000
-	}
+	n := rounds(30000)
 	ok, attach := 0, 0
 	for i := 0; i < n; i++ {
 		var b []byte

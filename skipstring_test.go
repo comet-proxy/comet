@@ -65,10 +65,7 @@ func TestSkipStringEdgeCases(t *testing.T) {
 func TestSkipStringRandom(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	const alpha = `""\\\aaaaaaaaaaaaaaa x` + "\x00\x80\xff"
-	n := 20000
-	if testing.Short() {
-		n = 2000
-	}
+	n := rounds(20000)
 	for i := 0; i < n; i++ {
 		b := make([]byte, r.Intn(120))
 		for j := range b {

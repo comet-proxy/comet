@@ -320,10 +320,7 @@ func (g eventGen) stream() string {
 func TestIDPinnerEquivRandom(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
 	g := eventGen{rng}
-	n := 20000
-	if testing.Short() {
-		n = 2000
-	}
+	n := rounds(20000)
 	for i := 0; i < n; i++ {
 		if !checkPinnerEquiv(t, rng, g.stream()) {
 			return

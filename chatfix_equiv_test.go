@@ -113,10 +113,7 @@ func (g eventGen) chatStream() string {
 func TestToolIndexerEquivRandom(t *testing.T) {
 	rng := rand.New(rand.NewSource(5))
 	g := eventGen{rng}
-	n := 10000
-	if testing.Short() {
-		n = 2000
-	}
+	n := rounds(10000)
 	for i := 0; i < n; i++ {
 		if !checkIndexerEquiv(t, rng, g.chatStream()) {
 			return

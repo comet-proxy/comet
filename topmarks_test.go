@@ -303,10 +303,7 @@ func randTopBody(r *rand.Rand) []byte {
 
 func TestTopMarksRandom(t *testing.T) {
 	r := rand.New(rand.NewSource(20261209))
-	n := 50000
-	if testing.Short() || raceEnabled {
-		n = 5000
-	}
+	n := rounds(50000)
 	ok, marked := 0, 0
 	for i := 0; i < n; i++ {
 		var b []byte
@@ -349,10 +346,7 @@ func TestTopMarksRandom(t *testing.T) {
 func TestTopMarksRealBodies(t *testing.T) {
 	r := rand.New(rand.NewSource(13))
 	const special = "[]{},\"\\: x1"
-	mut := 200
-	if testing.Short() || raceEnabled {
-		mut = 20
-	}
+	mut := rounds(200)
 	for _, c := range realBodies(24 << 10) {
 		if !checkTopMarks(t, c.body, wantsNoAttach, wantsAll, []string{"", "sess-1"}, true) {
 			return

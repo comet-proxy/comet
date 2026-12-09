@@ -291,7 +291,7 @@ func mutate(r *rand.Rand, s string) string {
 func TestFindImagesMatchesReference(t *testing.T) {
 	g := imgGen{rand.New(rand.NewSource(42))}
 	var bodies []string
-	for i := 0; i < 4000; i++ {
+	for i := 0; i < rounds(4000); i++ {
 		bodies = append(bodies, g.body())
 	}
 	for d := 55; d <= 70; d++ {
@@ -332,7 +332,7 @@ func TestFindImagesMatchesReference(t *testing.T) {
 		}
 	}
 	t.Logf("%d bodies, %d with images (%d of them damaged); one-pass walk on %d of %d undamaged", n, found, mutated, fast, len(bodies))
-	if found < 1000 || mutated < 1000 {
+	if found < rounds(1000) || mutated < rounds(1000) {
 		t.Fatal("too few bodies with images: the generator is off")
 	}
 	if fast < len(bodies)/2 {
