@@ -932,6 +932,7 @@ comet/
   stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
   bufpool.go              # 分级缓冲池、bodyBuf、预算
   gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
+  gemini_limits.go        # Gemini 请求翻译前的计数与上限，见 13.18
   *_test.go
   fakeupstream_test.go    # 假 GitHub 与假 Copilot
   h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
@@ -941,6 +942,8 @@ comet/
   firstcheck_demote_test.go # 首次检查（4.1）：被拒的 token 不因 GitHub 5xx 的刷新重新算作已验证
   firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
   bench_test.go
+  gemini_limits_test.go   # 13.18 的计数、上限、工作量与线性循环
+  gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
   markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
   topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
   topmarks_ref_test.go    # 标记扫描并入之前的 scanRequest，作参照
@@ -1334,11 +1337,13 @@ type gemResult struct {
 type gemError struct{ status int; msg string }
 
 func translateGemini(in, dst []byte, o gemOpts) (out []byte, res gemResult, err *gemError)
+func readGemini(in []byte) (gemBody, *gemError)                                 // 顶层与上限，见 13.18
+func (g *gemBody) translate(dst []byte, o gemOpts) ([]byte, gemResult, *gemError) // handleGemini 在 readGemini 之后调它
 ```
 
 **做法**：延续 comet 的风格，不做整体 `json.Unmarshal`。
 
-- 用 `scanTop` 一次拿到所有顶层键的片段。camelCase 与 snake_case 两种写法都认（`systemInstruction` 与 `system_instruction` 等），因为 Gemini 的 proto JSON 两种都收。
+- 用 `scanGeminiTop`（`scanTop` 在跳过 `contents` 时顺便计数，13.18）一次拿到所有顶层键的片段。camelCase 与 snake_case 两种写法都认（`systemInstruction` 与 `system_instruction` 等），因为 Gemini 的 proto JSON 两种都收。
 - 按固定顺序往 `dst` 追加输出：`model`、`messages`、`tools`、`tool_choice`、采样参数、`response_format`、`reasoning_effort`、`stream`、`stream_options`。输出字节是确定的，对上游提示词缓存友好。
 - `contents` 按元素和 part 的边界遍历。大字段不解码：
   - `text` 的 JSON 字符串字面量原样拷贝，它本身就是合法的 JSON 字符串。
@@ -1346,7 +1351,7 @@ func translateGemini(in, dst []byte, o gemOpts) (out []byte, res gemResult, err 
   - `thoughtSignature` 原样拷贝。
 - 只有小而结构化的部分才解码：`generationConfig`、`toolConfig`、`tools`（见 13.7）、`functionCall` 的 `name` 与 `id`。
 
-**`contents` 的单次下降**（2026-12-08）。每个 content 元素只读一遍：进入 parts、`functionCall`、`functionResponse` 及其 `response` 对象、`inlineData`，按 part 记下各键的片段（`partRec`），读完一个元素再翻译。所以「同名键取最后一个」「对象有语法错误时一个键都没有」「数组在坏元素之前的元素照常处理」都不变。正确性的依据：`contents` 已被顶层 `skipValue` 接受，其内部的容器若能解析，其结尾与 `skipValue` 给出的相同；唯一的例外是含 `{`、`[` 或 `"` 的裸记号（如 `t{`、`1"`），`skipValue` 在单独读它时当作标量，在跳过外层容器时却会计入其中的括号或引号。遇到这种记号时该元素改用原来的 `fields` / `forEachElem` / `eachMember` 重读（`readContentSkipping`，只有坏输入才会这样）。`fields`（按键取多个片段）建在 `jsonscan.go` 的 `fieldsOf` 上，一个对象只扫一遍。
+**`contents` 的单次下降**（2026-12-08）。每个 content 元素只读一遍：进入 parts、`functionCall`、`functionResponse` 及其 `response` 对象、`inlineData`，按 part 记下各键的片段（`partRec`），读完一个元素再翻译。所以「同名键取最后一个」「对象有语法错误时一个键都没有」「数组在坏元素之前的元素照常处理」都不变。正确性的依据：`contents` 已被顶层 `skipValue` 接受，其内部的容器若能解析，其结尾与 `skipValue` 给出的相同；唯一的例外是含 `{`、`[` 或 `"` 的裸记号（如 `t{`、`1"`），`skipValue` 在单独读它时当作标量，在跳过外层容器时却会计入其中的括号或引号。遇到这种记号时该元素改用原来的 `fields` / `forEachElem` / `eachMember` 重读（`readContentSkipping`，只有坏输入才会这样）。`fields`（按键取多个片段）建在 `jsonscan.go` 的 `fieldsOf` 上，一个对象只扫一遍。part 多于 64 个的元素只记前 64 个，翻译时再读一遍，见 13.18。
 
 - 工具结果的 `response`（不是单键字符串时）与调用的 `args` 不再先转义进中间缓冲，而在序列化时直接转义写入（`cmsg.rawText`、`ccall.args`）。
 - `extractDataURLImages`（14.8）在原始 JSON 不含小于 0x20 的字节时直接在原始字节上找（`hasCtl`），结果与在转义后的文本上找相同，否则先转义。`COMET_TOOL_RESULT_IMAGES=0`（`keepToolURLs`）时整个查找不再运行，以前会照跑一遍再丢掉结果。
@@ -1463,7 +1468,7 @@ func appendUnquoted(dst, lit []byte) ([]byte, bool)                   // JSON �
 
 #### 13.5.5 工具调用的 id 与配对
 
-Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要求每个调用有 id、每个结果指明 id。翻译器在遍历 `contents` 时维护一个待配对队列 `pending []gemCall{id, name, ordinal}`。
+Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要求每个调用有 id、每个结果指明 id。翻译器在遍历 `contents` 时维护一个待配对队列 `pending`（`pendQueue`：配上的调用只打标记；超过 16 个待配对调用时按 id、按名字、按「名字且客户端没给 id」各建一张按顺序穿起来的表，下面每条规则取第一个都不用扫队列，见 13.18）。
 
 **调用的 id**：
 
@@ -1537,8 +1542,9 @@ type onode struct {
     vals []*onode  // 对象的值或数组的元素
 }
 func parseONode(b []byte, sp span, depth int) (*onode, bool) // 深度上限 64
-func appendONode(dst []byte, n *onode) []byte
+func appendONode(dst []byte, n *onode, w *schemaWork) []byte                  // w 为 nil 时不计工作量
 func cleanSchema(root *onode, openAPI, geminiRules bool) (unresolved bool)
+func cleanSchemaIn(root *onode, geminiRules bool, w *schemaWork) (unresolved bool) // 计工作量，见 13.18
 ```
 
 - 建在 `eachMember` 与 `nextElem` 之上，约一百多行，不引入第三方模块。
@@ -1553,6 +1559,7 @@ func cleanSchema(root *onode, openAPI, geminiRules bool) (unresolved bool)
   - schema 列表：`anyOf`、`oneOf`、`allOf`。
 - `enum`、`default`、`example`、`const`、`required`、`description` 是数据，不进去。
 - 所有规则在整棵树上反复跑，直到一轮没有改动，最多 8 轮。不分趟，因为分趟的后一趟会把前一趟修好的形状改回去。
+- 一个请求的清洗共用一份工作量预算（`schemaWork`，13.18）：访问一个节点、写出一个节点、`propertyOrdering` 放一个名字或属性各算一个单位，用完时遍历和输出都停下，回 400。`items_beside_any_of` 把同一个 `items` 放进每个分支，树会变成共享子树的图，没有这个预算时遍历和输出按路径展开，每层翻倍。
 - 到上限仍有命中时请求照发，记一条日志。
 
 **A 层：格式转换，对所有模型生效。**
@@ -1865,12 +1872,14 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 | 项目 | 数字 |
 |---|---|
-| 遍历 | 顶层 `scanTop` 跳过 `contents` 一遍，翻译时单次下降再读一遍（13.5），不再每层各扫一次；大字段靠 `skipString` 跳过，原样拷贝一次 |
+| 遍历 | 顶层扫描跳过 `contents` 一遍（同时计数，13.18），翻译时单次下降再读一遍（13.5），不再每层各扫一次；大字段靠 `skipString` 跳过，原样拷贝一次 |
+| 上限 | 翻译前数出 content 与 part、工具与 schema 的值，超限回 400；上限内翻译器最坏占用约 41 MiB（13.18） |
+| part 记录 | 每个 content 最多记 64 个 `partRec`，多的翻译时再读一遍（13.18） |
 | 输出缓冲 | `getBuf(len(in) + len(in)/8 + 4096)`，不够时追加增长 |
 | 输出上限 | `2 × COMET_MAX_BODY`，超过回 413。最坏情况是全是需要转义的 `args`，输出接近输入的两倍 |
 | 峰值占用 | 翻译期间输入加输出两份，都记在 `COMET_BODY_BUDGET` 里；翻译结束立即归还输入 |
 | 在途占用 | 一份翻译后的请求体，与透传路径相同，同样在收到 2xx 响应头后释放 |
-| 建树 | 只有 `tools` 与 `responseSchema`，标量指向原缓冲不拷贝 |
+| 建树 | 只有 `tools` 与 `responseSchema`，标量指向原缓冲不拷贝；节点数与清洗工作量有上限（13.18） |
 
 **响应翻译**：
 
@@ -1895,7 +1904,7 @@ Gemini 请求体里没有会话标识，键的来源按顺序取第一个有的�
 
 ### 13.14 配置、日志、指标
 
-**配置**：不新增任何环境变量。端点始终可用，没人用时零成本。客户端同样把 GitHub token 当 API key，只是多两种写法（见 13.2）。复用的现有配置：
+**配置**：不新增任何环境变量（13.18 的上限是代码里的常量）。端点始终可用，没人用时零成本。客户端同样把 GitHub token 当 API key，只是多两种写法（见 13.2）。复用的现有配置：
 
 | 配置 | 在本层的作用 |
 |---|---|
@@ -1939,6 +1948,17 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 | 会话键 | 多轮增长后键不变；改第一个 content 后键变；`X-Session-Id` 优先 |
 
 `FuzzGeminiTranslate`：对任何合法 JSON 输入不 panic，成功时输出能通过 `json.Valid`。
+
+**上限与线性循环**（`gemini_limits_test.go`、`gemini_large_test.go`，见 13.18）：
+
+- `skipContents` 的结尾与成败和 `skipValue` 相同；没有怪记号时数出的不少于翻译器读到的（`translatorCount` 照 `contents` 的循环用 `readContent`、`contentParts` 数），`convCountWalk` 在任何输入上也不少。输入是带随机片段的 Gemini 形状文档、`walkRandDoc` 与黄金请求体，另有模糊测试 `FuzzSkipContents`。`scanGeminiTop` 与 `scanTop` 的结果相同。
+- 每个计数位置（parts、两个 `parts` 成员、content、`functionResponse.parts`、`systemInstruction`、怪记号、`default`、`enum`、声明、工具、`generationConfig` 的成员、`allowedFunctionNames`）在上限处通过，多一个回 400（`TestGeminiLimits`）。
+- 超限的请求经 `ServeHTTP` 回 400 `INVALID_ARGUMENT`，消息里有上限，上游收不到请求，整个请求分配不到 64 KiB（`TestGeminiOverLimitServed`；改动前翻译这个 786 KB 的请求体分配 962 MB）。
+- 上限处翻译的分配量按单位限定：GC 关闭时分配量也是峰值占用的上界；四倍上限的请求分配不到 4 KiB（`TestGeminiTranslateAllocAtLimits`）。
+- `partsKept` 取 0、1、3 时全部黄金记录与默认值下相同（`TestGeminiGoldenStreamed`）。
+- `propertyOrdering` 与 `prefixItems` 在 40000 个属性或项上用的工作量单位不超过每个 8 个（`TestSchemaRuleLoopsLinear`）；18 层的图回 400，分配不到 64 MiB（`TestSchemaWorkBounded`）。
+- `pendQueue` 对随机操作序列给出与原来扫描队列相同的配对（`TestPendQueueMatchesScan`），20000 个倒序的结果（按名字、按 id 各一次）看过的调用不超过结果数的 4 倍，实测每个结果 1 个（`TestPairLinear`）；`nameMap` 与原来从 `_2` 试起的结果相同（`TestNameMapMatchesScan`），4000 个截断后同名的函数分配不到 8 MiB（`TestNameMapLinear`）。
+- 一个 1.1 MB 的长会话（3136 个 content、11144 个 part、120 个工具，含 300 个并行调用的一轮）和一个 400 个字段的 `responseSchema` 在四组选项下的记录与上限加入之前逐字相同，哈希是在改动前的代码上算的（`TestGeminiLargeRequestUnchanged`）。
 
 **schema 测试**（`gemini_schema_test.go`）：
 
@@ -2047,6 +2067,79 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
     - 按 13.1 修订 DESIGN.md 的既有章节。
 
 完成标准：gemini-cli 指向 comet，用 Copilot 的 Gemini 模型完成带并行工具调用的多轮会话；上游错误以 Gemini 形状返回；透传路径的基准数字与改动前一致。
+
+### 13.18 翻译器的上限（2026-12-09）
+
+**问题**。翻译器按元素建东西：每个 content 一条消息；每个 part 一条记录（`partRec`，688 字节）和它变成的东西（内容 part、工具调用、tool 消息）；按名字读的对象，每个成员一个 map 项；schema 的每个值一个树节点。一个元素在 JSON 里可以只有两三个字节（`{}`、`0,`），请求体预算（`COMET_BODY_BUDGET`）只记请求体和译文，记不到这些。改动前实测（`stripParts`，上游 `gemini-x`；峰值是 `GOGC=10` 下每 100 µs 采样的堆对象字节数）：
+
+| 请求 | 请求体 | 分配 | 峰值 | 耗时 |
+|---|---|---|---|---|
+| 一个 content 里全是 `{}` part | 0.5 MiB | 583 MiB | 290 MiB | 0.46 s |
+| 全是 `0` part | 0.25 MiB | 464 MiB | 232 MiB | 0.17 s |
+| 全是 `{"text":"x"}` part | 1 MiB | 333 MiB | 148 MiB | 0.14 s |
+| 全是 `{"fileData":{}}` part | 1 MiB | 282 MiB | 118 MiB | |
+| model 里全是 `{"functionCall":{"name":"a"}}` | 1 MiB | 194 MiB | 60 MiB | |
+| 工具参数里一个全是 `0` 的 `default` 数组 | 1 MiB | 77 MiB | 59 MiB | 0.20 s |
+| `responseSchema` 里一个全是 `0` 的 `enum` | 1 MiB | 81 MiB | 60 MiB | 0.18 s |
+
+另有四个随元素数平方增长的循环和一处指数展开：
+
+- `propertyOrdering`：每个属性在已排好的名字里线性查找。16000 个属性，整个请求 394 ms。
+- `prefixItems` 与列表形式的 `items`（`commonSchema`）：每项和已有的各项逐字节比较。8000 项 144 ms。
+- 配对（13.5.5）：每个结果从队首扫待配对队列，再把中间那项挪走。16000 个调用、结果倒序，492 ms。
+- 清洗后重名的函数（`nameMap`）：每个新名字从 `_2` 试起，每试一次拼一个字符串。4000 个截到 64 字符后相同的名字，2.36 s、分配 591 MiB。
+- `items_beside_any_of` 把同一个 `items` 节点放进每个分支，遍历与输出按路径展开，每层 `{"items":X,"anyOf":[{},{}]}` 翻倍。18 层、639 字节的请求体分配 378 MiB，输出 21.5 MiB，3.2 s；再多几层就耗尽内存。
+
+**做法**：
+
+1. **翻译之前先数**（`readGemini`，`gemini_limits.go`）。`handleGemini` 在模型检查之后、上下文预检与媒体下载之前调用它，超限回 400 `INVALID_ARGUMENT`，消息写明是哪一项、上限多少；之后的翻译（`gemBody.translate`）用它扫出的顶层片段，不再扫一遍。数的是原始字节，不依赖任何合法性检查（扫描器是宽松的）：
+   - `contents` 在顶层扫描跳过它的同一遍里数：`scanGeminiTop` 是 `scanTopEnds` 去掉 `ends` 的副本，`contents` 的值改用 `skipContents`。`skipContents` 的结尾与成败和 `skipValue` 相同，此外跟踪对象与数组、键与冒号、值的起点和裸记号，数出 content 元素、每个 `parts` 成员的元素、part 里 `functionResponse`（两种写法）的 `parts` 的元素。依据同 13.5：没有含 `"`、`{`、`[` 的裸记号时，各种遍历看到的容器与括号计数相同，它们在被数的数组里给出的每个元素都起于这里数到的一个值；遍历中途放弃的数组照样整个计入，每个 `parts` 成员都计入，所以只多不少。遇到这种裸记号（只有坏输入才有）时改用翻译器自己的读法再数（`convCountWalk`：`readContent` 的单次下降，该元素有怪记号时改用 `readContentSkipping` 的读法）。
+   - `systemInstruction` 的 part 照 `system` 的读法（`field` 加 `forEachElem`）数。
+   - `tools`、`toolConfig`、`generationConfig` 照翻译器的读法数：`normMembers` 读进 map 的对象的每个成员，读的列表的每个元素，`parseONode` 建的每个节点（深度到 64）。两种写法都算，用不到的也算（被丢弃的声明的参数，没有 JSON `responseMimeType` 时的 `responseSchema`）。数过上限就停。
+2. **上限**。是 `gemini_limits.go` 里的常量，与 `maxSchemaDepth`、`fetchMaxFiles` 等同类，不加环境变量：
+
+   | 常量 | 值 | 数的是 |
+   |---|---|---|
+   | `gemMaxParts` | 50000 | content 元素、它们的 part、`functionResponse.parts` 的元素、`systemInstruction` 的 part，合计 |
+   | `gemMaxSchemaValues` | 100000 | 工具对象、函数声明、读进 map 的成员、列表元素、schema 节点，合计 |
+   | `gemSchemaWork` | 800000 | schema 清洗的工作量单位，见 4 |
+
+   取值的依据：14.2 里见到的最大提示词上限是 272000 token，翻译后的一个 part 至少几个 token，代理会话的调用与结果一般几十到几百 token，所以上下文满之前的长会话是几千到一两万个 part；`gemini_large_test.go` 的 1.1 MB 会话（3136 个 content、11144 个 part、120 个工具）用到 `gemMaxParts` 的 29%、`gemMaxSchemaValues` 的 13%。工具方面，大的 MCP 工具 schema 是几百个节点，128 个这样的工具也在 `gemMaxSchemaValues` 之内。上限内翻译器最坏的占用约 41 MiB（下表），是 384 MiB 容器的十分之一左右。
+3. **part 多的 content 不再整个记下**。`readContent` 只为前 `partsKept`（64）个 part 留 `partRec`，其余读过就丢；翻译时 `contentParts`（range-over-func 的迭代器）把整个 parts 数组按第一次的读法（单次下降，或 `readContentSkipping` 的读法）再读一遍，一次一个 part 交给 `model` 与 `user`。同样的字节、同样的读法给出同样的 part，所以输出不变；代价是 part 多于 64 个的 content 多读一遍。
+4. **schema 清洗的工作量预算**（`schemaWork`）。每个请求一份：遍历访问一个节点、输出写一个节点、`propertyOrdering` 放一个名字或属性，各算一个单位；用完时遍历与输出都停下，翻译器回 400。没有共享子树的树每个节点用一到两个单位（对象节点每轮访问一次，实际 2 到 3 轮；每个节点写一次），`gemMaxSchemaValues` 个节点用不到 20 万；800000 是它的 8 倍。用完预算的图花约 0.5 s、分配 36 MiB。
+5. **平方的循环改成线性，顺序不变**：
+   - `propertyOrdering`：已放下的名字记进集合。列了两次的名字照旧出现两次。
+   - `commonSchema`：按各项写出的字节去重用集合，保留每种第一次出现的位置。
+   - 配对：`pendQueue` 只给配上的调用打标记，队首下标跳过已配上的；待配对超过 16 个时，按 id、按名字、按「名字且客户端没给 id」各建一张表，每张是按出现顺序穿起来的链，取第一个没配上的。规则与 13.5.5 相同。
+   - `nameMap`：每个清洗后的名字记下下一个值得试的后缀。名字只增不删，比它小的后缀都被占着，从那里试起与从 `_2` 试起结果相同。
+
+**改动后实测**（条件同上，峰值取三次中最小）。上面那些 1 MiB 级的请求都在数完之后回 400，翻译器没有分配；整个 `ServeHTTP` 分配 8.8 KB（`TestGeminiOverLimitServed`，786 KB 的请求体）。上限内最坏的形状：
+
+| 请求 | 请求体 | 分配 | 峰值 | 译文 | 耗时 |
+|---|---|---|---|---|---|
+| 49999 个不同名的 `functionCall`，都没有结果（每个补一条占位 tool 消息） | 2.3 MiB | 99 MiB | 41 MiB | 8.5 MiB | 0.17 s |
+| 24999 个调用和倒序的结果 | 2.3 MiB | 57 MiB | 21 MiB | 3.8 MiB | 0.12 s |
+| 49999 个 `{"fileData":{}}` | 0.8 MiB | 36 MiB | 14 MiB | 3.1 MiB | 0.07 s |
+| 49999 个 `{"text":"x"}` | 0.6 MiB | 23 MiB | 11 MiB | 1.3 MiB | 0.03 s |
+| 49980 个属性的参数 schema（10 万个节点） | 1.3 MiB | 42 MiB | 19 MiB | 1.3 MiB | 0.2 s |
+| `enum` 里 99980 个字符串 | 0.4 MiB | 21 MiB | 13 MiB | 1.0 MiB | 0.04 s |
+| 用完 `gemSchemaWork` 的图（15 层及以上；14 层通过，24 MiB、0.2 s） | 1 KiB | 36 MiB | 2–5 MiB | 400 | 0.4–0.5 s |
+
+| 循环（整个请求的翻译） | 改动前 | 改动后 |
+|---|---|---|
+| `propertyOrdering`，16000 个属性 | 394 ms | 44 ms |
+| `prefixItems`，8000 项 | 144 ms | 22 ms |
+| 16000 个调用，结果倒序 | 492 ms，分配 96 MiB | 130 ms，48 MiB |
+| 4000 个截断后同名的函数 | 2.36 s，591 MiB | 26 ms，9.8 MiB |
+| 18 层 `{"items":X,"anyOf":[{},{}]}` | 3.2 s，378 MiB | 400，0.5 s，36 MiB |
+
+正常请求的代价：`skipContents` 比 `skipValue` 慢约四分之一（真实形状的 5 MB 请求体上 2.5 对 2.0 ms，按字节分类表走，裸记号与空白在内层循环里跳过）。新旧二进制交替各跑 6 次取中位数：`BenchmarkServeReal` 的 Gemini 三档慢 1–4%，`BenchmarkGeminiTranslate` 三档 0–3%，`BenchmarkGeminiTranslateToolJSON` 2%；allocs/op 不变，`TestBodyAllocBudget` 的 Gemini 三项各多 8 到 24 字节。
+
+**没有做的**：
+
+- 翻译器的占用不记进 `COMET_BODY_BUDGET`。上限保证每个请求有界，并发请求的总量仍只由请求体预算间接限制。
+- 翻译不能中途取消；有了上限，最坏是几百毫秒。
+- `propertyOrdering` 重排后 `properties` 的键索引（`onode.ix`，32 个键以上才建）不更新。现有规则对重排过的 `properties` 只问某个键在不在、只追加新键，结果不受影响，没有改。
 
 ## 14. 可选功能（2026-12-03 加入）
 
