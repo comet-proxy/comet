@@ -183,8 +183,12 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 				done = true
 				st.mu.Unlock()
 			}()
+			// The timer is made unarmed and armed only once tp holds it:
+			// first may be 0, and a callback that ran before the Store found
+			// no timer to re-arm, leaving the rest of the stream with neither
+			// keepalive nor idle timeout.
 			var tp atomic.Pointer[time.Timer]
-			tp.Store(time.AfterFunc(first, func() {
+			tm := time.AfterFunc(time.Hour, func() {
 				quiet := time.Duration(time.Now().UnixNano() - st.lastData.Load())
 				st.mu.Lock()
 				defer st.mu.Unlock()
@@ -212,11 +216,11 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 						_ = st.writeLocked(p, true)
 					}
 				}
-				if t := tp.Load(); t != nil {
-					t.Reset(next)
-				}
-			}))
-			defer tp.Load().Stop()
+				tp.Load().Reset(next)
+			})
+			tp.Store(tm)
+			tm.Reset(first)
+			defer tm.Stop()
 		}
 	}
 	ender, _ := pin.(filterEnd)
