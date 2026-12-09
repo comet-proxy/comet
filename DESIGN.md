@@ -359,7 +359,7 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 
 `skipString` 在找下一个引号时先 8 字节一组地看，看满 32 字节（`swarHop`）还没有才调 `IndexByte`：转义多的字符串里引号很密，每个都进一次 `IndexByte` 太贵。`BenchmarkSkipString`：代码文本 3.78 → 4.66 GB/s，转义过的 JSON 0.41 → 0.85 GB/s，正文和 base64 不变。
 
-剩下的整遍：`scanTop`（带上面的逐元素读）一遍，然后是标记扫描一遍（6.8）。
+剩下的整遍：`scanTop`（带上面的逐元素读）一遍。标记扫描（6.8）从 2026-12-09 起在这一遍里顺带做（`scanTopMarks`），不再单独走一遍；例外是附件转换开着（默认）时的 chat 与 messages 请求，附件预筛在 `scanRequest` 之前就要标记结果，标记扫描仍单独走一遍（内部再加附件那一遍）。
 
 **就地改写**（`inplace.go`，2026-12-08）。原来有改写就把整个请求体拷进新缓冲（`applyEdits`）。每个 Claude Code 请求都要改模型名，Responses 请求要注入 `prompt_cache_key`，所以 5MB 的请求要多分配并拷贝 5MB。现在 `handleGenerate` 先试 `bodyBuf.editInPlace`：
 
@@ -560,8 +560,8 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `BenchmarkCatalogLookup`（`catalog_mem_test.go`，查账号目录） | 记录 allocs/op | 57 ns，0 allocs |
 | `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下 |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
-| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s） |
-| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；超过 chat 上限、要裁图的 chat_image_last 分配 10.6 MB → 5.33 MB（2026-12-09，裁图后就地压实，改前指 ce8180b），时间不变（8.9–9.0 → 9.2–9.6 ms，同一轮里不受影响的纯文本 chat 也慢了约 15%，是机器噪声）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs |
+| `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s）。2026-12-09 标记扫描并入顶层扫描后（6.8，改前指 e99b19e；新旧二进制交替各跑 6 次，机器负载高，取最小值）：纯文本 chat 1.39 → 0.69 ms；带工具历史的 chat 5.15 → 2.52 ms；最后一条带图片的 chat 1.35 → 0.70 ms；messages 5.01 → 2.86 ms；responses 4.50 → 2.22 ms（中位数同样快 42%–62%） |
+| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；超过 chat 上限、要裁图的 chat_image_last 分配 10.6 MB → 5.33 MB（2026-12-09，裁图后就地压实，改前指 ce8180b），时间不变（8.9–9.0 → 9.2–9.6 ms，同一轮里不受影响的纯文本 chat 也慢了约 15%，是机器噪声）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs。2026-12-09 标记扫描并入顶层扫描后（条件同上一行，各 9 次）：responses 10.1 → 8.2 ms（中位数 −17%）；其余五种走的路径没有变（chat 与 messages 的标记扫描由附件预筛先做，见 6.8），最小值相差不到 4%，在噪声范围内 |
 | `BenchmarkRenameEdit`（`inplace_bench_test.go`，5MB 的 Claude Code 形状 messages 请求，带日期的模型名要改名、短名不用改） | 两者之差是改写的成本 | 改名的请求处理时分配 10.6 MB → 5.3 MB，与不改名的相同 |
 | `BenchmarkSkipString`（`skipstring_test.go`，按文本类型） | 记录 GB/s | 代码 3.78 → 4.66 GB/s；转义过的 JSON 0.41 → 0.85 GB/s；正文、base64 不变 |
 | `BenchmarkEstimateGeminiTokens`（`count_bench_test.go`） | 记录 allocs/op | 100 µs / 1401 allocs → 59–67 µs / 0 allocs |
@@ -649,7 +649,15 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 已知的代价：成本现在取决于引号（和 `p`）的密度，每个候选位置约 7 到 15 ns（主要是分支预测失败和重新进入 `IndexByte`）。全是引号的 5MB 请求体（`"","",…`）25 ms，与原来的 26 ms 持平。附件那一遍在 `p` 多于每 16 个字节一个时（正文、代码、base64 都到不了这个密度）改回三次 `bytes.Contains`，从放弃的那个 `p` 往前 32 字节处接着找，结果仍然精确：`pxpx…` 的请求体 0.7 ms（原来 1.9 ms），`BenchmarkAttachmentGate5MB` 的 `lorem ipsum`（每 12 个字节一个 `p`，没有 `a` 和 `w`）回到原来的水平。密度略低于 1/16 而又不含 `a`、`w` 的文本是剩下的最坏情形，约 3 ms 对原来的 0.7 ms。真实正文上附件那一遍是 1.4 到 2.2 ms，原来约 10 ms。都是线性的，没有退化成平方的输入。
 
-剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 当时要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。同日稍后的改动（5.3 的「对话数组只读一遍」与 `skipString` 的 8 字节查找）把它降到 4.8–5.1 ms（`BenchmarkScanRequestReal`，见 6.7）。现在每个请求剩两遍整遍：`scanTop`（顺带逐元素读对话数组），然后是标记扫描。把标记核对并进 `skipString` 的那一遍引号遍历、从而合成一遍，没有做。
+剩下的大头不在预筛：带工具历史的 5MB chat 请求体，`scanRequest` 当时要 11 ms 左右，其中标记扫描不到 3 ms，其余是 `scanTop` 与消息遍历在转义很多的字符串上逐个停顿（`skipString`）。同日稍后的改动（5.3 的「对话数组只读一遍」与 `skipString` 的 8 字节查找）把它降到 4.8–5.1 ms（`BenchmarkScanRequestReal`，见 6.7）。那时每个请求还剩两遍整遍：`scanTop`（顺带逐元素读对话数组），然后是标记扫描。分开量（`BenchmarkScanRequestParts`，5MB），标记扫描反而是大头，约占 `scanRequest` 的 56%–59%：纯文本 chat 0.73 ms 对顶层扫描 0.56–0.60 ms，带工具历史的 chat、messages、responses 2.6–2.9 ms 对 1.9–2.2 ms。
+
+**标记扫描并入顶层扫描**（`topmarks.go`，2026-12-09）。顶层扫描接受的请求体里，右花括号之前的每个 `"` 它都经过：字符串的起止和字符串里转义的引号，`skipString` 逐个停在上面；容器里括号计数逐字节读，碰到 `"` 就交给 `skipString`；标量里的引号（`skipValue` 逐字节读）也看得到；成员之间只有空白和 `{}:,`；`walkArray` 放弃的数组从 `[` 起用括号计数重读，整段都盖住，同一个引号看两次不改变结果。所以在这些位置调 `marksAt`（上下文仍是整个请求体，跨过字符串边界的 `"type":"image"` 照样认得），再把右花括号之后的引号补上，看到的引号与 `scanMarks` 相同，结果也相同。扫描失败时请求以 400 拒绝，原来也不做标记扫描。
+
+- 每个引号先用后面两个字节查两张 256 项的表（`markLead`、`markLead2`），开不了任何要找的标记就不调 `marksAt`；要找的组都找到后不再看引号，对应 `scanMarks` 的提前返回。`TestMarkNextExact` 对全部两字节组合验证这一步不漏。
+- `scanTopMarks` 是 `skipString`、`skipValueDepth`、`walkArray`、`scanTopEnds` 加上这一步的副本，约 200 行代码。通用的这几个函数没有动，改前改后编出的机器码逐条相同，`field`、`eachMember`、Gemini 翻译器等几十处调用方不受影响。
+- 只在 `scanRequest` 里、标记扫描还没做过、并且不要附件组时用：附件的另外三个词不以引号为界，本来就要另走一遍。附件转换开着（`COMET_DOCX_TEXT`，默认开）时，chat 与 messages 的附件预筛在 `scanRequest` 之前就要结果，标记扫描仍由它单独做，这次没有变。所以默认配置下变快的是 responses；chat 与 messages 在附件转换关掉时才受益。要让它们也受益，得把附件预筛挪到 `scanRequest` 之后、转换了再重扫（`handleGenerate`），没有做。
+- 等价性：改动前的 `scanRequest` 原样留在 `topmarks_ref_test.go`。`topmarks_test.go` 逐项比对 `scanTopMarks` 与 `scanTopEnds` 加 `scanMarks`（32 种组合），以及两版 `scanRequest` 填出的整个 `reqInfo`（各端点、各种 `ri.want`、标记扫描已做与未做）：标记放在键、值、标量、数组元素、`walkArray` 放弃的数组、右花括号之后，被截短或被转义拆开；5 万个随机请求体；真实形状的请求体插入标记、随机改字节；模糊测试 `FuzzScanTopMarks`。另外临时在 `scanRequest` 上挂钩跑了一遍全部测试（300 万次调用，其中 34 万次走新路径），再把见到的 11.8 万个不同请求体按全部组合逐一比对，结果全部相同。
+- 效果（5MB，见 6.7）：合成的一遍只比单独的顶层扫描多 0.1–0.7 ms（messages 最多，每个 `"type"` 键都要核对）；`BenchmarkScanRequestReal` 五种形状都快了约一半，带工具历史的 chat 5.15 → 2.52 ms，messages 5.01 → 2.86 ms，responses 4.50 → 2.22 ms；`BenchmarkServeReal` 的 responses 10.1 → 8.2 ms，其余几种走的路径没有变，在噪声范围内。
 
 上表「整个 `ServeHTTP`」一列是标记扫描那次改动时量的；同日后续改动之后的数字见 6.7 的 `BenchmarkServeReal`。
 
