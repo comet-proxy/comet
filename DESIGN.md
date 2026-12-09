@@ -453,7 +453,7 @@ type streamState struct {
 |---|---|---|
 | 读客户端请求头 | 10 秒 | `ReadHeaderTimeout` |
 | 读客户端请求体 | 60 秒 | `SetReadDeadline` |
-| 等上游响应头，流式 | 120 秒 | 超时回 502（14.8 调到 5 分钟） |
+| 等上游响应头，流式 | 120 秒 | 超时回 502（14.8 调到 5 分钟，2026-12-09 调到 10 分钟） |
 | 等上游响应头，非流式 | 15 分钟 | 非流式的响应头要等模型全部生成完 |
 | 流空闲 | 5 分钟 | 上游无数据则断开，防止保活把卡死的流无限挂住 |
 | 客户端写 | 60 秒每次 | 见 5.5 |
@@ -811,7 +811,7 @@ COMET_LISTEN=0.0.0.0:8787 comet
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限 |
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限 |
-| `COMET_HEADER_TIMEOUT` | `5m` | 流式请求等上游响应头的上限（14.8 从 120 秒调大） |
+| `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等上游响应头的上限（14.8 从 120 秒调到 5 分钟，后来调到 10 分钟） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限 |
 | `COMET_KEEPALIVE` | `25s` | SSE 保活间隔，`0` 关闭 |
@@ -2073,6 +2073,7 @@ Copilot 实测的限制（2026-12）：
   - 提交后，之后的 200 响应头被吞掉，响应体原样透传；错误响应缓存起来，在 `finish` 里转成流内错误。`finish` 在锁内置 `closed`，之后定时器不再写，和 14 节修过的保活问题是同一种保护。
   - Gemini 数组流在 `[` 之前发换行做保活，这在 JSON 里是合法的空白。
   - 等响应头的超时（`COMET_HEADER_TIMEOUT`）同时从 120 秒调到 5 分钟。
+  - 2026-12-09 又调到 10 分钟。Gemini 思考模型在 Copilot 负载高时，偶尔 5 分钟还不回响应头：下游代理一天里收到约 50 次 `upstream header timeout`，都在 300 秒整。再往上调意义不大：Copilot 对单个请求约 630 秒就从它那边断开（`CANCEL`），不管首字来得早晚，10 分钟时才回头的请求只剩半分钟输出。提前提交之后 comet 每 20 秒发一次保活，前面的代理和客户端不会因为等得久而断开；前面的代理自己等响应头的上限要比这个值长，否则会先于 comet 超时。
 - **工具结果里的 data URL（gemini_req.go `extractDataURLImages`）**：在已经 JSON 转义过的工具结果文本里找 `data:image/…;base64,`，转义一层或两层都能识别（`\/`、`\\/`）。图片挪进紧随其后的 user 消息，和 `functionResponse.parts` 里的图片走同一条路径。只挪真的图片：解码后至少 256 字节，且开头确实是图片文件头（PNG 还要读得出宽高；HEIC / AVIF 按 `ftyp` 识别），只解开头 1 KiB。工具结果也可能是模型读到的源码，里面的 `"data:image/png;base64,iVBORw0KGgo="`（只有 PNG 签名）或 1x1 GIF 字面量原样留作文字（内部代理 2026-12-03 曾把这种字面量挪成图片，模型看到的源码被改，上游报图片无效）。
 - **缺 MIME 的 inlineData**：`mimeType` 为空或是 `application/octet-stream` 时，解码开头 72 字节嗅探类型，是图片就照常发。以前会被当成不支持的内容丢掉。
 - **schema 规则**：逐条对照了内部代理那套实测过的规则表（结构类规则最初取自 yetone/magpie，MIT 许可）。补齐了 5 处：
