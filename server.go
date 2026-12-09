@@ -22,6 +22,10 @@ type server struct {
 	stats    *stats
 	sem      chan struct{}
 	started  time.Time
+	// first-time checks of new tokens (see ensureCatalog): firstCheckMax
+	// slots, waited for up to checkWait. One server per process.
+	checks    chan struct{}
+	checkWait time.Duration
 }
 
 func newUpstreamTransport() *http.Transport {
@@ -54,6 +58,9 @@ func newServer(cfg *Config) *server {
 		stats:    newStats(),
 		sem:      make(chan struct{}, cfg.MaxConc),
 		started:  time.Now(),
+
+		checks:    make(chan struct{}, firstCheckMax),
+		checkWait: firstCheckWait,
 	}
 	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now, shared: newSharedCache(cfg.SharedDir)}
 	s.capture = newCapturer(cfg, s.stats)

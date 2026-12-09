@@ -42,6 +42,16 @@ func (s *server) serveCopilotUser(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, epChat, 401, "authentication_error", "GitHub rejected the token, or the account has no Copilot access")
 		return
 	}
+	// for a token never verified this call is a first-time check, bounded
+	// with the others (see ensureCatalog); verified tokens do not wait
+	if ca.catGood.Load() == 0 {
+		start := time.Now()
+		if !s.beginCheck(r.Context(), ca.a, s.checkWait) {
+			s.writeCheckBusy(w, r, epChat, &logEntry{ep: "copilot_user", acct: ca.a.id}, start)
+			return
+		}
+		defer s.endCheck(ca.a)
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.gh.apiBase+"/copilot_internal/user", nil)
