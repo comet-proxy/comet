@@ -24,6 +24,8 @@ const (
 
 	defCopilotAPI  = "https://api.githubcopilot.com"
 	defNPMRegistry = "https://registry.npmjs.org"
+	// written by .github/workflows/client-identity.yml (clientver.go)
+	defIdentityURL = "https://raw.githubusercontent.com/comet-proxy/comet/client-identity/client-identity.json"
 )
 
 type Config struct {
@@ -85,8 +87,10 @@ type Config struct {
 	UserAgentSet     bool // COMET_USER_AGENT given: pinned, no auto-update
 	ClientAutoUpdate bool // follow the CLI's stable releases (clientver.go)
 	NPMRegistry      string
+	IdentityURL      string // published client identity; "" = not fetched
 	IntegrationID    string
 	APIVersion       string
+	APIVersionSet    bool // COMET_API_VERSION given: pinned, no auto-update
 	APIBase          string
 	GitHubAPI        string
 
@@ -102,6 +106,18 @@ func env(k, def string) string {
 		return strings.TrimSpace(v)
 	}
 	return def
+}
+
+// envURLOff is a URL that can be switched off: set empty or "off" gives "".
+func envURLOff(k, def string) string {
+	v, ok := os.LookupEnv(k)
+	if !ok {
+		return def
+	}
+	if v = strings.TrimSpace(v); strings.EqualFold(v, "off") {
+		return ""
+	}
+	return v
 }
 
 func envBool(k string, def bool) bool {
@@ -223,8 +239,10 @@ func loadConfig(args []string) (*Config, error) {
 		UserAgentSet:     env("COMET_USER_AGENT", "") != "",
 		ClientAutoUpdate: envBool("COMET_CLIENT_AUTOUPDATE", true),
 		NPMRegistry:      strings.TrimRight(env("COMET_NPM_REGISTRY", defNPMRegistry), "/"),
+		IdentityURL:      envURLOff("COMET_CLIENT_IDENTITY_URL", defIdentityURL),
 		IntegrationID:    env("COMET_INTEGRATION_ID", defIntegrationID),
 		APIVersion:       env("COMET_API_VERSION", defAPIVersion),
+		APIVersionSet:    env("COMET_API_VERSION", "") != "",
 		APIBase:          strings.TrimRight(env("COMET_API_BASE", ""), "/"),
 		GitHubAPI:        strings.TrimRight(env("COMET_GITHUB_API", "https://api.github.com"), "/"),
 

@@ -178,9 +178,10 @@ address is enough to run. See **[docs/configuration.md](docs/configuration.md)**
 ([中文](docs/configuration.zh-CN.md)) for every variable and for the optional
 features. Of those, context-length error rewriting and Word-to-text are on by
 default. Web search, video frames, SVG rendering, `fileData` URL downloads, the local context
-check and log files are off by default. The Copilot CLI version comet presents
-follows the CLI's stable releases on npm (checked daily); `COMET_CLIENT_AUTOUPDATE=0`
-pins it.
+check and log files are off by default. The Copilot CLI version and API version
+comet presents follow the CLI's stable releases (checked daily against an identity
+file this repository publishes after testing it); `COMET_CLIENT_AUTOUPDATE=0`
+pins them.
 
 ## Deploy
 
@@ -252,7 +253,13 @@ accepts h2c from such a proxy.
 go test -race ./...
 go test -run '^$' -bench . ./...
 scripts/soak.sh        # 200 slow streams for 5 min with a memory check
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+Maintainers: the `client-identity` workflow (`.github/workflows/client-identity.yml`)
+needs the repository secret `COPILOT_SMOKE_TOKEN`, a GitHub token with Copilot
+access, for its smoke test, and it writes the `client-identity` branch: do not edit
+or protect that branch. See DESIGN.md 8.5 and 9.4.1.
 
 ## Acknowledgements
 

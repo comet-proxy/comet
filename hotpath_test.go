@@ -50,7 +50,7 @@ var scanExempt = map[string]string{
 	"models.go":       "the model catalog",
 	"sharedcache.go":  "cache files of credentials and catalogs",
 	"update.go":       "release lookups",
-	"clientver.go":    "npm dist-tags of the Copilot CLI",
+	"clientver.go":    "npm dist-tags and the identity file of the Copilot CLI",
 	"imgtool_unix.go": "stderr of child processes",
 	"stream.go":       "response side: SSE lines and the tail window",
 	"chatfix.go":      "response side: SSE lines and complete chat answers",

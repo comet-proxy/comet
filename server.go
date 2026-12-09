@@ -16,7 +16,7 @@ type server struct {
 	draining atomic.Bool // SIGTERM received: answers carry Connection: close
 	clients  clientAccounts
 	gh       *githubClient
-	client   *clientIdent // the Copilot CLI UA; nil: cfg.UserAgent
+	client   *clientIdent // the Copilot CLI UA and API version; nil: cfg's
 	upstream *http.Client
 	models   *modelMap
 	bud      *budget

@@ -82,12 +82,14 @@ func newUUID() string {
 	return string(out[:])
 }
 
-// userAgent is the Copilot CLI UA in use: one atomic load.
-func (s *server) userAgent() string {
+// identity is the Copilot CLI UA and API version in use: one atomic load, so
+// the two always belong to the same identity.
+func (s *server) identity() (ua, apiVer string) {
 	if s.client != nil {
-		return s.client.userAgent()
+		cur := s.client.cur.Load()
+		return cur.ua, cur.apiVer
 	}
-	return s.cfg.UserAgent
+	return s.cfg.UserAgent, s.cfg.APIVersion
 }
 
 func firstNonEmpty(in http.Header, name, def string) string {
@@ -102,10 +104,11 @@ func firstNonEmpty(in http.Header, name, def string) string {
 // client credentials never do.
 func (s *server) buildHeaders(in http.Header, cr *upstreamCred, ri *reqInfo) http.Header {
 	h := make(http.Header, 16)
+	ua, apiVer := s.identity()
 	h["Authorization"] = []string{"Bearer " + cr.bearer}
 	h["Copilot-Integration-Id"] = []string{s.cfg.IntegrationID}
-	h["User-Agent"] = []string{s.userAgent()}
-	h["X-Github-Api-Version"] = []string{s.cfg.APIVersion}
+	h["User-Agent"] = []string{ua}
+	h["X-Github-Api-Version"] = []string{apiVer}
 	h["Content-Type"] = []string{"application/json"}
 	h["Accept-Encoding"] = []string{"identity"}
 	if ri.gem != nil {
@@ -149,11 +152,12 @@ func (s *server) buildHeaders(in http.Header, cr *upstreamCred, ri *reqInfo) htt
 // catalogHeaders are sent when listing models.
 func (s *server) catalogHeaders(cr *upstreamCred) http.Header {
 	rid := newUUID()
+	ua, apiVer := s.identity()
 	return http.Header{
 		"Authorization":          {"Bearer " + cr.bearer},
 		"Copilot-Integration-Id": {s.cfg.IntegrationID},
-		"User-Agent":             {s.userAgent()},
-		"X-Github-Api-Version":   {s.cfg.APIVersion},
+		"User-Agent":             {ua},
+		"X-Github-Api-Version":   {apiVer},
 		"Accept":                 {"application/json"},
 		"Openai-Intent":          {"model-access"},
 		"X-Request-Id":           {rid},

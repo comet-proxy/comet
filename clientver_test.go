@@ -16,32 +16,40 @@ import (
 	"time"
 )
 
-// fakeRegistry serves the dist-tags of @github/copilot.
+// fakeRegistry serves the dist-tags of @github/copilot and, at /identity,
+// the published client identity file.
 type fakeRegistry struct {
-	srv    *httptest.Server
-	mu     sync.Mutex
-	body   string
-	status int
-	hits   atomic.Int32
-	hit    chan struct{}
+	srv       *httptest.Server
+	mu        sync.Mutex
+	body      string
+	status    int
+	idBody    string
+	idStatus  int
+	hits      atomic.Int32 // dist-tags
+	identHits atomic.Int32
+	hit       chan struct{}
 }
 
 func newFakeRegistry(t *testing.T) *fakeRegistry {
-	r := &fakeRegistry{status: 200, hit: make(chan struct{}, 16)}
+	r := &fakeRegistry{status: 200, idStatus: 404, hit: make(chan struct{}, 16)}
 	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		r.hits.Add(1)
 		defer func() {
 			select {
 			case r.hit <- struct{}{}:
 			default:
 			}
 		}()
-		if q.URL.Path != "/-/package/@github/copilot/dist-tags" {
-			http.NotFound(w, q)
-			return
-		}
 		r.mu.Lock()
 		st, b := r.status, r.body
+		switch q.URL.Path {
+		case "/-/package/@github/copilot/dist-tags":
+			r.hits.Add(1)
+		case "/identity":
+			r.identHits.Add(1)
+			st, b = r.idStatus, r.idBody
+		default:
+			st, b = 404, "not found"
+		}
 		r.mu.Unlock()
 		w.WriteHeader(st)
 		io.WriteString(w, b)
@@ -53,6 +61,16 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 func (r *fakeRegistry) latest(v string) {
 	r.mu.Lock()
 	r.status, r.body = 200, fmt.Sprintf(`{"unstable":"1.0.122-1.unstable.r1","latest":%q,"prerelease":"1.0.124-3"}`, v)
+	r.mu.Unlock()
+}
+
+func (r *fakeRegistry) ident(ver, api, integ string) {
+	r.identReply(200, fmt.Sprintf(`{"cli_version":%q,"api_version":%q,"integration_id":%q,"verified_at":"2026-12-09T03:00:00Z"}`, ver, api, integ))
+}
+
+func (r *fakeRegistry) identReply(status int, body string) {
+	r.mu.Lock()
+	r.idStatus, r.idBody = status, body
 	r.mu.Unlock()
 }
 
@@ -74,6 +92,12 @@ func captureLogs(t *testing.T) func() string {
 
 func autoCfg(reg, dir string) *Config {
 	return &Config{UserAgent: defUserAgent, ClientAutoUpdate: true, NPMRegistry: reg, SharedDir: dir}
+}
+
+// identCfg reads the identity file first, npm second.
+func identCfg(reg *fakeRegistry, dir string) *Config {
+	return &Config{UserAgent: defUserAgent, APIVersion: defAPIVersion, IntegrationID: defIntegrationID, ClientAutoUpdate: true,
+		NPMRegistry: reg.srv.URL, IdentityURL: reg.srv.URL + "/identity", SharedDir: dir}
 }
 
 func TestSplitUA(t *testing.T) {
@@ -141,7 +165,7 @@ func TestClientVersionTick(t *testing.T) {
 		c.tick(ctx)
 		want("1.0.123", clientSrcDefault)
 	}
-	if _, err := os.Stat(filepath.Join(dir, clientVerFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, clientIdentFile)); !os.IsNotExist(err) {
 		t.Fatalf("a refused version was stored: %v", err)
 	}
 	if l := logs(); strings.Contains(l, `event="client version"`) || strings.Contains(l, "failed") {
@@ -154,8 +178,8 @@ func TestClientVersionTick(t *testing.T) {
 	if l := logs(); !strings.Contains(l, `event="client version" old=1.0.123 new=1.0.125 source=auto`) {
 		t.Fatalf("change not logged: %q", l)
 	}
-	if got := readClientVersion(filepath.Join(dir, clientVerFile)); got != "1.0.125" {
-		t.Fatalf("stored %q", got)
+	if got := readShared(filepath.Join(dir, clientIdentFile)); got != (sharedIdent{CLIVersion: "1.0.125"}) {
+		t.Fatalf("stored %+v", got)
 	}
 
 	// forward only
@@ -188,52 +212,75 @@ func TestClientVersionTick(t *testing.T) {
 func TestClientVersionShared(t *testing.T) {
 	reg := newFakeRegistry(t)
 	dir := t.TempDir()
-	file := filepath.Join(dir, clientVerFile)
+	file := filepath.Join(dir, clientIdentFile)
 	captureLogs(t)
 	ctx := context.Background()
 
-	// stored versions that fail the checks are ignored at load
-	for _, v := range []string{"1.0.100", "1.0.123", "2.0.1", "1.0.130-1", "junk"} {
-		os.WriteFile(file, []byte(v+"\n"), 0o600)
-		if c := newClientIdent(autoCfg(reg.srv.URL, dir)); c.cur.Load().version != "1.0.123" {
-			t.Fatalf("loaded %q from the shared file", v)
+	// stored values that fail the checks are ignored at load
+	for _, b := range []string{`{"cli_version":"1.0.100"}`, `{"cli_version":"1.0.123","api_version":"2026-09-21"}`, `{"cli_version":"2.0.1"}`,
+		`{"cli_version":"1.0.130-1","api_version":"2026-13-01"}`, `{"api_version":"2099-01-01"}`, "junk", "1.0.130\n",
+		`{"cli_version":"1.0.130","pad":"` + strings.Repeat("x", clientFileMax) + `"}`} {
+		os.WriteFile(file, []byte(b), 0o600)
+		c := newClientIdent(identCfg(reg, dir))
+		if cur := c.cur.Load(); cur.version != "1.0.123" || cur.apiVer != defAPIVersion {
+			t.Fatalf("loaded %+v from %.40q", *cur, b)
 		}
 	}
 	os.Remove(file)
 
-	a := newClientIdent(autoCfg(reg.srv.URL, dir))
-	reg.latest("1.0.124")
+	a := newClientIdent(identCfg(reg, dir))
+	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
 	a.tick(ctx)
-	if a.cur.Load().version != "1.0.124" {
-		t.Fatal("a did not learn 1.0.124")
+	if cur := a.cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
+		t.Fatalf("a did not learn the identity: %+v", *cur)
+	}
+	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
+		t.Fatalf("stored %+v", got)
 	}
 
-	// a restart, or the second instance, starts with it
-	b := newClientIdent(autoCfg(reg.srv.URL, dir))
-	if cur := b.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcShared || !strings.HasPrefix(cur.ua, "copilot/1.0.124 (") {
+	// a restart, or the second instance, starts with both
+	b := newClientIdent(identCfg(reg, dir))
+	if cur := b.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcShared || !strings.HasPrefix(cur.ua, "copilot/1.0.124 (") ||
+		cur.apiVer != "2026-10-01" || cur.apiSource != clientSrcShared {
 		t.Fatalf("b starts with %+v", *cur)
 	}
 
 	// b learns a later one; a takes it up at its next tick even while the
-	// registry it asks still says less
-	reg.latest("1.0.126")
+	// file it reads still says less
+	reg.ident("1.0.126", "2026-11-02", defIntegrationID)
 	b.tick(ctx)
-	reg.latest("1.0.124")
+	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
 	a.tick(ctx)
-	if cur := a.cur.Load(); cur.version != "1.0.126" || cur.source != clientSrcShared {
+	if cur := a.cur.Load(); cur.version != "1.0.126" || cur.source != clientSrcShared || cur.apiVer != "2026-11-02" || cur.apiSource != clientSrcShared {
 		t.Fatalf("a after b's update: %+v", *cur)
 	}
 
-	// the stored version never goes back
-	a.storeShared("1.0.125")
-	if got := readClientVersion(file); got != "1.0.126" {
-		t.Fatalf("store moved back to %q", got)
+	// an npm-learned version is stored without touching the API version
+	reg.identReply(500, "down")
+	reg.latest("1.0.127")
+	a.tick(ctx)
+	if got := readShared(file); got != (sharedIdent{"1.0.127", "2026-11-02"}) {
+		t.Fatalf("after npm fallback stored %+v", got)
 	}
-	// a garbled file is replaced
+
+	// each field never goes back
+	a.storeShared(sharedIdent{"1.0.125", "2026-12-01"})
+	if got := readShared(file); got != (sharedIdent{"1.0.127", "2026-12-01"}) {
+		t.Fatalf("merge: %+v", got)
+	}
+	a.storeShared(sharedIdent{"1.0.128", "2026-01-01"})
+	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
+		t.Fatalf("merge: %+v", got)
+	}
+	// invalid values never win; a garbled file is replaced
+	a.storeShared(sharedIdent{"v9.9.9", "2026-12-32"})
+	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
+		t.Fatalf("invalid stored: %+v", got)
+	}
 	os.WriteFile(file, []byte("garbage"), 0o600)
-	a.storeShared("1.0.126")
-	if got := readClientVersion(file); got != "1.0.126" {
-		t.Fatalf("garbled file kept: %q", got)
+	a.storeShared(sharedIdent{CLIVersion: "1.0.126"})
+	if got := readShared(file); got != (sharedIdent{CLIVersion: "1.0.126"}) {
+		t.Fatalf("garbled file kept: %+v", got)
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(left) > 0 {
 		t.Fatalf("temp files left: %v", left)
@@ -243,21 +290,42 @@ func TestClientVersionShared(t *testing.T) {
 func TestClientVersionPinned(t *testing.T) {
 	reg := newFakeRegistry(t)
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, clientVerFile), []byte("1.0.200\n"), 0o600)
 	captureLogs(t)
 	t.Setenv("COMET_NPM_REGISTRY", reg.srv.URL)
 	t.Setenv("COMET_SHARED_DIR", dir)
-	reg.latest("1.0.300")
+	t.Setenv("COMET_INTEGRATION_ID", "")
+	reg.latest("1.0.301")
+	reg.ident("1.0.300", "2026-11-30", defIntegrationID)
+	const pinUA, pinAPI = "copilot/1.0.50 (pinned) term/x", "2026-01-01"
+	learnedUA := "copilot/1.0.300 (client/github/cli linux v24.16.0) term/unknown"
 
 	for _, c := range []struct {
-		name, ua, auto, src string
+		name                 string
+		ua, api, auto, ident string // env; ident "off" or the fake's file
+		wantUA, uaSrc        string
+		wantAPI, apiSrc      string
+		auto2                bool  // checks run
+		identHits, npmHits   int32 // per tick
 	}{
-		{"env UA", "copilot/1.0.50 (pinned) term/x", "", clientSrcEnv},
-		{"env UA, other shape", "my-client/9", "1", clientSrcEnv},
-		{"switched off", "", "0", clientSrcDefault},
+		{"UA pinned: the API version still follows", pinUA, "", "", "", pinUA, clientSrcEnv, "2026-11-30", clientSrcIdentity, true, 1, 0},
+		{"API pinned: the UA still follows", "", pinAPI, "", "", learnedUA, clientSrcIdentity, pinAPI, clientSrcEnv, true, 1, 0},
+		{"both pinned", pinUA, pinAPI, "", "", pinUA, clientSrcEnv, pinAPI, clientSrcEnv, false, 0, 0},
+		{"other UA shape and API pinned", "my-client/9", pinAPI, "1", "", "my-client/9", clientSrcEnv, pinAPI, clientSrcEnv, false, 0, 0},
+		{"switched off", "", "", "0", "", defUserAgent, clientSrcDefault, defAPIVersion, clientSrcDefault, false, 0, 0},
+		{"UA pinned, identity file off: nothing can change", pinUA, "", "", "off", pinUA, clientSrcEnv, defAPIVersion, clientSrcDefault, false, 0, 0},
+		{"identity file off: npm moves the UA only", "", "", "", "off", "copilot/1.0.301 (client/github/cli linux v24.16.0) term/unknown", clientSrcAuto, defAPIVersion, clientSrcDefault, true, 0, 1},
 	} {
+		os.Remove(filepath.Join(dir, clientIdentFile))
+		reg.hits.Store(0)
+		reg.identHits.Store(0)
 		t.Setenv("COMET_USER_AGENT", c.ua)
+		t.Setenv("COMET_API_VERSION", c.api)
 		t.Setenv("COMET_CLIENT_AUTOUPDATE", c.auto)
+		ident := reg.srv.URL + "/identity"
+		if c.ident == "off" {
+			ident = "off"
+		}
+		t.Setenv("COMET_CLIENT_IDENTITY_URL", ident)
 		cfg, err := loadConfig(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -267,26 +335,36 @@ func TestClientVersionPinned(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		ci.run(ctx, time.Millisecond, time.Millisecond) // returns at once
-		wantUA := c.ua
-		if wantUA == "" {
-			wantUA = defUserAgent
+		cur := ci.cur.Load()
+		if ci.auto != c.auto2 || cur.ua != c.wantUA || cur.source != c.uaSrc || cur.apiVer != c.wantAPI || cur.apiSource != c.apiSrc {
+			t.Errorf("%s: auto=%v %+v", c.name, ci.auto, *cur)
 		}
-		if ci.auto || ci.userAgent() != wantUA || ci.cur.Load().source != c.src {
-			t.Errorf("%s: auto=%v %+v", c.name, ci.auto, *ci.cur.Load())
+		if ih, nh := reg.identHits.Load(), reg.hits.Load(); ih != c.identHits || nh != c.npmHits {
+			t.Errorf("%s: identity asked %d times, npm %d", c.name, ih, nh)
 		}
-	}
-	if n := reg.hits.Load(); n != 0 {
-		t.Fatalf("pinned identities asked the registry %d times", n)
+		// a pinned value is never stored for the other instance
+		if got := readShared(filepath.Join(dir, clientIdentFile)); got.CLIVersion == "1.0.50" || got.APIVersion == pinAPI {
+			t.Errorf("%s: pinned value stored: %+v", c.name, got)
+		}
 	}
 
 	t.Setenv("COMET_USER_AGENT", "")
+	t.Setenv("COMET_API_VERSION", "")
 	t.Setenv("COMET_CLIENT_AUTOUPDATE", "")
+	os.Unsetenv("COMET_CLIENT_IDENTITY_URL")
 	cfg, _ := loadConfig(nil)
-	if !cfg.ClientAutoUpdate || cfg.UserAgentSet || cfg.NPMRegistry != reg.srv.URL {
+	if !cfg.ClientAutoUpdate || cfg.UserAgentSet || cfg.APIVersionSet || cfg.NPMRegistry != reg.srv.URL || cfg.IdentityURL != defIdentityURL {
 		t.Fatalf("defaults: %+v", cfg)
 	}
-	if ci := newClientIdent(cfg); ci.cur.Load().version != "1.0.200" {
-		t.Fatalf("default config did not take up the stored version: %+v", *ci.cur.Load())
+	for _, v := range []string{"", " off ", "OFF"} {
+		t.Setenv("COMET_CLIENT_IDENTITY_URL", v)
+		if cfg, _ := loadConfig(nil); cfg.IdentityURL != "" {
+			t.Fatalf("COMET_CLIENT_IDENTITY_URL=%q gives %q", v, cfg.IdentityURL)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10"}`), 0o600)
+	if cur := newClientIdent(cfg).cur.Load(); cur.version != "1.0.200" || cur.apiVer != "2026-10-10" {
+		t.Fatalf("default config did not take up the stored identity: %+v", *cur)
 	}
 }
 
@@ -323,6 +401,7 @@ func TestIdentityHeaders(t *testing.T) {
 	t.Setenv("COMET_GITHUB_API_VERSION", "2099-01-01")
 	t.Setenv("COMET_INTEGRATION_ID", "some-integration")
 	t.Setenv("COMET_API_VERSION", "2099-02-02")
+	t.Setenv("COMET_CLIENT_IDENTITY_URL", "off")
 	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.NPMRegistry = reg.srv.URL })
 
 	// GitHub side: record what reaches the fake's copilot_internal endpoints
@@ -396,7 +475,8 @@ func TestIdentityHeaders(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
 	if st.Client["version"] != "1.0.130" || st.Client["source"] != "auto" || st.Client["auto_update"] != true ||
-		!strings.HasPrefix(fmt.Sprint(st.Client["user_agent"]), "copilot/1.0.130 ") {
+		!strings.HasPrefix(fmt.Sprint(st.Client["user_agent"]), "copilot/1.0.130 ") ||
+		st.Client["api_version"] != "2099-02-02" || st.Client["api_source"] != "env" {
 		t.Fatalf("/stats client: %v", st.Client)
 	}
 }
@@ -419,5 +499,201 @@ func TestGitHubHeadersDefaults(t *testing.T) {
 	}
 	if cfg.APIVersion != "2026-09-21" { // CLI 1.0.123's
 		t.Fatalf("Copilot API version default %q", cfg.APIVersion)
+	}
+}
+
+func TestAPIVersionAccept(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		v, cur string
+		ok     bool
+	}{
+		{"2026-10-01", "2026-09-21", true},
+		{"2026-12-11", "2026-09-21", true}, // within the margin
+		{"2026-12-12", "2026-09-21", false},
+		{"2027-01-01", "2026-09-21", false},
+		{"2026-09-21", "2026-09-21", false},
+		{"2026-09-20", "2026-09-21", false},
+		{"2026-02-30", "2026-01-01", false},
+		{"2026-13-01", "2026-01-01", false},
+		{"2026-9-30", "2026-01-01", false},
+		{"2026-09-3", "2026-01-01", false},
+		{"2026/10/01", "2026-01-01", false},
+		{"+026-10-01", "2026-01-01", false},
+		{"2026-10-01T00:00:00Z", "2026-01-01", false},
+		{" 2026-10-01", "2026-01-01", false},
+		{"", "2026-01-01", false},
+		{"2026-10-01", "garbage", false},
+	} {
+		if got := acceptAPIVersion(c.v, c.cur, now); got != c.ok {
+			t.Errorf("acceptAPIVersion(%q, %q) = %v", c.v, c.cur, got)
+		}
+	}
+}
+
+func TestClientIdentityFile(t *testing.T) {
+	reg := newFakeRegistry(t)
+	logs := captureLogs(t)
+	ctx := context.Background()
+	reg.latest("1.0.140")
+	fresh := func() *clientIdent {
+		c := newClientIdent(identCfg(reg, ""))
+		c.now = func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) }
+		return c
+	}
+	id := func(ver, api, integ string) string {
+		return fmt.Sprintf(`{"cli_version":%q,"api_version":%q,"integration_id":%q}`, ver, api, integ)
+	}
+	const integ = defIntegrationID
+	for _, c := range []struct {
+		name      string
+		status    int
+		body      string
+		ver, api  string // after the tick
+		src, aSrc string
+		npm       bool   // the npm check ran
+		log       string // in the log
+	}{
+		{"both newer", 200, id("1.0.130", "2026-11-01", integ), "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, false, `event="api version" old=2026-09-21 new=2026-11-01 source=identity`},
+		{"version newer only", 200, id("1.0.130", "2026-09-21", integ), "1.0.130", defAPIVersion, clientSrcIdentity, clientSrcDefault, false, `event="client version" old=1.0.123 new=1.0.130 source=identity`},
+		{"API version newer only", 200, id("1.0.123", "2026-11-01", integ), "1.0.123", "2026-11-01", clientSrcDefault, clientSrcIdentity, false, ""},
+		{"older: nothing, and no npm", 200, id("1.0.100", "2026-01-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, false, ""},
+		{"extra fields are ignored", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","package_sha512":"x","verified_at":"2026-12-09T03:00:00Z"}`, "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, false, ""},
+		{"changed integration id: nothing, no npm", 200, id("1.0.130", "2026-11-01", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, false, `integration_id=copilot-next in_use=copilot-developer-cli`},
+		{"bad date", 200, id("1.0.130", "2026-02-30", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "bad api_version"},
+		{"future date", 200, id("1.0.130", "2026-12-25", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "in the future"},
+		{"other major", 200, id("2.0.0", "2026-11-01", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "another major"},
+		{"pre-release", 200, id("1.0.130-1", "2026-11-01", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "bad cli_version"},
+		{"no integration id", 200, id("1.0.130", "2026-11-01", ""), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "no integration_id"},
+		{"bad JSON", 200, `{"cli_version":`, "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "not JSON"},
+		{"oversized", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","pad":"` + strings.Repeat("x", clientCheckMax) + `"}`, "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "too large"},
+		{"not found", 404, "", "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "HTTP 404"},
+	} {
+		reg.identReply(c.status, c.body)
+		reg.hits.Store(0)
+		ci := fresh()
+		logs()
+		ci.tick(ctx)
+		cur := ci.cur.Load()
+		if cur.version != c.ver || cur.apiVer != c.api || cur.source != c.src || cur.apiSource != c.aSrc ||
+			cur.ua != "copilot/"+c.ver+" (client/github/cli linux v24.16.0) term/unknown" {
+			t.Errorf("%s: %+v", c.name, *cur)
+		}
+		if npm := reg.hits.Load() > 0; npm != c.npm {
+			t.Errorf("%s: npm asked: %v", c.name, npm)
+		}
+		l := logs()
+		if !strings.Contains(l, c.log) {
+			t.Errorf("%s: log %q lacks %q", c.name, l, c.log)
+		}
+		if c.npm && !strings.Contains(l, `event="client identity check failed"`) {
+			t.Errorf("%s: failure not logged: %q", c.name, l)
+		}
+	}
+
+	// identity file and npm both down: nothing changes, both logged
+	reg.identReply(500, "x")
+	reg.reply(502, "x")
+	ci := fresh()
+	ci.tick(ctx)
+	if cur := ci.cur.Load(); cur.version != "1.0.123" || cur.apiVer != defAPIVersion {
+		t.Fatalf("both down: %+v", *cur)
+	}
+	if l := logs(); !strings.Contains(l, "client identity check failed") || !strings.Contains(l, "client version check failed") {
+		t.Fatalf("both down logged as %q", l)
+	}
+
+	// an older file does not move the identity back after a newer one
+	reg.ident("1.0.131", "2026-11-02", integ)
+	ci.tick(ctx)
+	reg.ident("1.0.130", "2026-11-01", integ)
+	ci.tick(ctx)
+	if cur := ci.cur.Load(); cur.version != "1.0.131" || cur.apiVer != "2026-11-02" {
+		t.Fatalf("went back: %+v", *cur)
+	}
+}
+
+// A request takes the UA and the API version of one identity, never one of
+// each, while identities change under it.
+func TestIdentityHeadersAtomic(t *testing.T) {
+	reg := newFakeRegistry(t)
+	captureLogs(t)
+	t.Setenv("COMET_USER_AGENT", "")
+	t.Setenv("COMET_API_VERSION", "")
+	t.Setenv("COMET_CLIENT_AUTOUPDATE", "")
+	t.Setenv("COMET_SHARED_DIR", "")
+	t.Setenv("COMET_INTEGRATION_ID", "")
+	t.Setenv("COMET_CLIENT_IDENTITY_URL", reg.srv.URL+"/identity")
+	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.NPMRegistry = reg.srv.URL })
+
+	// learned values reach Copilot requests and the model list
+	reg.ident("1.0.150", "2026-11-15", defIntegrationID)
+	h.s.client.tick(context.Background())
+	resp, out := h.do(t, "/v1/chat/completions", `{"model":"chat-m","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, out)
+	}
+	r := h.f.requests("/chat/completions")
+	for _, hd := range []http.Header{r[len(r)-1].header, h.s.catalogHeaders(&upstreamCred{bearer: "x"})} {
+		if hd.Get("User-Agent") != "copilot/1.0.150 (client/github/cli linux v24.16.0) term/unknown" || hd.Get("X-Github-Api-Version") != "2026-11-15" ||
+			hd.Get("Copilot-Integration-Id") != defIntegrationID {
+			t.Fatalf("headers: %v", hd)
+		}
+	}
+	resp, err := http.Get(h.srv.URL + "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Client map[string]any `json:"client"`
+	}
+	json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.Client["api_version"] != "2026-11-15" || st.Client["api_source"] != "identity" || st.Client["source"] != "identity" {
+		t.Fatalf("/stats client: %v", st.Client)
+	}
+
+	// pairs: 1.0.(150+i) goes with day i of December
+	c := h.s.client
+	pair := func(ua string) string {
+		_, v, _, _ := splitUA(ua)
+		p, _ := parseVersion(v)
+		if p[2] == 150 {
+			return "2026-11-15"
+		}
+		return fmt.Sprintf("2026-12-%02d", p[2]-150)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var bad atomic.Int32
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				hd := h.s.buildHeaders(http.Header{}, &upstreamCred{bearer: "x"}, &reqInfo{ep: epChat, requestID: "r"})
+				if ua := hd.Get("User-Agent"); hd.Get("X-Github-Api-Version") != pair(ua) {
+					bad.Add(1)
+				}
+			}
+		}()
+	}
+	c.now = func() time.Time { return time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) }
+	for i := 1; i <= 9; i++ {
+		c.apply(fmt.Sprintf("1.0.%d", 150+i), fmt.Sprintf("2026-12-%02d", i), clientSrcIdentity)
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	if n := bad.Load(); n > 0 {
+		t.Fatalf("%d requests mixed two identities", n)
+	}
+	if cur := c.cur.Load(); cur.version != "1.0.159" || cur.apiVer != "2026-12-09" {
+		t.Fatalf("end: %+v", *cur)
 	}
 }
