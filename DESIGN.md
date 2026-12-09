@@ -420,7 +420,9 @@ func (s *server) relay(w http.ResponseWriter, rc *http.ResponseController, up *h
 type streamState struct {
     mu        sync.Mutex  // 保护对 w 的写，保活定时器与拷贝循环共用
     boundary  bool        // 已写出的字节是否停在事件边界（以 "\n\n" 结尾）
-    lastData  int64       // 上次收到上游数据的时间
+    lastWrite time.Time   // 上次写给客户端的时间，保活也算；保活按它计（5.6）
+    ended     bool        // 流的最后一个事件已写出，之后不再保活
+    lastData  int64       // 上次读到上游数据的时间；空闲超时按它计
     timer     *time.Timer // time.AfterFunc，不占常驻 goroutine
     tail      [2048]byte  // 流末尾的滚动窗口，结束后扫一次取 usage 写日志
 }
@@ -437,10 +439,14 @@ type streamState struct {
 
 ### 5.6 保活
 
-- 只在上游响应头到达之后保活：SSE 流空闲超过 `COMET_KEEPALIVE`（默认 25 秒）且停在事件边界时，写一条 `: ping\n\n` 注释。
+- 只在上游响应头到达之后保活：SSE 流停在事件边界、且客户端已有 `COMET_KEEPALIVE`（默认 25 秒）没收到任何字节时，写一条 `: ping\n\n` 注释（Gemini 流写的是别的字节，见 13.9）。
+- 「没收到字节」按 comet 上次写给客户端的时间算（`lastWrite`，响应头和保活本身都算），不按上游上次来数据的时间算。过滤器会把上游的字节变成什么都不写：Gemini 翻译层丢掉没要求思考时的 `reasoning_text`，工具调用的参数要等闭合才发出（13.8.2），模型用一个工具调用写大文件时参数能流好几分钟。原来按上游读取计时，上游一直在发这些字节，comet 就一个保活都不发，客户端可能几分钟收不到一个字节。前面的代理把 300 秒没有数据的连接切掉，客户端拿到一个没有内容的 200。实测一天约 800 条 Gemini 流式请求这样结束，都在 301 到 303 秒之间。
+- 空闲超时仍按上游读取计（`lastData`）：上游什么都不发时照样在 `COMET_STREAM_IDLE_TIMEOUT` 后断开。保活不算上游数据，否则保活会把卡死的流无限挂住。
+- 过滤器写出流的最后一个事件后（Gemini 的结束块或错误事件，`filterEnd`）不再保活。之后上游再来的字节都被丢弃，按客户端计时的话保活会跟在结束块后面。
+- 透传（没有过滤器）每读到一块就写一块，两种计时没有差别。chat 与 Responses 的行过滤器只扣住半行，客户端那边仍停在两个事件之间，这时的保活是合法的。
 - 最初不做「上游响应头到达前先回 200」的提前提交，理由是它会让真实状态码失效，而 Copilot 的流式请求响应头回得很快。后来实测推理模型会压着响应头，于是加了可选的提前提交，见 14.8。
 - 非流式请求无法保活。README 里建议经过 CDN 的长请求使用流式。
-- 实现用一个 `time.AfterFunc` 定时器，在收到数据时重置；它同时承担空闲超时的计时，所以每条流没有额外的常驻 goroutine。
+- 实现用一个 `time.AfterFunc` 定时器，同时管保活和空闲超时，所以每条流没有额外的常驻 goroutine。拷贝循环只记时间，不碰定时器。定时器每次触发时：上游安静满空闲超时就取消上游；客户端安静满保活周期且停在事件边界就写保活；还没满就在满的那一刻再触发，所以客户端最多等一个保活周期（不在事件边界时等下一个周期）。`relay` 返回时在 `st.mu` 下置 `done`，此后定时器既不写也不再触发。
 
 ### 5.7 重试、超时、取消
 
@@ -831,8 +837,8 @@ COMET_LISTEN=0.0.0.0:8787 comet
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限 |
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等上游响应头的上限（14.8 从 120 秒调到 5 分钟，后来调到 10 分钟） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
-| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限 |
-| `COMET_KEEPALIVE` | `25s` | SSE 保活间隔，`0` 关闭 |
+| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限，按上游数据计 |
+| `COMET_KEEPALIVE` | `25s` | SSE 保活间隔，按客户端收到的字节计，`0` 关闭 |
 | `COMET_DRAIN_IDLE` | `5s` | 退出时给长连接回 `Connection: close` 的时长，见 9.7 |
 | `COMET_DRAIN_TIMEOUT` | `60s` | 优雅退出等待时间 |
 | `COMET_CAPTURE_DIR` 等 | 关 | 失败请求抽样，见 14.9 |
@@ -912,6 +918,7 @@ comet/
   fakeupstream_test.go    # 假 GitHub 与假 Copilot
   h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
   bodyreader_test.go      # body reader 读完即放、提前关、并发关；sends 关掉被丢下的重放
+  keepalive_test.go       # 保活按客户端收到字节的时间计、空闲超时按上游读取计；事件边界、最后一个事件之后，见 5.6、13.9
   firstcheck_gaps_test.go # 首次检查（4.1）：检查失败后 30 秒内的洪水、/copilot_internal/user 的单飞与验证、降级；ghSim 是可设状态码、可扣住调用的假 GitHub
   firstcheck_demote_test.go # 首次检查（4.1）：被拒的 token 不因 GitHub 5xx 的刷新重新算作已验证
   firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
@@ -978,7 +985,7 @@ comet/
 | 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等，用不带请求体的 GET 测，因为 net/http 要等请求体读完才察觉客户端断开（`firstcheck_test.go`）。第一次检查因 5xx、断连、超时失败后，30 秒内大量未验证 token 的请求：同时到达 GitHub 的不超过 4 个，其余等待后回 503（各协议形状、日志、计数），不用凭据的请求不问 GitHub，已验证的 token 始终照常；同一 token 的并发请求一次只问一次 GitHub；`/copilot_internal/user` 对同一新 token 的并发调用一次只有一个到达 GitHub，200 之后不再占名额、淘汰时与已验证的一组，401 照旧拒绝并退避；经它验证、后来被换 token 拒绝的账号降级；拉成功过目录、后来在处理函数里换 token 被拒的账号立即降级（`firstcheck_gaps_test.go`）。被拒的账号遇到 GitHub 502 的后台刷新仍是被拒、未验证，GitHub 重新接受后才恢复（`firstcheck_demote_test.go`）。`credential` 在名额全满时对未验证账号回 `errCheckBusy` 而不问 GitHub，后台刷新与已验证账号不占名额，名额在 GitHub 回答后归还；`noteVerdict` 的状态转换（`firstcheck_cred_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 请求体生命周期 | 上游走 HTTP/2 时，12 条打开着、还在回答的流不占预算，每条流占的堆不超过 512 KiB（HTTP/1.1 同样）；GOAWAY 后 Transport 用 `GetBody` 的重放、重换 token 后的重发与原请求逐字节相同，剥离 reasoning、清洗图片的重发是改过的字节，应答期间预算都为 0；上游先回 2xx、请求体还卡在流控上时，被应答的那个 reader 留着字节和额度，上游后来收到的字节与原请求相同；正常结束、客户端中途断开、上游中途重置、上游报错之后预算归零；被丢下的重放不占预算；reader 读完即放、`Close` 幂等、与读并发时不读已归还的缓冲（`h2body_test.go`、`bodyreader_test.go`） |
-| 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
+| 流 | 字节级逐字透传；保活只出现在事件边界（透传写出半个事件后不发，行过滤器扣住半行时照发）；空闲超时断开；上游持续发翻译后不产生输出的字节时，客户端每个保活周期收到一个保活且不被空闲超时切断，上游完全安静时保活照发、空闲超时照样断开；最后一个事件之后不再有保活；`relay` 返回后定时器不再写（`keepalive_test.go`、`regress_test.go`）；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
 | 泄漏检查 | 测试期间捕获全部日志输出与 `/stats`，断言不含任何测试 token 的子串 |
 | 登录 | `authorization_pending`、`slow_down`、成功、被拒 |
@@ -1726,7 +1733,11 @@ func (t *gemStream) flush(err error) []byte
 
 ### 13.9 保活
 
-- 时机与 5.6 相同：只在上游响应头到达之后，空闲超过 `COMET_KEEPALIVE` 且停在事件边界时发。
+- 时机与 5.6 相同：只在上游响应头到达之后，客户端已有 `COMET_KEEPALIVE` 没收到字节且停在事件边界时发，按 comet 的写出计时，不按上游的读取。
+- 上游有不少块翻译后什么都不写：`includeThoughts` 为假时的 `reasoning_text`；`reasoning_opaque`（存进 `sig`）；工具调用的 delta，在调用的参数闭合之前（排在它后面的完整调用也要等它），开了联网搜索时要等到这一轮结束；只有 `role`、空 `content` 或空 `delta` 的块；只带 `usage` 的块；`finish_reason` 块在没有待发调用时（结束块等 `[DONE]` 或 EOF 才写）；注释、`event:` 行、不是 JSON 对象的 `data:`；结束（`gsDone`）之后的一切。这些块持续到来时保活照发。
+- 翻译器只写完整的事件，所以保活不会落进半个事件：不显示的推理、参数还在累加的工具调用，在客户端看来只是两个完整的块之间暂时没有输出，保活块落在它们之间。上游安静时（例如并行调用之间）原来就会发这个空文本块，形状没有变化。
+- 结束块或错误事件写出后不再发（5.6）。数组形式在 `]` 之后不停在事件边界，本来就不会发。
+- 联网搜索的轮次之间（搜索、等预算、发下一轮请求）由 `withPings` 每 `min(COMET_KEEPALIVE, 5s)` 发一次，每一轮的流仍走 `relay`。
 - Gemini 流的保活内容不同，通过 `streamState.ping` 注入：
 
 | 形式 | 保活字节 | 原因 |
@@ -1736,7 +1747,7 @@ func (t *gemStream) flush(err error) []byte
 
 - 对照：内部 Gemini 代理 `keepalive.go` 默认发 `: ping`，它的下游是另一个网关而不是 SDK，所以不能作为 SDK 兼容的证据。
 - 非流式的 `generateContent` 无法保活，与 5.6 一致。
-- 空闲超时沿用 `COMET_STREAM_IDLE_TIMEOUT`，触发时走 13.8.2 的 `flush(errIdle)`。
+- 空闲超时沿用 `COMET_STREAM_IDLE_TIMEOUT`，按上游读取计，触发时走 13.8.2 的 `flush(errIdle)`。
 
 ### 13.10 错误映射
 
@@ -1958,8 +1969,8 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 | 凭据 | `x-goog-api-key`、`?key=`、`Authorization` 三种写法的 GitHub token 都通过；不是 GitHub token 的值回 401 `UNAUTHENTICATED`；日志里不出现 token |
 | 请求头 | 上游收到 CLI 身份头、`X-Initiator` 与 `Copilot-Vision-Request` 正确；`x-goog-*` 没有转发；`Accept` 按流式与否设置 |
 | 三种输出形式 | 非流式有 `Content-Length`；SSE 没有 `[DONE]`；数组形式是合法 JSON |
-| 保活 | 上游块间隔超过保活周期时，SSE 里出现空文本块而不是注释行，数组形式里出现的是空白 |
-| 空闲超时 | 输出 504 的错误事件后结束 |
+| 保活 | 上游块间隔超过保活周期时，SSE 里出现空文本块而不是注释行，数组形式里出现的是空白。上游每 3 毫秒发一块不显示的 `reasoning_text`、或参数慢慢写完的工具调用（开与不开联网搜索），持续十来个保活周期：客户端约每个周期收到一个保活，最长等待不到 6 个周期，流不被空闲超时切断，调用完整发出一次；要求思考时推理就是输出，不加保活；结束块之后上游扣着连接不发、错误事件之后上游还在发，都不再有保活（`keepalive_test.go`） |
+| 空闲超时 | 输出 504 的错误事件后结束；上游完全安静而保活在发时也一样 |
 | 模型列表 | `/v1beta/models` 是 Gemini 形状且不含 `gpt-x`；`/v1/models` 不带 Gemini 凭据时仍是 OpenAI 形状，带了则是 Gemini 形状；单个模型的 200 与 404 |
 | `countTokens` | 返回 `totalTokens`；不触达上游 |
 | 透传不受影响 | 现有的 chat 字节级透传用例在改动后原样通过 |
