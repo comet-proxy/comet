@@ -131,7 +131,10 @@ func nextByte(b []byte, i int, c byte, pat uint64) int {
 const swarHop = 32
 
 // marksAt returns the groups of the needles that start, or for .docx" end,
-// at the quote b[p].
+// at the quote b[p]. scanTopMarks (topmarks.go) skips the quotes whose next
+// two bytes start no wanted needle: a new needle needs its two bytes in
+// markLead, markLead2 and leadOf there, and in allNeedles (markers_test.go),
+// against which TestMarkNextExact checks them.
 func marksAt(b []byte, p int) markSet {
 	var hit markSet
 	if p >= 5 && b[p-1] == 'x' && string(b[p-5:p]) == ".docx" {
