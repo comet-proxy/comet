@@ -15,7 +15,7 @@ features that are on.
 | Variable | Default | |
 |---|---|---|
 | `COMET_LISTEN` | `127.0.0.1:8787` | ignored under systemd socket activation |
-| `COMET_MODEL_MAP` | – | aliases, e.g. `gpt-4o=gpt-4.1,fast=claude-haiku-4.5` |
+| `COMET_MODEL_MAP` | – | aliases, e.g. `gpt-4o=gpt-4.1,fast=claude-haiku-4.5`; not applied to `/v1/images/*` requests |
 
 **Limits and timeouts**
 
@@ -141,7 +141,7 @@ would otherwise fail. The other features are off.
 | SVG images | always / `COMET_SVG_RENDER` | text on / render off | Copilot takes raster images only, so on the Gemini endpoint an `image/svg+xml` part (inline, in a tool result, or downloaded) is never sent as an image. A small SVG (up to 32 KiB, UTF-8, no embedded raster images, not mostly path data) is sent as its markup, which models read well. With `COMET_SVG_RENDER` any other SVG is rendered to a PNG with ffmpeg's librsvg decoder, on white, long side 1024 px with the aspect of its `viewBox` (or absolute `width`/`height`). Each render runs under a 1.2 GB address-space limit and a 10 s timeout, at most 2 at once and 15 s per request, so filter chains or huge embedded images fail fast instead of taking gigabytes; external references (files, URLs) are not loaded. An SVG that is neither is handled like other unsupported content (a note with `COMET_STRIP_PARTS`). |
 | Download `fileData` URLs | `COMET_FETCH_URLS` | off | `fileData` parts with an http(s) URL are downloaded and treated as inline data: images, video (with video frames), docx, and text/JSON. This makes comet fetch addresses chosen by clients, so it is opt-in. Private, loopback, link-local and CGNAT addresses are blocked at connect time (this also covers redirects and DNS rebinding). Limits: `COMET_FETCH_MAX_BYTES` per file, 10 files and 64 MiB per request. Query strings never appear in logs or notes. |
 | Web search | `COMET_WEB_SEARCH` | off | See below. Each search is an extra Copilot request, which costs quota and time. |
-| Failed-request capture | `COMET_CAPTURE_DIR` | off | The files hold whole prompts, which may be private, so writing them to disk is your call. Request headers (API keys, tokens) and query strings are never saved. Samples are rate-limited per kind of failure, so a client retrying a broken request in a loop leaves a few files, and the directory is capped by count and size. Work happens only on the failure path, in a background writer; a full queue drops the sample. For Gemini requests the saved body is the translated chat request, which is what Copilot rejected. |
+| Failed-request capture | `COMET_CAPTURE_DIR` | off | The files hold whole prompts, which may be private, so writing them to disk is your call. Request headers (API keys, tokens) and query strings are never saved. Samples are rate-limited per kind of failure, so a client retrying a broken request in a loop leaves a few files, and the directory is capped by count and size. Work happens only on the failure path, in a background writer; a full queue drops the sample. For Gemini requests the saved body is the translated chat request, which is what Copilot rejected. Multipart image edits are not captured (the files are JSON). |
 
 ### Web search
 

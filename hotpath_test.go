@@ -68,6 +68,7 @@ var hotScanBudget = map[string]int{
 	"body.go:initiator":                  1, // messages: content of the last message
 	"images.go:server.fitImages":         1, // the translated body of a Gemini request
 	"gemini_req.go:extractDataURLImages": 2, // per tool result text
+	"imagesapi.go:mpDelim":               1, // images/edits: the multipart delimiters
 }
 
 // hotScanLoops lists the hot scans that may sit inside a loop. Anywhere else
@@ -75,6 +76,7 @@ var hotScanBudget = map[string]int{
 // markers), and the test fails.
 var hotScanLoops = map[string]string{
 	"gemini_req.go:extractDataURLImages": "resumes where the previous hit ended: one pass in total",
+	"imagesapi.go:mpDelim":               "resumes after the previous hit: one pass in total",
 }
 
 const scanHelp = `

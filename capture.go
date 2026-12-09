@@ -118,7 +118,7 @@ func (c *capturer) allow(key string, now time.Time) bool {
 
 // add samples one failed request. bb is retained until the file is written.
 func (c *capturer) add(ri *reqInfo, path string, status int, errBody []byte, bb *bodyBuf) {
-	if c == nil {
+	if c == nil || ri.ctype != "" { // a multipart body would not make a JSON capture
 		return
 	}
 	msg, _, _ := errorFields(errBody)
