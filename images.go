@@ -36,9 +36,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"image"
 	_ "image/gif" // image.Decode
 	_ "image/png" // image.Decode
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -359,16 +361,23 @@ func (r imgRef) payload(b []byte) string {
 	return s
 }
 
-// head returns about the first n base64 characters without copying the
-// whole payload (escaped slashes in that prefix are undone).
-// bodyscan: bounded: about n bytes from the start of a payload
-func (r imgRef) head(b []byte, n int) string {
+// b64Chars returns the payload as it stands in the body: after the comma of
+// a data URL, escapes not undone, nothing copied.
+func (r imgRef) b64Chars(b []byte) []byte {
 	in := interior(b, r.data)
 	if r.url {
 		if i := bytes.IndexByte(in[:min(len(in), 256)], ','); i >= 0 {
 			in = in[i+1:]
 		}
 	}
+	return in
+}
+
+// head returns about the first n base64 characters without copying the
+// whole payload (escaped slashes in that prefix are undone).
+// bodyscan: bounded: about n bytes from the start of a payload
+func (r imgRef) head(b []byte, n int) string {
+	in := r.b64Chars(b)
 	in = in[:min(len(in), n+n/8)]
 	if bytes.IndexByte(in, '\\') >= 0 {
 		in = bytes.ReplaceAll(in, []byte(`\/`), []byte("/"))
@@ -549,7 +558,137 @@ func (r imgRef) side(b []byte) int {
 	if n, ok := r.sideHeader(b); ok {
 		return n
 	}
+	if n, ok := r.sideJPEG(b); ok {
+		return n
+	}
 	return r.sideDecode(b)
+}
+
+// sideJPEG is side for a JPEG whose base64 is plain, without decoding the
+// window into a buffer: image.DecodeConfig reads the payload through a
+// b64Reader, which decodes 1024 characters at a time as the decoder asks for
+// bytes. The decoder stops after the frame header (JFIF) or at the start of
+// scan, so a photo whose EXIF block comes first costs that block, not 256
+// KiB. ok=false: not a JPEG, a header pngHeaderOK accepts, or a character
+// outside the alphabet where it matters; left to sideDecode.
+//
+// It gives what sideDecode gives. Let W be the first 256 KiB of the payload
+// cut to a multiple of 4, and W1 its first 4 KiB. A round of sideDecode
+// returns 0 when its window does not decode; when W1 (W) is plain, the first
+// (second) round decodes exactly W1 (W), as head's truncation and the cut
+// keep those characters and there is nothing to unescape. A plain prefix
+// decodes to the same bytes in every round and here. image.DecodeConfig
+// sniffs the same first bytes through Peek as through the bufio.Reader it
+// wraps a bytes.Reader in, and the JPEG decoder reads its input in order and
+// decides on the bytes it has read, however they are chunked. Every chunk
+// b64Reader decoded was plain (it gives up otherwise), so on the bytes it
+// gave:
+//   - DecodeConfig fails: every round of sideDecode fails at the same byte,
+//     runs out before it, or does not decode: 0;
+//   - it succeeds and b64Reader decoded no more than W1: the first round
+//     gives the same size once the rest of W1 is checked to be plain;
+//   - it succeeds and b64Reader decoded past W1: with all of W checked to be
+//     plain, the first round gives that size or fails for want of bytes, and
+//     then the second round gives it.
+//
+// The second round runs only for an FF D8 header and a payload of 4 KiB or
+// more; for a shorter one W is W1. pngHeaderOK, which sideDecode tries first
+// in each round, sees the same 24 bytes in both and is checked here.
+func (r imgRef) sideJPEG(b []byte) (int, bool) {
+	in := r.b64Chars(b)
+	w := in[:min(len(in), 256<<10)]
+	w = w[:len(w)/4*4]
+	k := min(len(w), 32)
+	if k < 4 || !b64Plain(w[:k]) {
+		return 0, false
+	}
+	var h [24]byte
+	n, _ := base64.StdEncoding.Decode(h[:], w[:k]) // plain, a multiple of 4: no error
+	if h[0] != 0xFF || h[1] != 0xD8 || pngHeaderOK(h[:n]) {
+		return 0, false
+	}
+	d := &b64Reader{src: w}
+	cfg, _, err := image.DecodeConfig(d)
+	if d.bad {
+		return 0, false
+	}
+	if err != nil {
+		return 0, true
+	}
+	end := len(w)
+	if d.pos <= 4<<10 {
+		end = min(end, 4<<10)
+	}
+	if !b64Plain(w[d.pos:end]) {
+		return 0, false
+	}
+	return max(cfg.Width, cfg.Height), true
+}
+
+// b64Reader gives the bytes that the plain base64 src decodes to, then
+// io.EOF, decoding a chunk at a time as they are read. It has Peek, so
+// image.DecodeConfig uses it as it is. A chunk with a character outside the
+// alphabet sets bad and ends the stream with errB64NotPlain.
+type b64Reader struct {
+	src  []byte // a multiple of 4 characters
+	pos  int    // src[:pos] is decoded
+	bad  bool
+	r, w int // buf[r:w]: decoded, not yet read
+	buf  [768]byte
+}
+
+var (
+	errB64NotPlain = errors.New("base64 not plain")
+	errB64Peek     = errors.New("peek beyond the buffer")
+)
+
+// more moves the unread bytes to the front of buf and decodes the next chunk
+// of src behind them.
+func (d *b64Reader) more() error {
+	if d.bad {
+		return errB64NotPlain
+	}
+	if d.pos == len(d.src) {
+		return io.EOF
+	}
+	n := copy(d.buf[:], d.buf[d.r:d.w])
+	d.r, d.w = 0, n
+	k := min(len(d.src)-d.pos, (len(d.buf)-n)/3*4)
+	if k == 0 {
+		return errB64Peek
+	}
+	c := d.src[d.pos : d.pos+k]
+	if !b64Plain(c) {
+		d.bad = true
+		return errB64NotPlain
+	}
+	m, _ := base64.StdEncoding.Decode(d.buf[n:], c) // plain, a multiple of 4: no error
+	d.w += m
+	d.pos += k
+	return nil
+}
+
+func (d *b64Reader) Read(p []byte) (int, error) {
+	if d.r == d.w {
+		if err := d.more(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, d.buf[d.r:d.w])
+	d.r += n
+	return n, nil
+}
+
+// Peek returns the next n bytes without reading them, or an error if fewer
+// remain, as bufio.Reader does; n up to 766 (image formats' magic strings
+// are a few bytes; the longest registered here is PNG's 8).
+func (d *b64Reader) Peek(n int) ([]byte, error) {
+	for d.w-d.r < n {
+		if err := d.more(); err != nil {
+			return d.buf[d.r:d.w], err
+		}
+	}
+	return d.buf[d.r : d.r+n], nil
 }
 
 // sideHeader is side for a PNG or GIF payload whose first 4 KiB are plain
@@ -567,12 +706,7 @@ func (r imgRef) side(b []byte) int {
 //     global colour table, if the flag in byte 10 says there is one, and
 //     fails (side 0) when the decoded prefix is shorter than that.
 func (r imgRef) sideHeader(b []byte) (int, bool) {
-	in := interior(b, r.data)
-	if r.url {
-		if i := bytes.IndexByte(in[:min(len(in), 256)], ','); i >= 0 {
-			in = in[i+1:]
-		}
-	}
+	in := r.b64Chars(b)
 	in = in[:min(len(in), 4<<10)]
 	if len(in) < 32 || !b64Plain(in[:32]) {
 		return 0, false
@@ -611,14 +745,24 @@ var b64Std = func() (t [256]bool) {
 	return
 }()
 
-// b64Plain reports whether s holds only base64 alphabet characters.
+// b64Plain reports whether s holds only base64 alphabet characters. Sixteen
+// bytes at a time, as two words: a byte is in the alphabet when it is below
+// 0x80 and is in 'a'..'z' with bit 5 set (a letter of either case), or is in
+// '/'..'9', or is '+' (b64Range).
 func b64Plain(s []byte) bool {
-	for len(s) >= 8 {
-		if !b64Std[s[0]] || !b64Std[s[1]] || !b64Std[s[2]] || !b64Std[s[3]] ||
-			!b64Std[s[4]] || !b64Std[s[5]] || !b64Std[s[6]] || !b64Std[s[7]] {
+	// the addends come from a variable so that they stay in registers: arm64
+	// builds a constant this wide in four instructions, at every use
+	k := b64Words
+	for len(s) >= 16 {
+		x, y := binary.LittleEndian.Uint64(s), binary.LittleEndian.Uint64(s[8:])
+		vx := b64Range(x|k.case_, k.loAZ, k.hiAZ) | b64Range(x, k.lo09, k.hi09) | b64Range(x, k.loPlus, k.hiPlus)
+		vy := b64Range(y|k.case_, k.loAZ, k.hiAZ) | b64Range(y, k.lo09, k.hi09) | b64Range(y, k.loPlus, k.hiPlus)
+		// &^x fails a byte of 0x80 or more, whatever its sums carried into
+		// the next byte; below 0x80 nothing carries
+		if vx&^x&vy&^y&k.top != k.top {
 			return false
 		}
-		s = s[8:]
+		s = s[16:]
 	}
 	for _, c := range s {
 		if !b64Std[c] {
@@ -627,6 +771,26 @@ func b64Plain(s []byte) bool {
 	}
 	return true
 }
+
+// b64Range sets the top bit of each byte of x that is in a range lo..hi
+// (below 0x80), given addl = 0x80-lo and addh = 0x7F-hi in every byte, when
+// all bytes of x are below 0x80: x+addl has the top bit of a byte set exactly
+// when the byte is at least lo, x+addh has it clear exactly when the byte is
+// at most hi, and neither sum carries into the next byte.
+func b64Range(x, addl, addh uint64) uint64 {
+	return (x + addl) &^ (x + addh)
+}
+
+// b64Words are b64Range's addends for 'a'..'z', '/'..'9' and '+'; case_
+// sets bit 5 of every byte and top marks the top bits.
+var b64Words = func() (k struct{ loAZ, hiAZ, lo09, hi09, loPlus, hiPlus, case_, top uint64 }) {
+	const ones = 0x0101010101010101
+	k.loAZ, k.hiAZ = (0x80-'a')*ones, (0x7F-'z')*ones
+	k.lo09, k.hi09 = (0x80-'/')*ones, (0x7F-'9')*ones
+	k.loPlus, k.hiPlus = (0x80-'+')*ones, (0x7F-'+')*ones
+	k.case_, k.top = 0x20*ones, 0x80*ones
+	return
+}()
 
 // sideDecode is side by decoding: the first 4 KiB of base64, and up to 256
 // KiB for a JPEG whose frame header comes after them.
