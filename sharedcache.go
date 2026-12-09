@@ -38,8 +38,8 @@ type sharedCache struct {
 }
 
 // lockBound bounds the wait for a shared directory's lock (lockFile): wait at
-// most wait, and after a wait that ran out go on without the lock for skip
-// without trying again. Zero fields take sharedLockWait and sharedLockSkip.
+// most wait, and after a wait that ran out, for skip, try once without
+// waiting. Zero fields take sharedLockWait and sharedLockSkip.
 type lockBound struct{ wait, skip time.Duration }
 
 // The lock is held only while a small file is written: a wait of seconds
@@ -50,8 +50,13 @@ const (
 )
 
 var (
-	sharedLockTimeouts atomic.Uint64 // waits for a shared directory's lock that ran out
-	sharedLockSkips    atomic.Uint64 // operations that did not try it, within sharedLockSkip of a timeout
+	// waits for a shared directory's lock that ran out, one per caller: an
+	// episode that finds several callers waiting counts each of them
+	sharedLockTimeouts atomic.Uint64
+	// operations within a skip whose one try found the lock held, and that
+	// went on without it: an update or store that wrote nothing, a remove
+	// that deleted unlocked
+	sharedLockSkips atomic.Uint64
 )
 
 type sharedEntry struct {
