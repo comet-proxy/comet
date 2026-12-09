@@ -168,8 +168,12 @@ func topPieces() []string {
 func TestTopMarksPlacement(t *testing.T) {
 	t.Parallel()
 	n := 0
+	var rs raceSample
 	for _, tpl := range topTemplates {
 		for _, p := range topPieces() {
+			if !rs.keep() {
+				continue
+			}
 			b := []byte(strings.ReplaceAll(tpl, "%s", p))
 			if !checkTopMarks(t, b, wantsNoAttach, wantsReq, []string{""}, true) {
 				return
@@ -193,6 +197,9 @@ func TestTopMarksPlacement(t *testing.T) {
 		} {
 			a := r.Replace(a)
 			for _, f := range []string{`{"model":"m","messages":%s}`, `{"input":%s,"model":"m"}`, `{"messages":%s}"image_url"`, `{"input":"text","input":%s}`, `{"messages":%s`} {
+				if !rs.keep() {
+					continue
+				}
 				b := []byte(strings.ReplaceAll(f, "%s", a))
 				if !checkTopMarks(t, b, wantsNoAttach, wantsFew, []string{""}, false) {
 					return
@@ -352,11 +359,15 @@ func TestTopMarksRealBodies(t *testing.T) {
 	r := rand.New(rand.NewSource(13))
 	const special = "[]{},\"\\: x1"
 	mut := rounds(200)
+	var rs raceSample
 	for _, c := range realBodies(24 << 10) {
 		if !checkTopMarks(t, c.body, wantsNoAttach, wantsAll, []string{"", "sess-1"}, true) {
 			return
 		}
 		for _, nd := range slices.Concat(allNeedles, []string{`"type": "image"`, `\"image_url\"`}) {
+			if !rs.keep() {
+				continue
+			}
 			for _, at := range []int{1, len(c.body) - 2, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
 				b := append(append(append([]byte(nil), c.body[:at]...), nd...), c.body[at:]...)
 				if !checkTopMarks(t, b, wantsFew, wantsFew, []string{""}, false) ||

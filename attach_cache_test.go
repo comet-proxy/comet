@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -137,9 +139,15 @@ var attachMimes = []string{docxMime, "application/octet-stream", "application/zi
 func TestAttachmentTextCacheMatchesReference(t *testing.T) {
 	forgetConversions()
 	s := docxServer()
-	for fname, raw := range attachFiles(t) {
+	var rs raceSample
+	files := attachFiles(t)
+	for _, fname := range slices.Sorted(maps.Keys(files)) { // sorted: the -race sample is the same each run
+		raw := files[fname]
 		for _, mime := range attachMimes {
 			for _, name := range attachNames {
+				if !rs.keep() {
+					continue
+				}
 				before := countsOf(s)
 				want, wantOK := attachmentTextRef(s, mime, name, raw)
 				mid := countsOf(s)
@@ -171,7 +179,8 @@ func TestConvertAttachmentsCacheMatchesReference(t *testing.T) {
 		ep   endpoint
 		body string
 	}
-	for fname, raw := range files {
+	for _, fname := range slices.Sorted(maps.Keys(files)) { // sorted: the -race sample is the same each run
+		raw := files[fname]
 		b64 := base64.StdEncoding.EncodeToString(raw)
 		for _, mime := range attachMimes {
 			url := "data:" + mime + ";base64," + b64
@@ -196,8 +205,13 @@ func TestConvertAttachmentsCacheMatchesReference(t *testing.T) {
 			}
 		}
 	}
-	changed := 0
+	changed, ran := 0, 0
+	var rs raceSample
 	for _, c := range bodies {
+		if !rs.keep() {
+			continue
+		}
+		ran++
 		before := countsOf(s)
 		want := convertAttachmentsRef(s, []byte(c.body), c.ep)
 		mid := countsOf(s)
@@ -217,8 +231,8 @@ func TestConvertAttachmentsCacheMatchesReference(t *testing.T) {
 			changed++
 		}
 	}
-	if changed < len(bodies)/5 {
-		t.Fatalf("only %d of %d bodies converted: the inputs are off", changed, len(bodies))
+	if changed < ran/5 {
+		t.Fatalf("only %d of %d bodies converted: the inputs are off", changed, ran)
 	}
 }
 

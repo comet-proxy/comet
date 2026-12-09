@@ -79,8 +79,12 @@ func TestMarkNextExactDocx(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		pres = pres[:1]
 	}
+	var rs raceSample
 	for _, pre := range pres {
 		for c := 0; c < 1<<16; c++ {
+			if !rs.keep() {
+				continue
+			}
 			for _, tail := range tails[1:] {
 				buf = append(append(append(buf[:0], pre...), '"', byte(c>>8), byte(c)), tail...)
 				check(buf, len(pre))
@@ -106,8 +110,12 @@ func attachPieces() []string {
 func TestTopMarksAttachPlacement(t *testing.T) {
 	t.Parallel()
 	n := 0
+	var rs raceSample
 	for _, tpl := range topTemplates {
 		for _, p := range attachPieces() {
+			if !rs.keep() {
+				continue
+			}
 			b := []byte(strings.ReplaceAll(tpl, "%s", p))
 			if !checkTopMarks(t, b, wantsAttach, wantsAttachReq, []string{""}, true) {
 				return
@@ -169,11 +177,15 @@ func TestTopMarksAttachRandom(t *testing.T) {
 func TestTopMarksAttachRealBodies(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(29))
+	var rs raceSample
 	for _, c := range realBodies(24 << 10) {
 		if !checkTopMarks(t, c.body, wantsAttach, wantsAttachReq, []string{"", "sess-1"}, true) {
 			return
 		}
 		for _, nd := range slices.Concat(allNeedles, []string{`a.docx\"`, `"x.docx"`}) {
+			if !rs.keep() {
+				continue
+			}
 			for _, at := range []int{1, len(c.body) - 2, len(c.body) - 1, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
 				b := append(append(append([]byte(nil), c.body[:at]...), nd...), c.body[at:]...)
 				if !checkTopMarks(t, b, wantsAttach, wantsAttachReq[:2], []string{""}, false) ||

@@ -184,16 +184,17 @@ func jpegCrafted() map[string][]byte {
 
 // sideCheck compares side with sideRef on one payload, bare and as data URLs.
 type sideCheck struct {
-	t       *testing.T
-	n, seen int
-	paths   map[string]int // sideJPEG outcomes
-	urls    []string
+	t     *testing.T
+	n     int
+	rs    raceSample
+	paths map[string]int // sideJPEG outcomes
+	urls  []string
 }
 
 func (c *sideCheck) one(payload string, url bool) {
 	c.t.Helper()
-	if c.seen++; raceEnabled && c.seen%4 != 0 {
-		return // a quarter of them, for time: there is no concurrency here
+	if !c.rs.keep() {
+		return
 	}
 	body := []byte(`"` + payload + `"`)
 	ref := imgRef{data: span{0, len(body)}, url: url}

@@ -179,9 +179,13 @@ func TestMarksPlacement(t *testing.T) {
 	pads := []string{"", `"`, `x`, `c`, `\`, ` `, `{"a":"b"}`, strings.Repeat("QUJD", 40), strings.Repeat(`"`, 9), strings.Repeat("p", 9), `ppr`, `app`,
 		strings.Repeat("p", 150), strings.Repeat("pr", 90), strings.Repeat("ap", 90), strings.Repeat("p", 80) + "wordprocessingm"} // the last four: dense enough for the fallback of attachWords
 	n := 0
+	var rs raceSample
 	for _, nd := range allNeedles {
 		for cut := 0; cut <= len(nd); cut++ {
 			for _, pad := range pads {
+				if !rs.keep() {
+					continue
+				}
 				sameMarks(t, []byte(pad+nd[:cut]))          // at the end, whole or cut
 				sameMarks(t, []byte(nd[cut:]+pad))          // at the start, whole or cut
 				sameMarks(t, []byte(pad+nd[:cut]+nd))       // a false start, then the needle
@@ -189,6 +193,9 @@ func TestMarksPlacement(t *testing.T) {
 				n += 4
 			}
 			for _, other := range allNeedles {
+				if !rs.keep() {
+					continue
+				}
 				sameMarks(t, []byte(nd[:cut]+other))
 				sameMarks(t, []byte(other+nd[cut:]))
 				sameMarks(t, []byte(nd[:cut]+other+nd[cut:]))
@@ -256,12 +263,16 @@ func TestMarksRandom(t *testing.T) {
 func TestMarksRealBodies(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(7))
+	var rs raceSample
 	for _, c := range realBodies(16 << 10) {
 		sameMarks(t, c.body)
 		if c.name != "chat image last" && oldMarks(c.body)&^mkToolResult != 0 {
 			t.Fatalf("%s: the body is meant to be free of markers, has %06b", c.name, oldMarks(c.body))
 		}
 		for _, nd := range allNeedles {
+			if !rs.keep() {
+				continue
+			}
 			for _, at := range []int{0, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
 				b := append(append(append([]byte(nil), c.body[:at]...), nd...), c.body[at:]...)
 				sameMarks(t, b)
