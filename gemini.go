@@ -30,11 +30,11 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 			s.writeError(w, epGemini, 405, "", "method not allowed")
 			return true
 		}
-		r, ok := s.admit(w, r, epGemini)
+		ca, ok := s.admit(w, r, epGemini)
 		if !ok {
 			return true
 		}
-		s.serveGeminiModels(w, r, "")
+		s.serveGeminiModels(w, ca, "")
 		return true
 	}
 	if !strings.HasPrefix(rest, "/models/") {
@@ -49,14 +49,14 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 			s.writeError(w, epChat, 405, "invalid_request_error", "method not allowed")
 			return true
 		}
-		r, ok := s.admit(w, r, epChat)
+		ca, ok := s.admit(w, r, epChat)
 		if !ok {
 			return true
 		}
-		s.serveModel(w, r, model)
+		s.serveModel(w, ca, model)
 		return true
 	}
-	r, ok := s.admit(w, r, epGemini)
+	ca, ok := s.admit(w, r, epGemini)
 	if !ok {
 		return true
 	}
@@ -65,7 +65,7 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 			s.writeError(w, epGemini, 405, "", "method not allowed")
 			return true
 		}
-		s.serveGeminiModels(w, r, model)
+		s.serveGeminiModels(w, ca, model)
 		return true
 	}
 	var act gemAction
@@ -99,10 +99,10 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 	s.stats.inflight.Add(1)
 	defer s.stats.inflight.Add(-1)
 	if act == gemCount {
-		s.handleGeminiCount(w, r)
+		s.handleGeminiCount(w, r) // an estimate: needs no account
 		return true
 	}
-	s.handleGemini(w, r, model, act, queryHas(r.URL.RawQuery, "alt", "sse"))
+	s.handleGemini(w, r, ca, model, act, queryHas(r.URL.RawQuery, "alt", "sse"))
 	return true
 }
 
@@ -127,7 +127,7 @@ func queryParam(raw, key string) string {
 
 func queryHas(raw, key, val string) bool { return queryParam(raw, key) == val }
 
-func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model string, act gemAction, sse bool) {
+func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *clientAcct, model string, act gemAction, sse bool) {
 	start := time.Now()
 	ctx := r.Context()
 	le := logEntry{ep: epGemini.String()}
@@ -174,7 +174,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 		s.bud.release(extra) // whatever is still held of the translation reservation
 	}()
 	le.in = int64(len(bb.b))
-	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id"), acct: client(ctx)}
+	ri := &reqInfo{ep: epGemini, model: model, stream: act == gemStreamGenerate, requestID: r.Header.Get("X-Request-Id"), acct: ca}
 	if ri.requestID == "" {
 		ri.requestID = newUUID()
 	}
@@ -526,8 +526,8 @@ func geminiModels(cat *catalog) *gemModels {
 	return c
 }
 
-func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request, single string) {
-	cat := &client(r.Context()).cat
+func (s *server) serveGeminiModels(w http.ResponseWriter, ca *clientAcct, single string) {
+	cat := &ca.cat
 	c := geminiModels(cat)
 	body := c.list
 	if single != "" {

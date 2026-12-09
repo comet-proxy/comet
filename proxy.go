@@ -44,7 +44,7 @@ func (le *logEntry) setGemUsage(u gemUsage) {
 }
 
 // handleGenerate serves the chat / responses / messages / embeddings endpoints.
-func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpoint) {
+func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ca *clientAcct, ep endpoint) {
 	start := time.Now()
 	ctx := r.Context()
 	le := logEntry{ep: ep.String()}
@@ -80,7 +80,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 	defer releaseHeld()
 	le.in = int64(len(bb.b))
 
-	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id"), acct: client(ctx)}
+	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id"), acct: ca}
 	if ep == epResponses && strings.HasSuffix(r.URL.Path, "/compact") {
 		ri.compact = true
 		le.ep = "responses_compact"

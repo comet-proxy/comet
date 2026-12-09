@@ -199,7 +199,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
 - `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
 - 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
 - 并发（2026-12-09 加入）：命中不再拿锁。`m` 是 `sync.Map`（Go 1.24 起是并发哈希前缀树，`Load` 无锁）；对 `m` 的每次改动（新建、淘汰、`sweep`）都在 `mu` 内，所以 `n` 精确，`list`、`sweep`、淘汰在 `mu` 内 `Range` 看到的是固定的一组条目，`count` 直接读 `n`。淘汰只挡住同时发生的其它未命中，不挡命中；它把空闲账号的 `lastUsed` 读一遍放进复用的暂存切片，用 `slices.SortFunc` 排序后删掉最旧的 n 个，与原来选中的账号相同（`clients_ref_test.go` 保留旧实现作对照），不再分配。`clients_bench_test.go` 实测（并发 4）：1024 个已缓存 token 的并发命中 `BenchmarkClientGetParallel` 76–122 → 10.2–10.9 ns；每 256 次查找来一个新 token、缓存已满的 `BenchmarkClientGetParallelChurn` 233–264 → 61–100 ns；单线程 `BenchmarkClientLookup` 不变（196–206 ns）。`sync.RWMutex` 只到 92–110 ns（读者计数所在的缓存行在核间来回），分 16 片的互斥锁 62–69 ns；写时复制的 `atomic.Pointer[map]` 命中最快（8 ns），但每个新 token 都要复制整张表，新 token 占 1/16 时每次查找 3.5–4.2 µs，所以没选。
-- 没有处理的代价：`admit` 每个请求仍有两次分配（`context.WithValue` 与 `r.WithContext`；`http.Request` 的 context 只能经 `WithContext` 换，无法省掉其中一次而不改调用方取账号的方式）。
+- 账号不再经 context 传递（2026-12-09 改）：`admit` 返回 `(*clientAcct, bool)`，调用处把账号作为参数交给处理函数（`handleGenerate`、`handleGemini`、`serveModels`、`serveModel`、`serveGeminiModels`、`serveAlphaSearch`；两个 count_tokens 只做估算，不用账号）。原来每个请求的两次分配（`context.WithValue` 与 `r.WithContext` 复制整个 `http.Request`）因此省掉：`TestBodyAllocBudget` 里每种请求都少分配 368 B。
 
 ### 4.2 每个账号的模型目录（`models.go`）
 
@@ -1932,7 +1932,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - **下一轮申请不到预算**：等待 5 秒后仍不够（或新请求体比整个预算还大）时，不再发下一轮。非流式客户端还没收到任何响应，回 503、`Retry-After: 5`，消息与普通请求相同（"server busy, retry later"，Gemini 错误格式）；流式响应已经开始，改不了状态码，和后续轮次上游失败时一样在流里发一个错误事件（code 503）后结束。访问日志的 err 记为 `web search follow-up: request body budget exhausted`。等待期间客户端断开则直接结束。
 - **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
 - **搜索本身**：用客户端自己的账号经 `sendSide` 调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
-- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。
+- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。请求体上限仍是 1 MiB（不跟 `COMET_MAX_BODY`），读取方式与其它入口相同（`readBody`：池化缓冲、读取停滞超时），读取期间计入请求体预算（见 6.2）；解析出搜索要用的字段、拼好提示词后立即归还，搜索期间只占搜索请求本身的预算。读不到时：超过 1 MiB 回 413，5 秒内申请不到预算（或请求体比整个预算还大）回 503、`Retry-After: 5`，其它读取失败回 400；错误格式不变（`{"error":{"message","type":"invalid_request_error"}}`）。
 - **实测**（gemini-3.8-flash，搜索模型 gpt-6-luna）：问最近一场 F1 大奖赛，模型搜了两次，答出 2026-11-29 卡塔尔站的结果。每次搜索约 6 秒、0.9 万到 1.5 万 token。用 gpt-5.4-nano 做搜索模型时答出的是 2024 年的旧结果，所以默认改成 gpt-6-luna。流式和非流式都验证过，客户端看不到隐藏的函数调用。
 
 ### 14.4 媒体
