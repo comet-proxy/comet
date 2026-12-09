@@ -209,7 +209,6 @@ func shaHex(s string) string {
 }
 
 func TestGeminiLargeRequestUnchanged(t *testing.T) {
-	t.Parallel()
 	recs := gemLargeRecords(gemGoldenOptSets())
 	if got := shaHex(recs); got != gemLargeRecordsSHA {
 		t.Fatalf("large requests translate differently: records hash %s, want %s\n%s", got, gemLargeRecordsSHA, recs)

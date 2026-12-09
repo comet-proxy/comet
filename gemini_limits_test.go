@@ -241,10 +241,7 @@ func checkSkipContents(t *testing.T, b []byte) {
 
 func TestSkipContentsCountsWhatTranslatorReads(t *testing.T) {
 	t.Parallel()
-	n := 30000
-	if testing.Short() || raceEnabled {
-		n = 3000
-	}
+	n := rounds(30000)
 	r := rand.New(rand.NewSource(1))
 	odd, merged, bad := 0, 0, 0
 	notStrict := regexp.MustCompile(`"model"( "|,,|:|,})`)
@@ -298,11 +295,7 @@ func TestScanGeminiTopMatchesScanTop(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(2))
 	keys := append(gemTopKeys[:], "model", "x")
-	n := 20000
-	if raceEnabled {
-		n = 3000
-	}
-	for range n {
+	for range rounds(20000) {
 		var b strings.Builder
 		b.WriteString("{")
 		for i, n := 0, r.Intn(5); i < n; i++ {
@@ -342,7 +335,6 @@ func TestScanGeminiTopMatchesScanTop(t *testing.T) {
 // Every content goes through contentParts, a part at a time: the golden
 // records must not change.
 func TestGeminiGoldenStreamed(t *testing.T) {
-	t.Parallel()
 	sets := gemGoldenOptSets()
 	cases := gemGoldenCases(t)
 	var want []string
@@ -535,17 +527,13 @@ func TestGeminiLimits(t *testing.T) {
 func TestValueCountAtMostBytes(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(5))
-	n := 20000
-	if raceEnabled {
-		n = 2000
-	}
 	val := func() string {
 		if r.Intn(3) == 0 {
 			return string(walkRandDoc(r))
 		}
 		return walkFrags[r.Intn(len(walkFrags))]
 	}
-	for range n {
+	for range rounds(20000) {
 		var b strings.Builder
 		b.WriteString(`{"tools":[`)
 		for i, nt := 0, r.Intn(4); i < nt; i++ {
@@ -1063,11 +1051,8 @@ func TestNameMapMatchesScan(t *testing.T) {
 	r := rand.New(rand.NewSource(4))
 	long := strings.Repeat("y", 60)
 	parts := []string{"a", "a.", "a_", "_2", "_3", "2", ".", "-", long, long, "b", "_1", "_10", "x", "ab", "abc", "abd"}
-	rounds := 2000
-	if raceEnabled {
-		rounds = 300
-	}
-	for range rounds {
+	n := rounds(2000)
+	for range n {
 		m := newNameMap()
 		up, taken := map[string]string{}, map[string]string{}
 		clear(cutBy)
@@ -1091,7 +1076,7 @@ func TestNameMapMatchesScan(t *testing.T) {
 			}
 		}
 	}
-	if shared < rounds/4 {
+	if shared < n/4 {
 		t.Fatalf("only %d names went to a cut prefix shared by other bases: the test no longer covers it", shared)
 	}
 }
