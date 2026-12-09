@@ -345,7 +345,7 @@ func isAlphaSearchPath(p string) bool {
 	return p == "/alpha/search" || strings.HasSuffix(p, "/codex/alpha/search")
 }
 
-func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request) {
+func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request, ca *clientAcct) {
 	start := time.Now()
 	le := logEntry{ep: "alpha_search", id: newUUID(), model: s.cfg.SearchModel}
 	defer func() {
@@ -385,7 +385,7 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request) {
 		sess = hashStr(le.id)
 	}
 	s.stats.alphaSearches.Add(1)
-	res, err := s.webSearch(r.Context(), client(r.Context()).a, alphaSearchPrompt(body), size, sess)
+	res, err := s.webSearch(r.Context(), ca.a, alphaSearchPrompt(body), size, sess)
 	if err != nil {
 		s.stats.searchErrors.Add(1)
 		fail(502, "web search failed: "+err.Error())

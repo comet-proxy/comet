@@ -117,14 +117,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if gem {
 				mep = epGemini
 			}
-			r, ok := s.admit(w, r, mep)
+			ca, ok := s.admit(w, r, mep)
 			if !ok {
 				return
 			}
 			if gem {
-				s.serveGeminiModels(w, r, "")
+				s.serveGeminiModels(w, ca, "")
 			} else {
-				s.serveModels(w, r)
+				s.serveModels(w, ca)
 			}
 			return
 		}
@@ -140,11 +140,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.cfg.WebSearch && isAlphaSearchPath(path) {
-			r, ok := s.admit(w, r, epChat)
+			ca, ok := s.admit(w, r, epChat)
 			if !ok {
 				return
 			}
-			s.serveAlphaSearch(w, r)
+			s.serveAlphaSearch(w, r, ca)
 			return
 		}
 		s.writeError(w, epChat, 404, "not_found_error", "unknown path "+r.URL.Path)
@@ -154,7 +154,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, ep, 405, "invalid_request_error", "method not allowed")
 		return
 	}
-	r, ok := s.admit(w, r, ep)
+	ca, ok := s.admit(w, r, ep)
 	if !ok {
 		return
 	}
@@ -169,15 +169,16 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.stats.inflight.Add(1)
 	defer s.stats.inflight.Add(-1)
 	if ep == epCount {
-		s.handleCount(w, r)
+		s.handleCount(w, r) // an estimate: needs no account
 		return
 	}
-	s.handleGenerate(w, r, ep)
+	s.handleGenerate(w, r, ca, ep)
 }
 
-func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
+// serveModels answers OpenAI's GET /v1/models from the account's catalog.
+func (s *server) serveModels(w http.ResponseWriter, ca *clientAcct) {
 	body := []byte(`{"object":"list","data":[]}`)
-	if p := client(r.Context()).cat.rendered.Load(); p != nil {
+	if p := ca.cat.rendered.Load(); p != nil {
 		body = *p
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -186,8 +187,8 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveModel answers OpenAI's GET /v1/models/{id} from the account's catalog.
-func (s *server) serveModel(w http.ResponseWriter, r *http.Request, id string) {
-	if p := client(r.Context()).cat.rendered.Load(); p != nil {
+func (s *server) serveModel(w http.ResponseWriter, ca *clientAcct, id string) {
+	if p := ca.cat.rendered.Load(); p != nil {
 		b := *p
 		var m [1]member
 		var found span

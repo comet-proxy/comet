@@ -131,14 +131,6 @@ func (c *clientAccounts) sweep(now time.Time) {
 
 func (c *clientAccounts) count() int { return int(c.n.Load()) }
 
-type clientKey struct{}
-
-// client returns the request's account; admit put it in the context.
-func client(ctx context.Context) *clientAcct {
-	ca, _ := ctx.Value(clientKey{}).(*clientAcct)
-	return ca
-}
-
 // presentedKeys lists every credential the request carries, in the order
 // they are tried. It is small enough to inline, so the backing array lives in
 // the caller's frame unless the caller keeps the slice.
@@ -175,11 +167,13 @@ func hasGeminiCreds(r *http.Request) bool {
 	return r.Header.Get("X-Goog-Api-Key") != "" || queryParam(r.URL.RawQuery, "key") != ""
 }
 
-// admit finds the request's GitHub token and returns the request with its
-// account in the context. comet checks nothing itself; it only answers 401
-// when there is no GitHub token to send, or when GitHub refuses the one sent.
-// On false the error has been written.
-func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*http.Request, bool) {
+// admit finds the request's GitHub token and returns its account, which the
+// caller hands to the handler as an argument: putting it in the request's
+// context would cost a context node and a copy of the request on every
+// request. comet checks nothing itself; it only answers 401 when there is no
+// GitHub token to send, or when GitHub refuses the one sent. On false the
+// error has been written and the account is nil.
+func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*clientAcct, bool) {
 	gemini := ep == epGemini || ep == epGeminiCount
 	typ := "authentication_error"
 	if gemini {
@@ -193,14 +187,14 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*ht
 	}
 	if ca == nil {
 		s.writeError(w, ep, 401, typ, "send your GitHub token (gho_, ghu_ or github_pat_) as the API key")
-		return r, false
+		return nil, false
 	}
 	ca.a.lastUsed.Store(time.Now().UnixNano())
 	if err := s.ensureCatalog(r.Context(), ca); errors.Is(err, errCredRejected) {
 		s.writeError(w, ep, 401, typ, "GitHub rejected the token, or the account has no Copilot access")
-		return r, false
+		return nil, false
 	}
-	return r.WithContext(context.WithValue(r.Context(), clientKey{}, ca)), true
+	return ca, true
 }
 
 // ensureCatalog loads the account's model list. The first request of a new
