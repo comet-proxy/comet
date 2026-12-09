@@ -55,8 +55,9 @@ INTEGRATION_RE = re.compile(rb"""=\s*(["'`])""" + re.escape(INTEGRATION_ID.encod
 UA_MARK = b") term/"  # copilot/<ver> (client/github/cli <os> <node>) term/<term>
 # case-sensitive: the lowercase x-github-api-version is GitHub REST's, not Copilot's
 API_RE = re.compile(rb"X-GitHub-Api-Version(\d{4}-\d{2}-\d{2})")
-# X.Y.Z without leading zeros (npm would not publish 1.0.0130)
-VERSION_RE = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
+# X.Y.Z without leading zeros (npm would not publish 1.0.0130); ASCII digits
+# only ([0-9], not \d, which matches any Unicode digit in a str pattern)
+VERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
 MAX_JSON = 4 << 20
 MAX_TARBALL = 1 << 30
@@ -75,7 +76,7 @@ def version_tuple(v):
 
 
 def api_date(v, today=None):
-    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v):
         raise Fail(f"not a YYYY-MM-DD API version: {v!r}")
     try:
         d = datetime.date.fromisoformat(v)

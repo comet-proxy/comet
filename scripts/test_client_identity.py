@@ -125,7 +125,8 @@ class Checks(unittest.TestCase):
         self.assertEqual(ci.latest_from_tags({"latest": "1.0.123", "prerelease": "1.0.124-3"}), "1.0.123")
         self.assertEqual(ci.latest_from_tags({"latest": "1.0.0"}), "1.0.0")
         for tags in [{}, {"latest": "1.0.124-3"}, {"latest": "v1.0.1"}, {"latest": "1.0"}, {"latest": 1}, [],
-                     {"latest": "1.0.0130"}, {"latest": "01.0.1"}, {"latest": "1.00.1"}]:
+                     {"latest": "1.0.0130"}, {"latest": "01.0.1"}, {"latest": "1.00.1"},
+                     {"latest": "1.0.\u0661\u0662"}]:  # Arabic-Indic digits: ASCII only
             with self.subTest(tags=tags), self.assertRaises(ci.Fail):
                 ci.latest_from_tags(tags)
 
@@ -146,7 +147,7 @@ class Checks(unittest.TestCase):
     def test_api_date(self):
         today = datetime.date(2026, 12, 9)
         self.assertEqual(ci.api_date("2026-12-11", today), datetime.date(2026, 12, 11))
-        for v in ["2026-12-12", "2026-9-01", "20261001", "2026-10-01x", "", None]:
+        for v in ["2026-12-12", "2026-9-01", "20261001", "2026-10-01x", "", None, "2026-10-\u0660\u0661"]:
             with self.subTest(v=v), self.assertRaises(ci.Fail):
                 ci.api_date(v, today)
 
