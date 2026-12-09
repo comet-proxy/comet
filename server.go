@@ -151,7 +151,21 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			s.serveAlphaSearch(w, r, ca)
+			// under the concurrency limit and counted like the POST
+			// endpoints below; the refusal in this endpoint's own shape
+			select {
+			case s.sem <- struct{}{}:
+				defer func() { <-s.sem }()
+			default:
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, 503, []byte(`{"error":{"message":"too many concurrent requests","type":"invalid_request_error"}}`))
+				return
+			}
+			s.stats.inflight.Add(1)
+			defer s.stats.inflight.Add(-1)
+			sw := &statusWriter{ResponseWriter: w}
+			s.serveAlphaSearch(sw, r, ca)
+			s.stats.requests.add("alpha_search " + strconv.Itoa(sw.status))
 			return
 		}
 		s.writeError(w, epChat, 404, "not_found_error", "unknown path "+r.URL.Path)
@@ -181,6 +195,30 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.handleGenerate(w, r, ca, ep)
 }
+
+// statusWriter records the status a handler answers with, for a handler that
+// keeps its log entry to itself (serveAlphaSearch). Unwrap lets
+// http.ResponseController reach the connection through it.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // serveModels answers OpenAI's GET /v1/models from the account's catalog.
 func (s *server) serveModels(w http.ResponseWriter, ca *clientAcct) {

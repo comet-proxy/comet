@@ -539,7 +539,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 - `net/http` 自带的 `http.Server`，`MaxHeaderBytes` 64KB，`IdleTimeout` 120 秒，不设 `WriteTimeout`（流式响应由每次写的期限控制）。
 - 同时支持 HTTP/1.1 和明文 HTTP/2（`Server.Protocols` 打开 `UnencryptedHTTP2`），前置代理用 h2c 回源时一条连接即可承载全部流。
-- 并发上限 `COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现；超过立即回 503。
+- 并发上限 `COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现（`s.sem`）；超过立即回 503，带 `Retry-After: 1`，消息 `too many concurrent requests`。覆盖全部 POST 端点：chat、responses（含 compact）、messages、两个 count_tokens、embeddings、Gemini 的 `generateContent`、`streamGenerateContent`、`countTokens`，以及 `/v1/alpha/search`；拿到名额的请求计入 `stats.inflight`。GET 端点（模型列表、`/copilot_internal/user`、`/healthz`、`/stats`、`/metrics`）不占名额。名额在 `admit` 之后才拿，新 token 的首次检查另有上限（见 4.1）。`/v1/alpha/search` 以前在拿名额之前就返回，不受上限约束，也不计入 `inflight` 和 `requests`（2026-12-09 改，见 14.3）。
 - 路由用一个 `switch` 匹配路径，不用 `ServeMux` 的模式匹配，热路径上少一次分配。
 
 ### 6.6 热路径上不分配的地方
@@ -1938,7 +1938,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - **下一轮申请不到预算**：等待 5 秒后仍不够（或新请求体比整个预算还大）时，不再发下一轮。非流式客户端还没收到任何响应，回 503、`Retry-After: 5`，消息与普通请求相同（"server busy, retry later"，Gemini 错误格式）；流式响应已经开始，改不了状态码，和后续轮次上游失败时一样在流里发一个错误事件（code 503）后结束。访问日志的 err 记为 `web search follow-up: request body budget exhausted`。等待期间客户端断开则直接结束。
 - **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
 - **搜索本身**：用客户端自己的账号经 `sendSide` 调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
-- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。请求体上限仍是 1 MiB（不跟 `COMET_MAX_BODY`），读取方式与其它入口相同（`readBody`：池化缓冲、读取停滞超时），读取期间计入请求体预算（见 6.2）；解析出搜索要用的字段、拼好提示词后立即归还，搜索期间只占搜索请求本身的预算。读不到时：超过 1 MiB 回 413，5 秒内申请不到预算（或请求体比整个预算还大）回 503、`Retry-After: 5`，其它读取失败回 400；错误格式不变（`{"error":{"message","type":"invalid_request_error"}}`）。
+- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。请求体上限仍是 1 MiB（不跟 `COMET_MAX_BODY`），读取方式与其它入口相同（`readBody`：池化缓冲、读取停滞超时），读取期间计入请求体预算（见 6.2）；解析出搜索要用的字段、拼好提示词后立即归还，搜索期间只占搜索请求本身的预算。读不到时：超过 1 MiB 回 413，5 秒内申请不到预算（或请求体比整个预算还大）回 503、`Retry-After: 5`，其它读取失败回 400；错误格式不变（`{"error":{"message","type":"invalid_request_error"}}`）。和其它 POST 端点一样受并发上限约束（见 6.5，2026-12-09 起）：`admit` 之后拿 `s.sem` 的名额，满了立即回 503、`Retry-After: 1`，消息 `too many concurrent requests`，格式同上；运行期间计入 `stats.inflight`，结束后按状态码计入 `requests`（`alpha_search <状态码>`，`/metrics` 里是 `endpoint="alpha_search"`）。处理函数自己的日志不变，状态码由一个只记状态的 `statusWriter` 取得（它实现 `Unwrap`，读取停滞超时照常生效）。
 - **实测**（gemini-3.8-flash，搜索模型 gpt-6-luna）：问最近一场 F1 大奖赛，模型搜了两次，答出 2026-11-29 卡塔尔站的结果。每次搜索约 6 秒、0.9 万到 1.5 万 token。用 gpt-5.4-nano 做搜索模型时答出的是 2024 年的旧结果，所以默认改成 gpt-6-luna。流式和非流式都验证过，客户端看不到隐藏的函数调用。
 
 ### 14.4 媒体
