@@ -28,7 +28,13 @@ func fillImgSem(t *testing.T) {
 func fitWithin(t *testing.T, s *server, ctx context.Context, body []byte, d time.Duration) []byte {
 	t.Helper()
 	done := make(chan []byte, 1)
-	go func() { done <- s.fitImagesIf(ctx, epChat, body, true) }()
+	go func() {
+		var out []byte
+		if es := s.fitImagesIf(ctx, epChat, body, true); es != nil {
+			out = applyEdits(body, es, nil)
+		}
+		done <- out
+	}()
 	select {
 	case out := <-done:
 		return out

@@ -365,10 +365,13 @@ func applyEdits(buf []byte, edits []spanEdit, dst *bodyBuf) []byte // edits 为�
 
 - 不比原片段长的改写写在片段开头，剩下的字节填空格。每条改写都替换完整的记号（一个值、一个连同逗号的成员，或在成员之间插入），空格落在 JSON 允许空白的位置，结果仍是合法且等价的 JSON。
 - 比原片段长的改写（插入 `prompt_cache_key` 成员，给字符串 `stop` 或 embeddings 的 `input` 加方括号）用 `readBody` 在每个请求体前面留出的 64 字节（`bodyHeadroom`，见 6.2）：最后一条变长的改写之前的字节往前挪，之后的字节不动。这些改写都在请求体开头附近，挪动的只是几十个字节。
-- 一组改写合计增长不超过 64 字节、合计填充不超过 256 字节（`maxInPlacePad`）时就地完成，否则仍用 `applyEdits` 拷贝。填充有上限，是为了 `stripChatParts` 删掉一大块内容时不把同样多的空格发给上游。
-- 效果：模型改名与 `prompt_cache_key` 注入不再拷贝，5MB 的 messages 请求处理时分配的字节从 10.6 MB 降到 5.3 MB（`BenchmarkRenameEdit`）。
-- **行为变化**：发往上游的请求体在改过名的模型值、删掉的 `tool_choice` 等位置后面多了空格，例如 `"claude-sonnet-4.5"             ,`。按 JSON 解析与客户端发来的等价，但不再逐字节相同；失败请求抽样（14.9）存下的就是这份带空格的请求体。
-- 改写成功后 `edits` 按位置排好序，每条的 `rep` 指向实际写下的字节（含空格），描述的正是新请求体，所以 6.8 的 `marksInEdits` 不用改，仍然精确。
+- 一组改写合计增长不超过 64 字节、合计填充不超过 256 字节（`maxInPlacePad`）时用上面两条补空格就地完成。填充有上限，是为了 `stripChatParts` 删掉一大块内容时不把同样多的空格发给上游。
+- 补空格做不到时改用**压实**（`compactInPlace`）：仍在同一个缓冲里从左到右逐条改写，保留的字节往前挪，不补空格，结果与 `applyEdits` 逐字节相同。设 c_k 为前 k 条改写的累计增长（c_0 = 0），g 为其中最大的一个，写入从请求体原起点前 g 字节处开始。这样任何一个保留字节都写在它被读的位置或之前，第 k 条改写写完的位置也不超过还没读的字节的开头，所以写指针始终不超过读指针，没读到的字节不会被覆盖。条件是 g 不超过前面的空位：`readBody` 读进来的请求体有 64 字节；没有空位的请求体（附件转换或翻译后的 Gemini 请求体）要求 g = 0，即每条增长的改写之前已删掉至少同样多的字节。压实后请求体从原起点或更前开始、在缓冲末尾之前结束，缓冲后面空着不用。g 超过空位、改写重叠或越界时缓冲不动，才用 `applyEdits` 拷贝（缓冲取自池）。
+- 图片（14.7）缩小或换成文字块后写回请求体也用压实，不先试补空格：这里删掉的通常是整张图，补空格总会超限。
+- 效果：模型改名与 `prompt_cache_key` 注入不再拷贝，5MB 的 messages 请求处理时分配的字节从 10.6 MB 降到 5.3 MB（`BenchmarkRenameEdit`）；超过 chat 上限、要裁图的 5MB 请求同样从 10.6 MB 降到 5.3 MB（`BenchmarkServeReal` 的 chat_image_last）。
+- **行为变化**：补空格时，发往上游的请求体在改过名的模型值、删掉的 `tool_choice` 等位置后面多了空格，例如 `"claude-sonnet-4.5"             ,`。按 JSON 解析与客户端发来的等价，但不再逐字节相同；失败请求抽样（14.9）存下的就是这份带空格的请求体。压实的结果与拷贝的逐字节相同。
+- 三种办法由 `bodyBuf.apply` 依次尝试。改写成功后 `edits` 按位置排好序，每条的 `rep` 指向实际写下的字节（补空格时含空格），描述的正是新请求体，所以 6.8 的 `marksInEdits` 不用改，仍然精确。
+- 就地改写会覆盖原来的字节，只能在处理函数是请求体唯一持有者、还没有交出任何 reader、之后也不再用旧字节上算出的片段时做：`handleGenerate` 的改写和写回图片都在 `dispatch` 之前，`ri.modelSpan`、`ri.edits`、`findImages` 的结果此后都不再用。Gemini 的 `msgsEnd`（搜索轮次在这里追加，见 14.3）在图片之后，按它前面的改写一起移动。重试前的改写（剥离旧 reasoning、清洗图片）仍用 `swap` 拷贝，因为之前那次尝试的 reader 可能还在读旧字节（6.2）。
 
 **模型名解析**（`modelid.go`）：
 
@@ -471,6 +474,7 @@ type streamState struct {
 
 - 主路径上改写需要拷贝时（5.3 的就地改写做不到时），`bodyBuf.replace` 立即归还原来的缓冲，额度调整为新请求体的长度。此时还没有任何 reader，旧字节也不再被引用。
 - 就地改写让请求体在前面变长时（`extendFront`），多出的字节（最多 64）不等待地记入预算。
+- 就地压实（`bodyBuf.compact`，5.3）后请求体仍在原来的缓冲里，只是变短：`b`、`whole`、`room` 指向新的位置（没有空位的请求体只截短 `b`），`bufs` 仍是整块缓冲，按容量归还到它的分级；额度按新旧长度之差调整，变短就立即归还差额，在前面变长的部分（最多 64 字节）不等待地记入。
 - 重试前生成的新请求体（`stripEncryptedReasoning` 剥离旧 reasoning、`cleanImages` 清洗图片）用 `bodyBuf.swap`：新建一个 `bodyBuf` 持有新字节，不等待地按其长度记入同一预算，并放掉处理函数对旧 `bodyBuf` 的引用。旧的那份连同它的缓冲和额度一直活到之前各次尝试的 reader 都 `Close` 为止，因为 HTTP/2 可能在请求体发完之前就回了响应，Transport 还在读它。以前重试时直接改 `bb.b`，额度仍按原请求体计，新字节的大小不进预算。
 - 搜索循环每一轮的请求体（`search.go` 的 `nextRoundBody`）和普通请求体一样计入预算：拷贝之前先按新请求体的长度申请额度，等待最多 5 秒；拿到之后才放掉处理函数对上一轮 `bodyBuf` 的引用。新请求体是从上一轮的字节拷出来的，上一轮的 reader 也可能还没被 Transport 关掉，所以不能把上一轮的额度直接转给新的一轮（只申请差额），等待期间两份额度都占着。申请不到时按普通请求的方式拒绝（见 14.3）。以前每一轮用不计预算的 `newBodyBuf`，又放掉了原请求的额度，从第二轮起几 MB 的请求体在内存里、预算却显示为零。
 - 搜索请求本身（`webSearch`，几百字节加提示词）用 `sideBody`，和 `swap` 一样不等待地记入预算，不给搜索增加新的失败方式。
@@ -489,6 +493,7 @@ func (b *bodyBuf) retain()
 func (b *bodyBuf) release()                 // 归零时归还池与预算
 func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
 func (b *bodyBuf) replace(out []byte)       // 换成 out，立即归还原缓冲，额度改为 len(out)
+func (b *bodyBuf) apply(edits []edit, pad bool) // 就地改写（补空格、压实），做不到时拷贝后 replace
 func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb，旧的等 reader 关完再释放
 ```
 
@@ -556,7 +561,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下 |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，并发 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
 | `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s） |
-| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs |
+| `BenchmarkServeReal`（同样的请求体加 Gemini，2KB、100KB、5MB 三档，走真实的 `ServeHTTP`） | 请求进来到发往上游的全部成本，作为回归基线 | 5MB：纯文本 chat 8.3 → 6.7–6.9 ms；带工具历史的 chat 17 → 10.1–10.5 ms；messages 17.5 → 10.5–10.7 ms；responses 15 → 8.5 ms，并且分配从 10.6 MB 降到 5.3 MB（注入 `prompt_cache_key` 不再拷贝；另外三种本来就是 5.3 MB）；超过 chat 上限、要裁图的 chat_image_last 分配 10.6 MB → 5.33 MB（2026-12-09，裁图后就地压实，改前指 ce8180b），时间不变（8.9–9.0 → 9.2–9.6 ms，同一轮里不受影响的纯文本 chat 也慢了约 15%，是机器噪声）；Gemini 43–51 ms / 79.5k allocs / 17.47 MB → 19–19.8 ms / 34.7k allocs / 17.19 MB。100KB Gemini 1.35 ms / 1800 allocs → 0.72–0.74 ms / 915 allocs |
 | `BenchmarkRenameEdit`（`inplace_bench_test.go`，5MB 的 Claude Code 形状 messages 请求，带日期的模型名要改名、短名不用改） | 两者之差是改写的成本 | 改名的请求处理时分配 10.6 MB → 5.3 MB，与不改名的相同 |
 | `BenchmarkSkipString`（`skipstring_test.go`，按文本类型） | 记录 GB/s | 代码 3.78 → 4.66 GB/s；转义过的 JSON 0.41 → 0.85 GB/s；正文、base64 不变 |
 | `BenchmarkEstimateGeminiTokens`（`count_bench_test.go`） | 记录 allocs/op | 100 µs / 1401 allocs → 59–67 µs / 0 allocs |
@@ -1982,7 +1987,7 @@ Copilot 实测的限制（2026-12）：
 - **找图**：只在 `messages` 和 `input` 里递归找，所以工具结果里的截图也算；system 不碰。识别三种块：chat 的 `image_url`（data URL）、messages 的 `image`（base64 source）、responses 的 `input_image`。按出现顺序就是从旧到新。找图是一遍解析（`imgWalk`）：每个值只解析一次，对象的成员读一遍，同时得到「是不是图片块」和 `imageBlock` 要的成员。遇到格式错误或含 `"`、`{`、`[` 的标量时退回原来的遍历（`walkImages`），所以结果与原来相同。
 - **触发条件**：请求体超过所走上游的上限（目前只有 chat 有，Gemini 翻译后也算 chat）；或者单张图超过 Claude 的硬限制。查尺寸时，PNG 和 GIF 在前 4096 个字符全是 base64 字母时只解开头 32 个字符（`sideHeader`，零分配），结果与原来逐字节相同；其余情况仍解码 base64 开头 4 KB，JPEG 读不出来再扩到 256 KB（`sideDecode`）。JPEG 还没有做到不解码就读尺寸。50 张截图的请求检查一遍从 1.18 ms / 386 KB / 359 allocs 降到 0.29 ms / 19 KB / 160 allocs（`BenchmarkFitImagesMessages50`）。不带图的请求不多扫描：图片标记来自请求的那一遍标记扫描（6.8）。
 - **缩图**：DecodeConfig 先查像素数（上限 5000 万，防解码炸弹），铺白底，按面积平均缩小，JPEG 质量 85。结果按 sha256 缓存（64 MiB），同一张图每轮得到同样的字节。全局最多 2 个请求同时解码（`imgSem`），每个请求 3 个 worker。`imgSem` 在第一张两级缓存（本进程、实例间共享）都没命中、要真正解码的图片处才占用（`imgSlot`），一直占到请求结束；不需要处理或全部命中缓存的请求不再排在正在缩大图的请求后面。等待 `imgSem` 时请求的 context 结束，整个请求不做任何改动，缩图和裁图的计数在最后才加，所以放弃等待的请求不计数。
-- **缩图、裁图后仍拷贝**：`fitImagesIf` 把缩小的图或换成文字块的旧图写回请求体时仍用 `applyEdits` 生成一份新请求体，不走 5.3 的就地改写。
+- **写回**：`fitImagesIf` 只返回改写，由调用方用 `bodyBuf.apply` 不补空格地写回（5.3 的压实）：裁掉或缩小的图让请求体变短，通常在原缓冲里完成，发往上游的字节与拷贝的相同。只有 messages 的 `media_type` 换成 `"image/jpeg"`（多 1 字节）这类增长在第一处删减之前超过空位时才拷贝。Gemini 入口翻译后的请求体前面没有空位，同样先试压实，`msgsEnd` 随前面的改写移动。
 - **裁图**：算出需要裁几张，再向上取整到 5 的倍数，从最早的开始换成对应协议的文字块（responses 用 `input_text`）。
 - **清洗**：只在 dispatch 收到 400、请求体里有图片时做一次。解不开的换成文字说明，JPEG 去掉 APP2 `ICC_PROFILE` 段。什么都没改就原样返回 400，不重试。
 - **实测**：8.7 MB 的大图在 chat（gpt-4.1、claude-haiku-4.5）、messages、Gemini 入口原来分别是 413 或 400，开启后都是 200；9000 px 宽的图在 messages 和 Claude 的 chat 上原来是 400，现在是 200；截断的 PNG 在四个入口都是清洗后重发成功。
