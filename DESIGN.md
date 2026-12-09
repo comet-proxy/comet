@@ -87,7 +87,7 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 - 请求里出现的所有值按顺序检查（Gemini 路径的 `x-goog-api-key`、`x-api-key`、`api-key`、`Authorization`、Gemini 路径的 `?key=`），取第一个带 GitHub token 前缀的。前缀之外的值（例如客户端默认填的 `sk-...`）直接忽略。
 - 没有任何 GitHub token：回 401，消息 `send your GitHub token (gho_, ghu_ or github_pat_) as the API key`。
 - GitHub 拒绝这个 token（换 token 或 `copilot_internal/user` 回 401、403、404，即 `errCredRejected`）：回 401，消息 `GitHub rejected the token, or the account has no Copilot access`。新 token 的第一个请求会先拉目录（顺带换 token，见 4.2），所以坏 token 通常在这一步就被发现。
-- 新 token 的这次检查（首次检查）全进程同时最多 4 个（见 4.1）。5 秒内等不到名额：回 503，带 `Retry-After: 5`，消息 `server busy, retry later`，OpenAI、Anthropic 形状的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`。已经验证过的 token 不受影响。
+- 为未验证的 token 向 GitHub 发的请求（首次检查：取凭据，即 `copilot_internal/user` 与换 token，以及 `/copilot_internal/user` 的透传）全进程同时最多 4 个（见 4.1）。5 秒内等不到名额：回 503，带 `Retry-After: 5`，消息 `server busy, retry later`，OpenAI、Anthropic 形状的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`。已验证的 token（GitHub 接受过、之后没有拒绝过）不受影响。新 token 的第一次检查因 GitHub 5xx、超时、网络错误失败后，30 秒内的请求不再拉目录，但要发往 Copilot 的请求仍要先取凭据，这一步同样是首次检查，在 `admit` 里做，拒绝时回的是同样的 503；取凭据因别的原因失败时回 502（`Copilot request failed: ...`，和处理函数自己取凭据失败时一样）。
 - 401 按入口协议的错误形状输出（OpenAI、Anthropic 为 `authentication_error`，Gemini 为 `UNAUTHENTICATED`）。
 - 监听地址不再影响鉴权：回环与公网地址的行为相同，没有「无 key 拒绝启动」。没有有效 GitHub token 的请求拿不到任何上游资源。
 - 客户端的凭据头永远不原样转发给上游：OAuth token 只用于换 Copilot token；PAT 由 comet 按 3.1 放进上游请求的 `Authorization`。
@@ -178,9 +178,13 @@ type clientAcct struct {
     a       *account
     cat     catalog      // 该账号自己的模型目录，见 4.2
     catMu   sync.Mutex   // 同一时刻只拉一次目录
-    catAt   atomic.Int64 // 上次拉目录的时间
+    catAt   atomic.Int64 // 上次拉目录的时间，或上次被 GitHub 拒绝的时间
     catGood atomic.Int64 // 上次拉成功的时间
+    reject  atomic.Bool  // GitHub 上次被问时拒绝了这个 token
+    vouched atomic.Bool  // GitHub 对这个 token 回过 200（拿到凭据，或 /copilot_internal/user）
+    userMu  sync.Mutex   // /copilot_internal/user：未验证时同一 token 一次只有一个调用
 }
+func (ca *clientAcct) verified() bool // (catGood != 0 || vouched) && !reject
 
 type clientAccounts struct {
     mu  sync.Mutex   // 只有改动 m 时才拿（新建、淘汰、sweep）
@@ -189,18 +193,23 @@ type clientAccounts struct {
     buf []evictEnt   // 淘汰用的暂存，复用
 }
 func (c *clientAccounts) get(token string) *clientAcct   // 不是 GitHub token 时返回 nil
-func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*clientAcct, bool) // 失败时已写好 401，返回 nil
+func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*clientAcct, bool) // 失败时已写好 401、503 或 502，返回 nil
 ```
 
 - 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
-- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2；新 token 的这一步受下面的首次检查上限约束），然后把账号返回给路由，由路由作为参数交给处理函数（见下面「账号不再经 context 传递」），`reqInfo.acct` 指向它。
-- 首次检查的并发上限（2026-12-09 加入）：首次检查指请求为一个从没拉成功过目录的账号（`catGood == 0`）同步做的 GitHub 工作，即 `ensureCatalog` 里的第一次拉目录（顺带换 token），以及 `serveCopilotUser` 为这种账号调的 `copilot_internal/user`。全进程同时最多 4 个（`firstCheckMax`；`server.checks` 是容量为 4 的 channel，每个进程只有一个 `server`）。拿不到名额的请求最多等 5 秒（`firstCheckWait`），客户端断开就不再等；仍拿不到就回 503、`Retry-After: 5`，消息 `server busy, retry later`，按入口协议的形状（`writeError`：OpenAI、Anthropic 的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`；`/copilot_internal/user` 用 OpenAI 形状）。这次请求没有问 GitHub，所以不记 `catAt`，同一 token 的下一个请求重新排队。拒绝时写一行访问日志（`status=503`、`err="first-time token checks busy"`、账号 id）；POST 请求还按端点计入 `requests`（`<端点> 503`），和处理函数自己的拒绝一样。理由：以前没有上限，客户端带着大量编造的 `gho_…`、`ghu_…`、`github_pat_…` 就能让 comet 同时向 GitHub 发同样多的请求，可能让本机被 GitHub 限流，连累真实用户换 token。
-- 拉成功过目录的账号完全不受影响：`ensureCatalog` 的快路径不碰名额，后台刷新（`ensureCatalog` 里 `TryLock` 起的 goroutine、`maintain`）也不拿名额。
-- 锁的顺序是先 `catMu` 后名额。同一个新 token 的并发请求在 `catMu` 上排队，不占名额；排到时检查已经结束，直接用它的结果（成功；被拒则回 401；30 秒内因别的原因失败过则放行），所以仍然只问 GitHub 一次，检查比 5 秒还慢也不会被拒。只有拿着 `catMu` 的请求没等到名额而放弃时，下一个排到的请求才自己去等名额，最多等到它自己进来后的第 5 秒，不会叠加。持有名额的请求只等 GitHub，不等别的锁，所以不会死锁。`catalogWaitMax`（10 秒）从请求进入 `ensureCatalog` 起算，包含等名额的时间；名额最多等 5 秒，所以拉目录至少还剩 5 秒。
+- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2；新 token 的这一步受下面的首次检查上限约束），账号未验证而请求要发往 Copilot 时再确保有凭据（见下面「漏洞一」），然后把账号返回给路由，由路由作为参数交给处理函数（见下面「账号不再经 context 传递」），`reqInfo.acct` 指向它。
+- 首次检查的并发上限（2026-12-09 加入，同日补了两处漏洞，见下面「漏洞一」「漏洞二」）：首次检查指为一个未验证的账号（`clientAcct.verified` 为假，见下面「验证状态」）向 GitHub 发的请求，即取凭据（`credential` 里的 `copilot_internal/user` 与换 token，不论是拉目录、`admit`、处理函数还是别处要的），以及 `serveCopilotUser` 的透传。全进程同时最多 4 个（`firstCheckMax`；`server.checks` 是容量为 4 的 channel（`checkSlots`），`githubClient.checks` 是同一个，每个进程只有一个 `server`）。拿不到名额的请求最多等 5 秒（`firstCheckWait`），客户端断开就不再等；仍拿不到就回 503、`Retry-After: 5`，消息 `server busy, retry later`，按入口协议的形状（`writeError`：OpenAI、Anthropic 的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`；`/copilot_internal/user` 用 OpenAI 形状）。这次请求没有问 GitHub，所以不记 `catAt`，同一 token 的下一个请求重新排队。拒绝时写一行访问日志（`status=503`、`err="first-time token checks busy"`、账号 id）；POST 请求还按端点计入 `requests`（`<端点> 503`），和处理函数自己的拒绝一样。理由：以前没有上限，客户端带着大量编造的 `gho_…`、`ghu_…`、`github_pat_…` 就能让 comet 同时向 GitHub 发同样多的请求，可能让本机被 GitHub 限流，连累真实用户换 token。
+- 已验证的账号完全不受影响：`ensureCatalog` 的快路径不碰名额，`credential` 为它们问 GitHub 也不拿名额；后台刷新（`ensureCatalog` 里 `TryLock` 起的 goroutine、`maintain`）在 context 里标了 `inBackground`，也不拿名额（`maintain` 只刷新已经有凭据的账号，即 GitHub 接受过的）。
+- 漏洞一：检查失败后的 30 秒（2026-12-09 补）。新 token 的第一次检查因 GitHub 5xx、超时或网络错误（不是 401、403、404）失败时，`ensureCatalog` 在 `catalogRetry`（30 秒）内不再拉目录，放请求往下走。以前这些请求到了处理函数，`attempt` 里取凭据直接问 GitHub，不占名额：GitHub 出问题期间，大量编造的 token 每个只占一次名额做检查，之后就能不受限制地换 token。现在名额由 `credential` 自己拿（`githubClient.firstCheck`）：要问 GitHub 而账号未验证时先拿名额，GitHub 一回答就还（`fetchHeld`）。为了让拒绝按入口协议回 503（处理函数里取凭据失败只会回 502，`proxy.go` 不改），`admit` 对未验证账号、要发往 Copilot 的请求（`sendsUpstream`：所有 POST，除了两个 count_tokens）先取凭据：已有可用凭据时不问 GitHub；否则这一步就是这个请求的首次检查，拒绝时回 503（日志、计数和上面一样），GitHub 拒绝回 401，别的失败回 502（`Copilot request failed: ...`，和 `dispatch` 取凭据失败时一样，记一行访问日志，POST 计入 `<端点> 502`；客户端已断开则记 499），不再交给处理函数去问第二次。成功后处理函数直接用缓存的凭据。GET `/models` 与两个 count_tokens 不用凭据，照旧放行，不问 GitHub。处理函数里仍可能要为未验证账号问 GitHub 的少数情况（凭据恰好在 `admit` 之后到期等）同样要拿名额，最多等 5 秒（从进入 `credential` 算）；拿不到时走 `dispatch` 原有的取凭据失败路径，回 502 `Copilot request failed: first-time token checks busy`，不是 503。
+- 为账号访问 GitHub 的地方只有两处，都已纳入：`githubClient.get`（只由 `credential` → `fetchCredential` 调用：`copilot_internal/user` 与 `copilot_internal/v2/token`；`credential` 的调用方是 `fetchModelRows`（拉目录，含 `/models` 回 401 后的强制重换）、`attempt`（生成、Gemini、联网搜索都经过它，含 Copilot 回 401 后的强制重换）、`admit`、`maintain`），以及 `serveCopilotUser`。发往 Copilot 的请求（`/models`、推理、搜索）不占名额：它们用的是 GitHub 发的凭据，编造的 token 拿不到凭据，到不了这一步。`reauth` 只丢弃凭据，不发请求；`update.go` 查的是 comet 自己的发布，与账号无关。
+- 验证状态（2026-12-09 改）：`verified() = (catGood != 0 || vouched) && !reject`。`vouched` 表示 GitHub 对这个 token 回过 200：`credential` 拿到了凭据（`copilot_internal/user` 或换 token 成功，或用了别的实例放在共享缓存里的凭据），或 `serveCopilotUser` 透传得到 200。`reject` 表示 GitHub 上次被问时拒绝了它（401、403、404）：`credential` 被拒（不论谁调的）或 `serveCopilotUser` 被拒时置上，同时记 `catAt`，于是 `ensureCatalog` 与 `serveCopilotUser` 原有的 30 秒退避也适用于这些拒绝；拿到凭据或 200 时清掉；拉目录因别的原因失败时也清掉（和以前一样）。这些都在 `clientAcct.noteVerdict` 里；`account.owner` 指回账号所在的 `clientAcct`，缓存之外建的账号（`owner` 为 nil）没有首次检查。拿到凭据就算验证，因为这和拉成功目录一样是 GitHub 接受了这个 token，编造的 token 拿不到；这样凭据拿到了、`/models` 却失败的新账号，之后 Copilot 回 401 引起的强制重换也不用再拿名额。
+- 后来的拒绝会降级：已验证的账号被拒后（目录刷新、`admit` 或处理函数里取凭据、`maintain`、`/copilot_internal/user`），`verified` 为假，淘汰时和未验证的一起先走，再为它问 GitHub 又要拿名额。处理函数里换 token 被拒以前不改状态，要等下一次目录刷新才降级，现在立即降级。拉成功过目录的账号被拒后仍走 `ensureCatalog` 的快路径，照旧用缓存的目录；它的请求要用凭据而凭据已丢弃时，由 `admit` 取凭据，占名额。
+- 漏洞二：`/copilot_internal/user`（2026-12-09 补）。以前对未验证账号每次调用都占一个名额，同一个新 token 的并发调用各占一个、各问一次 GitHub；只调这个端点的客户端永远不会被验证，每次都占名额，淘汰时也先走。现在未验证时在 `clientAcct.userMu` 上排队，同一 token 同时只有一个调用问 GitHub，占一个名额；排队的不占名额，排到后再看：30 秒内被拒过就回 401，不问 GitHub；已验证（前一个得到 200）就自己去问，不占名额，调用之间不共用 GitHub 的回答（回答里是实时的额度，每个客户端拿到的都是它自己那次的）；都不是（前一个失败或没等到名额）就自己做检查，最多等到它自己进来后的第 5 秒。GitHub 回 200：置 `vouched`，账号算已验证（不拿名额，淘汰时在已验证的一组），但不假装拉过目录（`catGood` 不变），之后第一次拉目录照常同步进行，只是不拿名额。回 401、403、404：照旧置 `reject` 并记 `catAt`。名额和 `userMu` 在 GitHub 回答、响应体读完后就放掉，然后才把回答写给客户端。
+- 锁的顺序：`catMu` → `a.exch` → 名额；`userMu` → 名额。名额总是最后拿，持有名额时只等 GitHub，不等任何锁，所以不会死锁，也没有请求拿着名额等别的请求的锁。同一个新 token 的并发请求在 `catMu`（拉目录）、`a.exch`（取凭据的单飞锁，同一 token 同时只有一次换 token）或 `userMu` 上排队，不占名额；排到时前一个已经结束，直接用它的结果（目录已加载；或凭据已换好，`credential` 发现凭据变了就直接返回；被拒则回 401；30 秒内因别的原因失败过则放行，要用凭据的再自己取），所以检查比 5 秒还慢也不会被拒。只有前一个没等到名额或失败时，下一个排到的请求才自己去等名额，最多等到它自己进来后的第 5 秒，不会叠加：这个截止时间由 `ensureCatalog` 与 `admit` 用 `checkBy` 放进 context 交给 `credential`，等锁的时间算在内，一个请求先拉目录、再取凭据时两处用的都是它到达后的第 5 秒。`catalogWaitMax`（10 秒）从请求进入 `ensureCatalog` 起算，包含等名额的时间；名额最多等 5 秒，所以拉目录至少还剩 5 秒。拉目录里的 `GET {api}/models` 发往 Copilot，不在名额内（以前在）：这时账号已拿到凭据，已经验证。
 - 持有名额期间账号的 `inflight` 加一，检查中的账号不会被淘汰；否则结果留在一个已经离开缓存的账号上，同一 token 的下一个请求还要再查一次。等名额的请求不加：等的请求可能很多，都算在途的话缓存就没有上限了。
 - `get` 的顺序：先用 `classifyToken` 查前缀，再不加锁地查 `sync.Map`，只有没命中时才拿 `mu`、在锁内再查一次（同时到来的几个请求只建一个账号），然后 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次无锁查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
 - 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
-- 上限 1024 个账号。满了再来新 token 时，淘汰最多四分之一的空闲账号（`inflight` 为 0 的），按 `lastUsed` 从旧到新；在途的账号不淘汰。2026-12-09 起只在一组里挑：有空闲的未验证账号（从没拉成功过目录，或之后被拒，即 `clientAcct.verified` 为假）时只淘汰它们，不够四分之一也不动已验证的；没有空闲的未验证账号时，才按原来的规则淘汰已验证的。这样大量新 token 只会互相挤掉，不会挤掉真实用户空闲的账号。没有采用「两组排在一起取前四分之一」：检查中的未验证账号在途，每轮空闲的未验证账号会比四分之一少几个，差额每轮都从已验证账号里补，持续的洪水会把真实用户一点点挤光。可淘汰的未验证账号只剩几个时，每次淘汰得少，下一次未命中很快又要扫一遍表；这时要淘汰的不到四分之一，不排序，只多一次 `Range`。
+- 上限 1024 个账号。满了再来新 token 时，淘汰最多四分之一的空闲账号（`inflight` 为 0 的），按 `lastUsed` 从旧到新；在途的账号不淘汰。2026-12-09 起只在一组里挑：有空闲的未验证账号（GitHub 从没接受过，或之后被拒，即 `clientAcct.verified` 为假，见上面「验证状态」）时只淘汰它们，不够四分之一也不动已验证的；没有空闲的未验证账号时，才按原来的规则淘汰已验证的。这样大量新 token 只会互相挤掉，不会挤掉真实用户空闲的账号。没有采用「两组排在一起取前四分之一」：检查中的未验证账号在途，每轮空闲的未验证账号会比四分之一少几个，差额每轮都从已验证账号里补，持续的洪水会把真实用户一点点挤光。可淘汰的未验证账号只剩几个时，每次淘汰得少，下一次未命中很快又要扫一遍表；这时要淘汰的不到四分之一，不排序，只多一次 `Range`。
 - `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
 - 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
 - 并发（2026-12-09 加入）：命中不再拿锁。`m` 是 `sync.Map`（Go 1.24 起是并发哈希前缀树，`Load` 无锁）；对 `m` 的每次改动（新建、淘汰、`sweep`）都在 `mu` 内，所以 `n` 精确，`list`、`sweep`、淘汰在 `mu` 内 `Range` 看到的是固定的一组条目，`count` 直接读 `n`。淘汰只挡住同时发生的其它未命中，不挡命中；它把空闲账号的 `lastUsed` 读一遍放进复用的暂存切片，用 `slices.SortFunc` 排序后删掉最旧的 n 个，与原来选中的账号相同（`clients_ref_test.go` 保留旧实现作对照；分组以后，在被选中的那一组里仍与旧实现相同，`clients_evict_test.go` 按组对照），不再分配。`clients_bench_test.go` 实测（并发 4）：1024 个已缓存 token 的并发命中 `BenchmarkClientGetParallel` 76–122 → 10.2–10.9 ns；每 256 次查找来一个新 token、缓存已满的 `BenchmarkClientGetParallelChurn` 233–264 → 61–100 ns；单线程 `BenchmarkClientLookup` 不变（196–206 ns）。`sync.RWMutex` 只到 92–110 ns（读者计数所在的缓存行在核间来回），分 16 片的互斥锁 62–69 ns；写时复制的 `atomic.Pointer[map]` 命中最快（8 ns），但每个新 token 都要复制整张表，新 token 占 1/16 时每次查找 3.5–4.2 µs，所以没选。
@@ -209,8 +218,8 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 ### 4.2 每个账号的模型目录（`models.go`）
 
 - 每个账号有自己的 `catalog`：不同账号（个人、Business、Enterprise）能用的模型不同，不再合并。
-- 新 token 的第一个请求同步等待 `GET {api}/models`（带 `OpenAI-Intent: model-access`），最多 10 秒，等首次检查名额的时间也算在内（见 4.1）。拉目录要先取凭据，所以 token 交换也在这一步完成；GitHub 拒绝 token 时这里回 401（见 2.4），并丢掉缓存的凭据。
-- 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。
+- 新 token 的第一个请求同步等待 `GET {api}/models`（带 `OpenAI-Intent: model-access`），最多 10 秒，等首次检查名额的时间也算在内（见 4.1）。拉目录要先取凭据，所以 token 交换也在这一步完成，名额只在问 GitHub 的这段时间里占着；GitHub 拒绝 token 时这里回 401（见 2.4），并丢掉缓存的凭据。只经 `/copilot_internal/user` 验证过的账号，第一次拉目录同样同步进行，但不占名额。
+- 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。账号仍未验证而请求要发往 Copilot 时，`admit` 先取凭据，这是一次首次检查（见 4.1「漏洞一」）。
 - 拉成功后每 10 分钟在后台刷新一次（失败后 30 秒再试），请求不等待，继续用旧目录。
 - 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
 - 目录保存端点位掩码（chat、responses、messages）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 稳定排序去重，请求时直接写出）。同一个 id 出现多次时取上游列表里的第一行（`sort.SliceStable`；以前是不稳定排序，取哪一行不确定）。Gemini 形状的列表在第一次用到时从它生成（见 13.12）。
@@ -847,6 +856,8 @@ comet/
   gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
   *_test.go
   fakeupstream_test.go    # 假 GitHub 与假 Copilot
+  firstcheck_gaps_test.go # 首次检查（4.1）：检查失败后 30 秒内的洪水、/copilot_internal/user 的单飞与验证、降级；ghSim 是可设状态码、可扣住调用的假 GitHub
+  firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
   bench_test.go
   markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
   topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
@@ -900,7 +911,7 @@ comet/
 | 附件预筛的顺序 | `prepareGenerate` 与改动前的中段（`prepare_ref_test.go`）在五个端点、五种配置下逐项相同：`reqInfo`、发往上游的字节、缓冲、错误回应、访问日志项、计数器、日志行，含真实 .docx 的转换与失败、`scanRequest` 拒绝的请求体；走完整的 `ServeHTTP` 时上游收到的字节和头相同（`prepare_equiv_test.go`，见 6.8） |
 | 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404；淘汰先挑未验证的账号，有空闲的未验证账号时不动已验证的（`clients_evict_test.go`） |
-| 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等（`firstcheck_test.go`） |
+| 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等（`firstcheck_test.go`）。第一次检查因 5xx、断连、超时失败后，30 秒内大量未验证 token 的请求：同时到达 GitHub 的不超过 4 个，其余等待后回 503（各协议形状、日志、计数），不用凭据的请求不问 GitHub，已验证的 token 始终照常；同一 token 的并发请求一次只问一次 GitHub；`/copilot_internal/user` 对同一新 token 的并发调用一次只有一个到达 GitHub，200 之后不再占名额、淘汰时与已验证的一组，401 照旧拒绝并退避；经它验证、后来被换 token 拒绝的账号降级；拉成功过目录、后来在处理函数里换 token 被拒的账号立即降级（`firstcheck_gaps_test.go`）。`credential` 在名额全满时对未验证账号回 `errCheckBusy` 而不问 GitHub，后台刷新与已验证账号不占名额，名额在 GitHub 回答后归还；`noteVerdict` 的状态转换（`firstcheck_cred_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
