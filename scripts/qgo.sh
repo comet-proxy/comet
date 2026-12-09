@@ -16,6 +16,7 @@
 # COMET_QUEUE_DIR  lock and temp files (default ~/.cache/comet-queue)
 # GOMAXPROCS       default 4
 # GOFLAGS          -p=2 is put in front of it (and of go env -w); a later -p wins
+# COMET_QGO_HELD   set by qgo.sh for what go runs: the lock it holds
 #
 # The wait counts against the caller's own timeout. `lslocks` shows who holds
 # the lock; a process go started that outlives it keeps holding it.
@@ -23,7 +24,7 @@
 set -eu
 
 dir=${COMET_QUEUE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/comet-queue}
-mkdir -p "$dir/qgo-tmp"
+mkdir -p -- "$dir/qgo-tmp"
 dir=$(CDPATH='' cd -- "$dir" && pwd)
 if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
   PATH="/usr/local/go/bin:$PATH"
@@ -31,20 +32,24 @@ if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
 fi
 GOTMPDIR="$dir/qgo-tmp" TMPDIR="$dir/qgo-tmp"
 GOMAXPROCS=${GOMAXPROCS:-4}
-if [ -z "${COMET_QGO_HELD:-}" ]; then
-  flags=$(go env GOFLAGS)
-  GOFLAGS="-p=2${flags:+ $flags}"
-fi
+flags=$(go env GOFLAGS)
+case " $flags " in
+*" -p=2 "*) GOFLAGS=$flags ;;
+*) GOFLAGS="-p=2${flags:+ $flags}" ;;
+esac
 export GOTMPDIR TMPDIR GOMAXPROCS GOFLAGS
-if [ -n "${COMET_QGO_HELD:-}" ]; then
-  exec nice -n 10 go "$@"
+lock="$dir/go.lock"
+
+# under a qgo.sh run that holds this very lock (inherited on fd 9): run now
+if [ "${COMET_QGO_HELD:-}" = "$lock" ] && command -v flock >/dev/null 2>&1 &&
+  flock -n 9 2>/dev/null; then
+  exec go "$@"
 fi
 
 if ! command -v flock >/dev/null 2>&1; then
   echo "qgo: no flock(1), running without the queue" >&2
   exec nice -n 10 go "$@"
 fi
-lock="$dir/go.lock"
 exec 9>>"$lock"
 if ! flock -n 9; then
   echo "qgo: waiting for another go run to finish (lslocks shows who holds $lock)" >&2
@@ -52,6 +57,6 @@ if ! flock -n 9; then
 fi
 # the lock is held: no run of ours is using the temp dir
 find "$dir/qgo-tmp" -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null || true
-COMET_QGO_HELD=1
+COMET_QGO_HELD=$lock
 export COMET_QGO_HELD
 exec nice -n 10 go "$@"
