@@ -217,7 +217,7 @@ func TestClientVersionShared(t *testing.T) {
 	reg := newFakeRegistry(t)
 	dir := t.TempDir()
 	file := filepath.Join(dir, clientIdentFile)
-	captureLogs(t)
+	logs := captureLogs(t)
 	ctx := context.Background()
 
 	// stored values that fail the checks are ignored at load, and so are
@@ -289,6 +289,12 @@ func TestClientVersionShared(t *testing.T) {
 	if cur := newClientIdent(identCfg(reg, dir)).cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
 		t.Fatalf("restart after the rollback: %+v", *cur)
 	}
+	// b, which applied the file's values itself, keeps them as the file's on
+	// a failed check: the shared file, unchanged, is not taken up again
+	b.tick(ctx)
+	if cur := b.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcIdentity || cur.apiSource != clientSrcIdentity {
+		t.Fatalf("b on a failed check: %+v", *cur)
+	}
 
 	// npm only after clientNPMAfter failed checks in a row; its version never
 	// replaces the identity file's in the shared file
@@ -310,6 +316,23 @@ func TestClientVersionShared(t *testing.T) {
 	a.tick(ctx) // the same again: nothing changes back and forth
 	if cur := a.cur.Load(); cur.version != "1.0.127" || cur.source != clientSrcAuto {
 		t.Fatalf("second fallback tick: %+v", *cur)
+	}
+	// npm fails too: the unchanged shared file does not take a back to the
+	// identity file's 1.0.124 (to be undone by npm the next day)
+	reg.reply(502, "npm down")
+	logs()
+	a.tick(ctx)
+	if cur := a.cur.Load(); cur.version != "1.0.127" || cur.source != clientSrcAuto {
+		t.Fatalf("fallback tick with npm down: %+v", *cur)
+	}
+	if l := logs(); strings.Contains(l, `event="client version"`) || strings.Contains(l, `event="api version"`) {
+		t.Fatalf("fallback tick with npm down logged a change: %q", l)
+	}
+	// a sibling's rollback still changes the shared file, and is followed
+	os.WriteFile(file, []byte(`{"cli_version":"1.0.125","api_version":"2026-10-01","source":"identity"}`), 0o600)
+	a.tick(ctx)
+	if cur := a.cur.Load(); cur.version != "1.0.125" || cur.source != clientSrcShared || cur.apiVer != "2026-10-01" {
+		t.Fatalf("fallback instance and a shared rollback: %+v", *cur)
 	}
 
 	// an instance in npm fallback takes npm's version from the shared file
@@ -590,31 +613,33 @@ func TestGitHubHeadersDefaults(t *testing.T) {
 	}
 }
 
-func TestAPIVersionAccept(t *testing.T) {
+// An identity's API version, published or stored: a real YYYY-MM-DD not
+// dated ahead (apiVerAhead's margin); older than the one in use is fine (a
+// rollback).
+func TestAPIVersionCheck(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	for _, c := range []struct {
-		v, cur string
-		ok     bool
+	c := &clientIdent{base: "1.0.123", now: func() time.Time { return now }}
+	for _, x := range []struct {
+		v  string
+		ok bool
 	}{
-		{"2026-10-01", "2026-09-21", true},
-		{"2026-12-11", "2026-09-21", true}, // within the margin
-		{"2026-12-12", "2026-09-21", false},
-		{"2027-01-01", "2026-09-21", false},
-		{"2026-09-21", "2026-09-21", false},
-		{"2026-09-20", "2026-09-21", false},
-		{"2026-02-30", "2026-01-01", false},
-		{"2026-13-01", "2026-01-01", false},
-		{"2026-9-30", "2026-01-01", false},
-		{"2026-09-3", "2026-01-01", false},
-		{"2026/10/01", "2026-01-01", false},
-		{"+026-10-01", "2026-01-01", false},
-		{"2026-10-01T00:00:00Z", "2026-01-01", false},
-		{" 2026-10-01", "2026-01-01", false},
-		{"", "2026-01-01", false},
-		{"2026-10-01", "garbage", false},
+		{"2026-10-01", true},
+		{"2026-12-11", true}, // within the margin
+		{"2026-12-12", false},
+		{"2027-01-01", false},
+		{"2026-09-20", true},
+		{"2026-02-30", false},
+		{"2026-13-01", false},
+		{"2026-9-30", false},
+		{"2026-09-3", false},
+		{"2026/10/01", false},
+		{"+026-10-01", false},
+		{"2026-10-01T00:00:00Z", false},
+		{" 2026-10-01", false},
+		{"", false},
 	} {
-		if got := acceptAPIVersion(c.v, c.cur, now); got != c.ok {
-			t.Errorf("acceptAPIVersion(%q, %q) = %v", c.v, c.cur, got)
+		if err := c.checkIdent("1.0.130", x.v); (err == nil) != x.ok {
+			t.Errorf("checkIdent(1.0.130, %q) = %v", x.v, err)
 		}
 	}
 }
@@ -843,10 +868,9 @@ func TestIdentityHeadersAtomic(t *testing.T) {
 			}
 		}()
 	}
-	c.now = func() time.Time { return time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) }
 	for i := 1; i <= 9; i++ {
 		c.update(func(nu *clientUA) {
-			c.advance(nu, fmt.Sprintf("1.0.%d", 150+i), fmt.Sprintf("2026-12-%02d", i), clientSrcIdentity)
+			c.follow(nu, fmt.Sprintf("1.0.%d", 150+i), fmt.Sprintf("2026-12-%02d", i), clientSrcIdentity)
 		})
 		time.Sleep(time.Millisecond)
 	}

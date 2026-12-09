@@ -25,9 +25,10 @@ package main
 // What is learned is kept in COMET_SHARED_DIR with where it came from, so a
 // restarted instance and its sibling start with it, and each daily check reads
 // it first. Values from the identity file are followed there as from the file
-// itself (a rollback included); values from npm are taken only by an instance
-// that would ask npm itself (identity file off, or failing clientNPMAfter
-// checks in a row), and only forward.
+// itself (a rollback included), when they change there; an instance falling
+// back to npm may be moved forward by npm again in the same check. Values from
+// npm are taken only by an instance that would ask npm itself (identity file
+// off, or failing clientNPMAfter checks in a row), and only forward.
 
 import (
 	"context"
@@ -95,6 +96,11 @@ type clientIdent struct {
 	identFails  int        // failed identity file checks in a row
 	warnedInteg bool       // the other-integration warning was logged
 	warnedStale bool       // the stale-file line was logged (until a fresh file)
+	// the identity file's values last applied, from the shared file or from
+	// the file itself: the shared file is followed only when it holds others
+	// (a sibling's update or rollback), so an unchanged one does not undo
+	// what npm moved since, nor turn a source of identity into shared
+	identApplied sharedIdent
 }
 
 // newClientIdent sets up the identity from cfg and takes up what an instance
@@ -191,14 +197,6 @@ func parseAPIVersion(v string) (time.Time, bool) {
 	return t, err == nil
 }
 
-// acceptAPIVersion: a valid date not ahead of now (with apiVerAhead's margin),
-// later than cur. ISO dates order as strings.
-func acceptAPIVersion(v, cur string, now time.Time) bool {
-	t, ok := parseAPIVersion(v)
-	_, okc := parseAPIVersion(cur)
-	return ok && okc && !t.After(now.Add(apiVerAhead)) && v > cur
-}
-
 func (c *clientIdent) userAgent() string { return c.cur.Load().ua }
 
 // update changes a copy of the identity in use with f and stores it in one
@@ -210,19 +208,15 @@ func (c *clientIdent) update(f func(nu *clientUA)) bool {
 	return c.swap(old, nu)
 }
 
-// advance moves nu forward to ver and api where each is acceptable and not
-// pinned ("" = none offered); it reports whether the version moved. For npm
-// and what npm gave another instance.
-func (c *clientIdent) advance(nu *clientUA, ver, api, source string) bool {
-	moved := false
-	if c.autoUA && acceptClientVersion(ver, nu.version) && acceptClientVersion(ver, c.base) {
-		nu.ua, nu.version, nu.source = c.prefix+ver+c.suffix, ver, source
-		moved = true
+// advance moves nu's version forward to ver where it is acceptable and not
+// pinned; it reports whether it moved. For npm and what npm gave another
+// instance (npm has no API version).
+func (c *clientIdent) advance(nu *clientUA, ver, source string) bool {
+	if !c.autoUA || !acceptClientVersion(ver, nu.version) || !acceptClientVersion(ver, c.base) {
+		return false
 	}
-	if c.autoAPI && acceptAPIVersion(api, nu.apiVer, c.now()) {
-		nu.apiVer, nu.apiSource = api, source
-	}
-	return moved
+	nu.ua, nu.version, nu.source = c.prefix+ver+c.suffix, ver, source
+	return true
 }
 
 // follow sets nu to an identity file's values (checked by checkIdent) whatever
@@ -297,7 +291,8 @@ func readShared(file string) sharedIdent {
 
 // loadShared takes up into nu what an instance stored. The identity file's
 // values are followed as the file itself would be (checked again, a rollback
-// included); npm's only by an instance that would ask npm itself now, and
+// included), once each: values already applied are not applied again (see
+// identApplied); npm's only by an instance that would ask npm itself now, and
 // only forward.
 func (c *clientIdent) loadShared(nu *clientUA) {
 	f := c.sharedFile()
@@ -307,11 +302,12 @@ func (c *clientIdent) loadShared(nu *clientUA) {
 	s := readShared(f)
 	switch {
 	case s.Source == sharedFromIdentity:
-		if c.checkIdent(s.CLIVersion, s.APIVersion) == nil {
+		if s != c.identApplied && c.checkIdent(s.CLIVersion, s.APIVersion) == nil {
 			c.follow(nu, s.CLIVersion, s.APIVersion, clientSrcShared)
+			c.identApplied = s
 		}
 	case c.identURL == "" || c.identFails >= clientNPMAfter:
-		c.advance(nu, s.CLIVersion, "", clientSrcShared)
+		c.advance(nu, s.CLIVersion, clientSrcShared)
 	}
 }
 
@@ -383,7 +379,8 @@ func (c *clientIdent) check(ctx context.Context, nu *clientUA) {
 			c.identFails = 0
 			c.checkFresh(d.VerifiedAt)
 			c.follow(nu, d.CLIVersion, d.APIVersion, clientSrcIdentity)
-			c.storeShared(sharedIdent{d.CLIVersion, d.APIVersion, sharedFromIdentity})
+			c.identApplied = sharedIdent{d.CLIVersion, d.APIVersion, sharedFromIdentity}
+			c.storeShared(c.identApplied)
 			return
 		case errors.Is(err, errOtherIntegration):
 			c.identFails = 0 // the file is there; it is comet that is behind
@@ -412,7 +409,7 @@ func (c *clientIdent) check(ctx context.Context, nu *clientUA) {
 		fail("client version check failed", err)
 		return
 	}
-	if c.advance(nu, v, "", clientSrcAuto) {
+	if c.advance(nu, v, clientSrcAuto) {
 		c.storeShared(sharedIdent{CLIVersion: v, Source: sharedFromNPM})
 	}
 }
