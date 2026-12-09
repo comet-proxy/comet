@@ -455,12 +455,24 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 		}
 	}
 	copyResponseHeaders(w.Header(), resp.Header, sse)
-	w.WriteHeader(resp.StatusCode)
 	le.status = resp.StatusCode
 	le.ttfb = time.Since(start)
 	st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true}
-	if sse {
-		_ = st.rc.Flush()
+	if sse && (ri.ep == epChat || ri.ep == epResponses || ri.ep == epMessages) {
+		st.end = endWatch{ep: ri.ep, on: true}
+		// The header waits for upstream's first bytes, so that a stream
+		// upstream ends before sending any still gets an HTTP error, which
+		// SDKs retry. It waits no longer than a keepalive: the client has
+		// had nothing since its request (relay sends it alone then).
+		if cw, ok := w.(*commitWriter); s.cfg.Keepalive > 0 && !(ok && cw.hasCommitted()) {
+			st.status, st.lastWrite = resp.StatusCode, start
+		}
+	}
+	if st.status == 0 {
+		w.WriteHeader(resp.StatusCode)
+		if sse {
+			_ = st.rc.Flush()
+		}
 	}
 	var pin streamFilter
 	switch {
@@ -470,6 +482,12 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 		pin = newToolIndexer()
 	}
 	err := s.relay(st, body, sse, cancel, pin)
+	if st.end.on && !st.end.complete(st.tail.bytes()) {
+		if err == nil {
+			err = errUnfinished
+		}
+		s.endStream(w, st, ri, err, le)
+	}
 	le.out = st.written
 	s.stats.streamBytes.Add(uint64(st.written))
 	le.setTail(readTail(st.tail.bytes(), ri.ep))
@@ -479,6 +497,38 @@ func (s *server) serveSuccess(w http.ResponseWriter, resp *http.Response, cancel
 			le.err = "client canceled mid-stream"
 		}
 	}
+}
+
+// endStream ends a passthrough stream that stopped before its protocol's last
+// event (err: errUnfinished, errIdle or the read error) so that the client
+// sees a failure, not a short answer: an HTTP error while nothing at all has
+// been sent (no early commit, header still held), otherwise the protocol's
+// error event (streamError). Never [DONE] or message_stop: the answer is not
+// complete. Nothing is written to a client that is gone.
+func (s *server) endStream(w http.ResponseWriter, st *streamState, ri *reqInfo, err error, le *logEntry) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.broken || errors.Is(err, context.Canceled) {
+		return
+	}
+	status, msg := 502, err.Error()
+	switch {
+	case errors.Is(err, errIdle):
+		status = 504
+	case !errors.Is(err, errUnfinished):
+		msg = "upstream stream failed: " + msg
+	}
+	if st.status != 0 {
+		st.status = 0
+		h := w.Header()
+		h.Del("Cache-Control")
+		h.Del("X-Accel-Buffering")
+		s.writeError(w, ri.ep, status, "api_error", msg)
+		le.status = status
+		return
+	}
+	ev := append([]byte(st.end.sep()), streamError(ri, status, []byte(msg))...)
+	_ = st.writeLocked(ev, true)
 }
 
 func describeMask(m uint8) string {

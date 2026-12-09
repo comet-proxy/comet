@@ -17,8 +17,8 @@
 | `COMET_MAX_CONCURRENCY` | `512` | 同时处理的请求数，超过返回 503 |
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等待上游响应头的时间（推理模型可能迟迟不回头：gpt-5.4-nano 实测 30 秒，Gemini 思考模型在负载高时超过 5 分钟） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求的超时 |
-| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用） |
-| `COMET_KEEPALIVE` | `25s` | 客户端这么久没收到任何字节时，在 SSE 事件边界发 `: ping`，不管上游是否还在发数据（Gemini 流发空文本块或空白）；设为 `0` 关闭 |
+| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用）；断开的流以该协议的错误事件结束 |
+| `COMET_KEEPALIVE` | `25s` | 客户端这么久没收到任何字节时，在 SSE 事件边界发 `: ping`，不管上游是否还在发数据（Gemini 流发空文本块或空白）；设为 `0` 关闭。chat、Responses、messages 的流式响应头等上游的第一批字节一起发，从请求算起最多等这么久，这样上游一个字节都没发就结束时还能回 HTTP 错误；设为 `0` 时立刻发 |
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | 流式请求等上游响应头超过这个时间，就先发响应头和保活；设为 `0` 关闭 |
 | `COMET_DRAIN_IDLE` | `5s`（`comet@.service` 里是 `15s`） | 退出时，在这段时间内给已有长连接上的请求回 `Connection: close`，让客户端自己弃用这些连接，避免和服务端关闭空闲连接撞上；没有空闲连接时提前结束。只在 socket 激活时生效（comet 自己占端口时缩到 1 秒，因为这期间新连接会被拒绝） |
 | `COMET_DRAIN_TIMEOUT` | `60s`（`comet@.service` 里是 `10m`） | 退出时等待在途请求的时间，到时强制断开。单实例时新连接要排队等这么久；双实例（`comet swap`）时由另一个实例接新连接，所以可以设得长 |

@@ -122,6 +122,13 @@ func (c *commitWriter) tick() {
 	c.timer.Reset(period)
 }
 
+// hasCommitted: the timer has sent the stream's headers.
+func (c *commitWriter) hasCommitted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.committed
+}
+
 // sentAt is when the timer last wrote to the client, zero if it never did.
 // The stream's own headers are swallowed after a commit, so relay times its
 // first keepalive from this (streamState.sinceLastWrite).

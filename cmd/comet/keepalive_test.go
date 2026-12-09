@@ -305,11 +305,11 @@ func TestKeepaliveOnlyAtEventBoundaries(t *testing.T) {
 	}{
 		{"messages passthrough", "/v1/messages", `{"model":"claude-sonnet-4.5","stream":true,"max_tokens":5,"messages":[]}`,
 			map[string]string{"Anthropic-Version": "2023-06-01"},
-			[]string{"event: a\ndata: {\"n\":1}\n\n", "event: b\ndata: {\"n\":", "2}\n\n"},
-			`^(: ping\n\n)*event: a\ndata: \{"n":1\}\n\n(: ping\n\n)+event: b\ndata: \{"n":2\}\n\n$`},
+			[]string{"event: a\ndata: {\"n\":1}\n\n", "event: b\ndata: {\"n\":", "2}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+			`^(: ping\n\n)*event: a\ndata: \{"n":1\}\n\n(: ping\n\n)+event: b\ndata: \{"n":2\}\n\nevent: message_stop\ndata: \{"type":"message_stop"\}\n\n$`},
 		{"chat tool indexer", "/chat/completions", `{"model":"chat-m","stream":true,"messages":[]}`, nil,
-			[]string{"data: {\"n\":1}\n\n", `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":3`, `,"id":"t"}]}}]}` + "\n\n"},
-			`^(: ping\n\n)*data: \{"n":1\}\n\n(: ping\n\n)+data: \{"choices":\[\{"index":0,"delta":\{"tool_calls":\[\{"index":0,"id":"t"\}\]\}\}\]\}\n\n$`},
+			[]string{"data: {\"n\":1}\n\n", `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":3`, `,"id":"t"}]}}]}` + "\n\ndata: [DONE]\n\n"},
+			`^(: ping\n\n)*data: \{"n":1\}\n\n(: ping\n\n)+data: \{"choices":\[\{"index":0,"delta":\{"tool_calls":\[\{"index":0,"id":"t"\}\]\}\}\]\}\n\ndata: \[DONE\]\n\n$`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

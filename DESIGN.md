@@ -439,13 +439,17 @@ type streamState struct {
     boundary  bool        // 已写出的字节是否停在事件边界（以 "\n\n" 结尾）
     lastWrite time.Time   // 上次写给客户端的时间（写返回之后记），保活也算；保活按它计（5.6）
     ended     bool        // 流的最后一个事件已写出，之后不再保活
+    status    int         // 留着等第一次写一起发的响应状态码，发出后为 0（5.6、5.8）
+    broken    bool        // 写客户端失败过，之后不再补错误事件
     lastData  int64       // 上次读到上游数据的时间；空闲超时按它计
     timer     *time.Timer // time.AfterFunc，不占常驻 goroutine
     tail      [2048]byte  // 流末尾的滚动窗口，结束后扫一次取 usage 写日志
+    end       endWatch    // chat、Responses、messages 的透传流：是否以协议的最后一个事件结束（5.8）
 }
 ```
 
-- 拷贝循环：从池里取一个 32KB 缓冲，`Read`，`Write`，`Flush`，循环。不解析 SSE，不按行缓冲。
+- 拷贝循环：从池里取一个 32KB 缓冲，`Read`，`Write`，`Flush`，循环。不解析 SSE，不按行缓冲。透传流写出之后由 `endWatch` 看每行的开头（5.8），不改字节。
+- 流的结束：chat、Responses、messages 的流没有以协议的最后一个事件结束时（上游 EOF、读错误、空闲超时、什么都没发），客户端收到该协议的错误事件，或者在一个字节都没发时收到真正的 HTTP 错误，见 5.8。
 - 每个响应都带 `X-Comet-Version`（构建时的版本号）。
 - 响应头：转发 `Content-Type`、`Content-Length`（非流式）、`x-request-id`、`x-github-request-id`、限流相关头；其余丢弃。SSE 时补 `Cache-Control: no-cache` 和 `X-Accel-Buffering: no`。
 - 事件边界只看每次写出的数据是否以 `\n\n` 结尾，这是一次两字节比较。
@@ -457,6 +461,7 @@ type streamState struct {
 ### 5.6 保活
 
 - 只在上游响应头到达之后保活：SSE 流停在事件边界、且客户端已有 `COMET_KEEPALIVE`（默认 25 秒）没收到任何字节时，写一条 `: ping\n\n` 注释（Gemini 流写的是别的字节，见 13.9）。
+- chat、Responses、messages 的流式响应头（2026-12-09 起）不在上游响应头到达时立刻发，而是留着（`streamState.status`）和上游的第一批字节一起发，这样上游一个字节都没发就结束时还能回真正的 HTTP 错误（5.8）。上游迟迟不发时，第一个保活该发的时候单独发响应头，代替这次保活；这个时间从请求进来算起（`lastWrite` 先设成请求开始的时间：客户端从发请求起什么都没收到过）。所以客户端等响应头最多一个保活周期，上游响应头本来就来得比这晚时照旧立刻发。提前提交过（14.8）或保活关闭（`COMET_KEEPALIVE=0`）时不留，照旧立刻发。日志里的 `ttfb_ms` 仍是上游响应头到达的时间。
 - 「没收到字节」按 comet 上次写给客户端的时间算（`lastWrite`，响应头和保活本身都算），不按上游上次来数据的时间算。过滤器会把上游的字节变成什么都不写：Gemini 翻译层丢掉没要求思考时的 `reasoning_text`，工具调用的参数要等闭合才发出（13.8.2），模型用一个工具调用写大文件时参数能流好几分钟。原来按上游读取计时，上游一直在发这些字节，comet 就一个保活都不发，客户端可能几分钟收不到一个字节。前面的代理把 300 秒没有数据的连接切掉，客户端拿到一个没有内容的 200。实测一天约 800 条 Gemini 流式请求这样结束，都在 301 到 303 秒之间。
 - 空闲超时仍按上游读取计（`lastData`）：上游什么都不发时照样在 `COMET_STREAM_IDLE_TIMEOUT` 后断开。保活不算上游数据，否则保活会把卡死的流无限挂住。
 - 过滤器写出流的最后一个事件后（Gemini 的结束块或错误事件，`filterEnd`）不再保活。之后上游再来的字节都被丢弃，按客户端计时的话保活会跟在结束块后面。读循环结束时 `flush` 写出的最后一块同样标记（联网搜索还有下一轮时除外），标记和写在同一把锁下，中间插不进保活。
@@ -467,7 +472,7 @@ type streamState struct {
 
 ### 5.7 重试、超时、取消
 
-- 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，任何错误都只能断开连接。
+- 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，错误只能在流里报告（5.8），不再重试。
 - 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗，见 4.4），没有跨账号换号。
 - 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连接错误与首字节超时回 502。
 - 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。处理函数的引用留到 `Do` 返回之后，Transport 拿了却没用上的重放在这次尝试结束时关掉，见 6.2。
@@ -483,6 +488,31 @@ type streamState struct {
 | 优雅退出 | 60 秒 | 之后强制关闭 |
 
 取消：上游请求的 context 派生自客户端请求的 context，客户端断开即取消上游。客户端取消不计失败，日志里记状态 499。
+
+### 5.8 流的结束（2026-12-09 加入）
+
+透传流（chat、Responses、messages）结束时，客户端要分得清是答完了还是失败了。原来上游怎么结束，comet 就怎么结束：
+
+- 上游回了 200 和流的响应头，然后什么都不发、或者只发注释就关掉：客户端收到 `200 text/event-stream` 加 EOF，很多 SDK 当成内容为空的成功。
+- 流中途上游 EOF、读出错（连接被重置）或空闲超时：客户端收到半个回答和一个正常的结尾。不要求结束事件的 SDK 把它当完整回答，agent 循环拿着半个工具调用继续。
+- 改前实测：三种协议，上面这几种情况（马上关、只有注释、几个 delta 后 EOF、几个 delta 后连接重置、几个 delta 后空闲超时），开不开提前提交，全部是 200 加干净的 EOF，没有一个错误事件。前面的代理在 Gemini 流上看到的也是这种结尾，那条路径已经在翻译器里补了错误（13.8.2、13.9）。
+
+现在的保证：
+
+- **正常结束不动**：流以协议的最后一个事件结束时，客户端收到的字节与上游的相同。最后一个事件：chat 是 `data: [DONE]`（openai-python 认以 `[DONE]` 开头的任何 data，这里也一样），或者一个非 null 的 `finish_reason`（之后可能只差 usage 块和 `[DONE]`）；Responses 是 `response.completed`、`response.failed`、`response.incomplete`；messages 是 `message_stop`。上游自己的错误事件（chat 的 `data: {"error":…}`，Responses 与 messages 的 `error`）也算：客户端已经看到失败了。
+- **异常结束补错误事件**：没有等到这个事件流就结束了（上游 EOF、读错误、空闲超时、一个字节都没有），comet 在末尾补一个该协议自己的错误事件，写法与提前提交之后的错误相同（`streamError`，14.8）：chat `data: {"error":{"message":…,"type":"api_error","code":"502"}}`；messages `event: error` 加 `{"type":"error","error":{"type":"api_error","message":…}}`；Responses `event: response.failed`（`status` 为 `failed`，`error.code` 是状态码）。空闲超时用 504，其余 502。消息与 Gemini 路径的相同：`upstream stream ended unexpectedly`、`upstream stream idle timeout`、`upstream stream failed: <读错误>`，访问日志的 `err` 记同一句。不补 `[DONE]` 或 `message_stop`：那等于告诉客户端答完了。
+- **一个字节都还没发时回 HTTP 错误**：响应头留着等上游的第一批字节（5.6），所以上游一个字节都没发就结束、又没有提前提交时，客户端收到的是真正的 502 或 504，响应体是协议自己的错误形状（`writeError`），SDK 会照常重试。提前提交之后，或者响应头已经代替保活发出去之后，就只能走上一条。
+- 客户端已经走了（写失败过，或者上游读取因客户端断开而取消）时什么都不写。
+- Gemini 入口不走这里，它的翻译器在 `flush` 里自己补错误（13.8.2、13.10）。
+
+错误事件前面补什么，看客户端停在哪（`endWatch.sep`）：停在事件边界，什么都不补；最后一行是完整的 data 行、事件还没结束，补一个 `\n` 把这个事件结束掉；断在 data 行中间，补 `\n\n`，残缺的事件照样送出去（它解析不了，但已经写给客户端的字节收不回来），错误事件自成一个事件；只有 `event:` 这类字段行时最多补一个 `\n`，错误事件自己的 `event:` 行会覆盖前面的事件名。
+
+怎么认最后一个事件（`endWatch`，`stream.go`）：
+
+- 看 `relay` 写给客户端的字节（经过行过滤器之后），逐行只看开头最多 40 字节：`event:` 行的名字要完全相等；`data:` 的值看开头：chat 是 `[DONE]` 或 `{"error"`，另外两种是 `{"type":"` 后面紧跟一个结束事件的类型和它的右引号（`{"type":"message_stop"` 这一类）。不解析 JSON，不缓冲：跨读取的行只把开头那几十字节留在 `streamState` 的定长数组里。一个事件的空行写出去之后它才算结束；看到结束之后就不再看。
+- 逐行没看到时，在流结束时读一次 2 KiB 尾窗口，与 `readTail` 一样（14.9）：Copilot 的 JSON 键按字母序排，`"type"` 在 data 的最后，没有 `event:` 行的流从行首看不到它，尾窗口里最后一个 `"type"` 的值是结束事件就算；chat 有非 null 的 `finish_reason` 就算。最后一个事件只差结尾空行也算。
+- 宁可放过：两种错的代价不一样。把截断认成完整，只是退回原来的行为；把完整认成截断，会在答完的回答后面补一个错误。所以两种键序都认，上游自己的错误事件也认。
+- 成本：每行一次 `IndexByte` 加几次短比较（紧跟在一行之后的空行不再找），没有分配。`BenchmarkRelaySSE`（6.7）每个 200 字节的块：透传与 chat 多 50–70 ns（4%–6%），responses 在噪声范围内，都仍是 0 allocs。
 
 ---
 
@@ -614,7 +644,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 | `BenchmarkNormalizeClaudeID` | 0 allocs/op | |
 | `BenchmarkClientLookup`（从请求头取 token 并查缓存） | 记录 allocs/op | 635 ns / 104 B / 3 allocs → 198 ns / 0 B / 0 allocs |
 | `BenchmarkCatalogLookup`（`catalog_mem_test.go`，查账号目录） | 记录 allocs/op | 57 ns，0 allocs |
-| `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下 |
+| `BenchmarkRelaySSE`（`relay_bench_test.go`，真实的 `relay`，`io.Pipe` 每次 `Read` 给出一个 200 字节的 SSE 事件，保活与空闲定时器按默认配置开着，一次 `relay` 跑完全部 b.N 块，所以每 op 就是每块） | 透传与 chat 每块 0 allocs | 透传（无过滤器）1.03–1.05 µs，0 allocs；chat（`toolIndexer`，文本 delta）1.28–1.33 µs，0 allocs；responses（`idPinner`，每行的 `item_id` 都要改写）3.4–3.6 µs / 432 B / 7 allocs → 2.3–2.4 µs，0 allocs（改前指 9d8ce89），见下。2026-12-09 加流结束的识别（`endWatch`，5.8；改前指 52bf4dc，新旧交替各 6 次，最小值 / 中位数）：透传 1111 → 1169 ns / 1116 → 1185 ns（+5% / +6%）；chat 1373 → 1426 ns / 1381 → 1440 ns（+4% / +4%）；responses 2088 → 2116 ns / 2152 → 2144 ns（+1.3% / −0.4%，噪声范围内）；都仍是 0 allocs。三档都按各自的协议看结束（透传档的事件是 messages 的形状） |
 | `BenchmarkProxyEndToEnd`（httptest 假上游，每个核 16 个请求同时进行，4 核时为 64） | 记录 B/op 与 allocs/op，作为回归基线 | |
 | `BenchmarkScanRequestReal`（`markers_bench_test.go`，5MB，标记不出现或只在最后一条消息里：纯文本 chat、带工具历史的 chat、messages、responses） | 0 次与请求体大小有关的分配；`BenchmarkScanRequest` 的请求体里标记在最前面，看不出预筛的成本 | 纯文本 chat 2.53 → 1.26–1.31 ms；带工具历史的 chat 11.1 → 4.8–5.1 ms；messages 10.75 → 4.7–4.9 ms；responses 9.8 → 4.3–4.4 ms（约 1.1 到 4.1 GB/s）。2026-12-09 标记扫描并入顶层扫描后（6.8，改前指 e99b19e；新旧二进制交替各跑 6 次，机器负载高，取最小值）：纯文本 chat 1.39 → 0.69 ms；带工具历史的 chat 5.15 → 2.52 ms；最后一条带图片的 chat 1.35 → 0.70 ms；messages 5.01 → 2.86 ms；responses 4.50 → 2.22 ms（中位数同样快 42%–62%）。这个基准只要图片组，附件预筛挪到 `scanRequest` 之后（同日稍后，6.8）不改变它走的路径，只多了 `.docx"` 的检查：五种慢 0.6%–2.8%（中位数 0.2%–3.1%），0.01–0.07 ms（改前指 a731bce，新旧二进制交替各 8 次）。加文件块标记（6.8）只经过 `marksAt` 对 `"type"` 的判断影响它：新旧二进制交替各 6 次，五种在 −0.8% 到 +2.3% 之间（中位数 −1.8% 到 +2.0%；responses 两轮分别是 +2.3% 与 +0.9%，它的扫描几乎不调 `marksAt`，扫描函数的机器码与改前逐条相同，只是地址不同） |
 | `BenchmarkScanRequestParts`（`scanparts_bench_test.go`，5MB，同上的请求体：`top` 是 `scanTopEnds` 单独，`marks` 是 `scanMarks` 单独，`both` 是 `scanTopMarks`） | `both` 与 `top` 之差是标记的成本，`both` 应明显少于 `top` 加 `marks` | 2026-12-09：`marks` 比 `top` 略多（纯文本 chat 0.73 对 0.56–0.60 ms，其余 2.6–2.9 对 1.9–2.2 ms，见 6.8）；`both` 比 `top` 多 0.1–0.7 ms（messages 最多） |
@@ -921,7 +951,7 @@ comet/
     markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍；附件预筛的文件块标记 mkFile，见 6.8
     topmarks.go             # scanTopMarks：标记扫描并进 scanRequest 的顶层扫描，请求体只读一遍，见 6.8
     modelid.go              # 模型名规范化与别名表
-    stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
+    stream.go               # relay、保活、空闲超时、尾窗口、item id 固定、流结束的识别（endWatch）
     chatfix.go              # chat：合并 Claude 的多 choice、重编工具调用 index
     sharedcache.go          # 实例间共享的凭据与模型目录（按 token 加密）
     watchdog.go             # systemd watchdog 自检
@@ -1010,7 +1040,7 @@ comet/
 | 共享目录 | 另一个实例拿着锁卡住时：更新等到上限就放弃，什么都不写；跳过期间只试一次、不等（允许的等待再长也一样）；被拒的凭据照删；等待中持锁方放手时，更新拿到锁照常写、不计数；跳过期间锁空出来就照常写，跳过随之结束；同一进程里排在超时者后面的调用只试一次；同一进程的大量更新同时到达时全部写成、没有超时；`unlock` 重复调用不放掉别人此后拿到的锁和轮次；客户端身份同样不写；新 token 的请求照常回答，凭据和目录留在内存里，共享目录里什么都没写（`flock_unix_test.go`，用另一个打开文件描述持锁）。两个实例同时扫缩图目录（一个列完目录，另一个先删完）时，按字节数和按文件数的上限都只删掉超出的最旧条目（`imgshared_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 请求体生命周期 | 上游走 HTTP/2 时，12 条打开着、还在回答的流不占预算，每条流占的堆不超过 512 KiB（HTTP/1.1 同样）；GOAWAY 后 Transport 用 `GetBody` 的重放、重换 token 后的重发与原请求逐字节相同，剥离 reasoning、清洗图片的重发是改过的字节，应答期间预算都为 0；上游先回 2xx、请求体还卡在流控上时，被应答的那个 reader 留着字节和额度，上游后来收到的字节与原请求相同；正常结束、客户端中途断开、上游中途重置、上游报错之后预算归零；被丢下的重放不占预算；reader 读完即放、`Close` 幂等、与读并发时不读已归还的缓冲（`h2body_test.go`、`bodyreader_test.go`） |
-| 流 | 字节级逐字透传；保活只出现在事件边界（透传写出半个事件后不发，行过滤器扣住半行时照发）；空闲超时断开；上游持续发翻译后不产生输出的字节时，客户端每个保活周期收到一个保活且不被空闲超时切断，上游完全安静时保活照发、空闲超时照样断开；最后一个事件之后不再有保活；第一个保活在客户端上次收到字节之后满一个周期时发（`relay` 接在上一轮或提前提交之后、`withPings`）；一次卡住的写返回后不立即补保活；保活周期长于空闲超时、保活关闭时的行为；`relay` 返回后定时器不再写（`keepalive_test.go`、`regress_test.go`）；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
+| 流 | 字节级逐字透传；保活只出现在事件边界（透传写出半个事件后不发，行过滤器扣住半行时照发）；空闲超时断开；上游持续发翻译后不产生输出的字节时，客户端每个保活周期收到一个保活且不被空闲超时切断，上游完全安静时保活照发、空闲超时照样断开；最后一个事件之后不再有保活；第一个保活在客户端上次收到字节之后满一个周期时发（`relay` 接在上一轮或提前提交之后、`withPings`）；一次卡住的写返回后不立即补保活；保活周期长于空闲超时、保活关闭时的行为；`relay` 返回后定时器不再写（`keepalive_test.go`、`regress_test.go`）；客户端断开后上游请求被取消；慢客户端不造成无界积压。流的结束（5.8）：三种协议在马上关、只有注释、delta 后 EOF、delta 后重置、空闲超时、断在 data 行中间、断在一行之后，响应头已发、留着、提前提交三种情况下，客户端收到的字节逐字节等于上游的字节加分隔加错误事件，留着且一个字节都没发时是 502 / 504 和协议的错误体；以最后一个事件结束的各种写法（`event:` 行或只有 data、`type` 在前或在后、长于一次读取的快照、跨读取切开、缺结尾空行、上游自己的错误事件）原样透传；`endWatch` 在随机切块上结论不变、不分配；留着的响应头在保活该发时单独发出（`streamend_test.go`、`endwatch_test.go`） |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
 | 泄漏检查 | 测试期间捕获全部日志输出与 `/stats`，断言不含任何测试 token 的子串 |
 | 登录 | `authorization_pending`、`slow_down`、成功、被拒 |
@@ -2311,6 +2341,7 @@ Copilot 实测的限制（2026-12）：
   - 提交后，之后的 200 响应头被吞掉，响应体原样透传；错误响应缓存起来，在 `finish` 里转成流内错误。`finish` 在锁内置 `closed`，之后定时器不再写，和 14 节修过的保活问题是同一种保护。
   - Gemini 数组流在 `[` 之前发换行做保活，这在 JSON 里是合法的空白。
   - 上游回头之后，`relay` 的第一个保活从 `commitWriter` 最后一次写（`sentAt`）起算，不从流自己的响应头起算：提交之后那些响应头被吞掉了（5.6）。
+  - 提交之后，chat、Responses、messages 的流没有以协议的最后一个事件结束时（上游什么都没发也算），同样在流里补该协议的错误事件，与这里的错误同一个写法（5.8）。没提交时上游什么都没发就结束，回的是真正的 HTTP 错误。
   - 等响应头的超时（`COMET_HEADER_TIMEOUT`）同时从 120 秒调到 5 分钟。
   - 2026-12-09 又调到 10 分钟。Gemini 思考模型在 Copilot 负载高时，偶尔 5 分钟还不回响应头：下游代理一天里收到约 50 次 `upstream header timeout`，都在 300 秒整。再往上调意义不大：Copilot 对单个请求约 630 秒就从它那边断开（`CANCEL`），不管首字来得早晚，10 分钟时才回头的请求只剩半分钟输出。提前提交之后 comet 每 20 秒发一次保活，前面的代理和客户端不会因为等得久而断开；前面的代理自己等响应头的上限要比这个值长，否则会先于 comet 超时。
 - **工具结果里的 data URL（gemini_req.go `extractDataURLImages`）**：在已经 JSON 转义过的工具结果文本里找 `data:image/…;base64,`，转义一层或两层都能识别（`\/`、`\\/`）。图片挪进紧随其后的 user 消息，和 `functionResponse.parts` 里的图片走同一条路径。只挪真的图片：解码后至少 256 字节，且开头确实是图片文件头（PNG 还要读得出宽高；HEIC / AVIF 按 `ftyp` 识别），只解开头 1 KiB。工具结果也可能是模型读到的源码，里面的 `"data:image/png;base64,iVBORw0KGgo="`（只有 PNG 签名）或 1x1 GIF 字面量原样留作文字（内部代理 2026-12-03 曾把这种字面量挪成图片，模型看到的源码被改，上游报图片无效）。

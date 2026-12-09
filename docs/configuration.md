@@ -26,8 +26,8 @@ features that are on.
 | `COMET_MAX_CONCURRENCY` | `512` | requests in flight (503 above it) |
 | `COMET_HEADER_TIMEOUT` | `10m` | streaming: wait for upstream headers (reasoning models can hold them back: 30 s measured for gpt-5.4-nano, over 5 min for Gemini thinking models under load) |
 | `COMET_REQUEST_TIMEOUT` | `15m` | non-streaming |
-| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming) |
-| `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries once the client has received nothing for this long, whatever upstream is sending (Gemini streams get an empty-text chunk or whitespace instead); `0` disables |
+| `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming); a cut stream ends with the protocol's error event |
+| `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries once the client has received nothing for this long, whatever upstream is sending (Gemini streams get an empty-text chunk or whitespace instead); `0` disables. Chat, Responses and messages streams hold their response headers for upstream's first bytes, at most this long after the request, so that a stream upstream ends empty still gets an HTTP error; `0` sends them at once |
 | `COMET_STREAM_EARLY_COMMIT` | `20s` | streaming: send headers and keepalives if upstream headers take longer; `0` disables |
 | `COMET_DRAIN_IDLE` | `5s` (`15s` in `comet@.service`) | shutdown: answer requests on open keep-alive connections with `Connection: close` for up to this long, so clients retire them instead of racing a server-side close; ends early once no connection is idle. Only under socket activation (when comet owns the port it is cut to 1 s, because new connections are refused meanwhile) |
 | `COMET_DRAIN_TIMEOUT` | `60s` (`10m` in `comet@.service`) | shutdown: wait this long for in-flight requests, then close them. With one instance, new connections queue for that time; with two (`comet swap`) the other instance serves them, so the wait can be long |
