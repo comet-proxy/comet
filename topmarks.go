@@ -18,7 +18,8 @@ package main
 // That holds for the one needle anchored at its closing quote, .docx", as for
 // the others: marksAt looks both ways from a quote. The three attachment
 // words that have no quote take their own pass afterwards (attachWords),
-// exactly when scanMarks takes it.
+// exactly when scanMarks takes it: with mkFile asked for too, as the proxy
+// does, only on a body that has one of its needles (wordsWanted).
 //
 // The functions below are skipString, skipValueDepth, walkArray and
 // scanTopEnds with that call added. They are copies, so that the generic
@@ -40,12 +41,12 @@ type markWalk struct {
 // markLead: the byte after the opening quote of each needle marksAt knows,
 // as a bit per byte. A needle that starts with another byte must be added
 // here, in markLead2 and in leadOf.
-var markLead = [256]uint8{'i': 1, 'a': 2, 'v': 4, 't': 8}
+var markLead = [256]uint8{'i': 1, 'a': 2, 'v': 4, 't': 8, 'f': 32}
 
 // markLead2: the byte after that, as the markLead bits it may follow:
 // "im-age_url", "in-put_image", "in-put_audio", "au-dio_url", "vi-deo_url",
-// "ty-pe":, "to-ol_result".
-var markLead2 = [256]uint8{'m': 1, 'n': 1, 'u': 2, 'i': 4, 'y': 8, 'o': 8}
+// "ty-pe", "to-ol_result", "fi-le_data".
+var markLead2 = [256]uint8{'m': 1, 'n': 1, 'u': 2, 'i': 4 | 32, 'y': 8, 'o': 8}
 
 // leadDocx is the lead bit of .docx", the needle that ends at its quote
 // (markEnd).
@@ -60,8 +61,11 @@ func leadOf(want markSet) uint8 {
 	if want&mkParts != 0 { // "audio_url", "video_url"
 		l |= markLead['a'] | markLead['v']
 	}
-	if want&(mkTypeImage|mkParts|mkToolResult) != 0 { // "type":..., "tool_result"
+	if want&(mkTypeImage|mkParts|mkToolResult|mkFile) != 0 { // "type"..., "tool_result"
 		l |= markLead['t']
+	}
+	if want&mkFile != 0 { // "file_data"
+		l |= markLead['f']
 	}
 	if want&mkAttach != 0 { // .docx"
 		l |= leadDocx
@@ -114,12 +118,14 @@ func scanTopMarks(b []byte, out []member, ends []arrEnds, walk uint64, want mark
 		}
 	}
 	// The other three attachment words are not anchored at a quote: their
-	// own pass, when scanMarks makes it (the group is wanted, .docx" was not seen).
-	// bodyscan: hot: chat and messages with attachment conversion on (the default), unless .docx" answered: one pass for the three words, finding each from its 'p'
-	if want&mkAttach != 0 && w.got&mkAttach == 0 && attachWords(b) {
+	// own pass, when scanMarks makes it (wordsWanted: the group is wanted,
+	// .docx" was not seen and, when mkFile is wanted with it, one of its
+	// needles was).
+	// bodyscan: gated: the proxy asks for mkAttach only with mkFile, so only a chat or messages body with a needle of mkFile (a file block may be there) and without .docx" pays this pass
+	if wordsWanted(want, w.got) && attachWords(b) {
 		w.got |= mkAttach
 	}
-	return w.got, true
+	return narrowAttach(want, w.got), true
 }
 
 // scanTop is scanTopEnds with marks; it returns the index of the closing brace.

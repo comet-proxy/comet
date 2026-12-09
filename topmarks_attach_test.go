@@ -25,9 +25,11 @@ var wantsAttach = func() []markSet {
 }()
 
 // wantsAttachReq: ri.want for scanRequest: the sets the proxy asks for with
-// attachment conversion on (chat: parts and attachments; messages:
-// attachments), and a few more.
-var wantsAttachReq = []markSet{mkAttach, mkParts | mkAttach, mkAttach | mkToolResult, mkAttach | mkImageURL | mkInputImage | mkTypeImage, mkAll}
+// attachment conversion on (chat: parts and attachments with the file
+// blocks; messages: attachments with the file blocks), those it asked for
+// before mkFile, and a few more.
+var wantsAttachReq = []markSet{mkParts | mkAttach | mkFile, mkAttach | mkFile, mkAttach, mkParts | mkAttach, mkAttach | mkToolResult,
+	mkAttach | mkImageURL | mkInputImage | mkTypeImage, mkAll &^ mkFile, mkAll}
 
 // The filter with .docx", the needle that ends at its quote: where marksAt
 // finds a wanted group, markNext or markEnd lets the quote through, for
@@ -92,7 +94,11 @@ func attachPieces() []string {
 	return append(topPieces(),
 		strings.Repeat("p", 70)+"wordprocessingml", strings.Repeat("ppr", 30)+"application/zip", strings.Repeat("ap", 60),
 		strings.Repeat("p", 80)+`a.docx\"`, `.docx\"`, `.docx\\"`, `x\"`, `.docx`, `docx"`, `.DOCX"`, `.doc"x"`,
-		`a.docx","b.docx"`, `"q3.docx"`, `"data:application/octet-stream;base64,UEsDBA=="`, `"application/zi"`, `"wordprocessing"`)
+		`a.docx","b.docx"`, `"q3.docx"`, `"data:application/octet-stream;base64,UEsDBA=="`, `"application/zi"`, `"wordprocessing"`,
+		// file blocks with and without the words: mkFile, then the pass for the words
+		`{"type":"file","file":{"file_data":"data:application/zip;base64,UEsDBA=="}}`, `{"file_data":"x"}`, `"file_data"application/zip`,
+		`{"type":"document","source":{"type":"base64","data":"UEsDBA=="}},"application/octet-stream"`, `{"type" :`+"\n"+`"document"}`,
+		`{"type":"document","x":"wordprocessingml"}`, `"type":"documen"`, `"type":"documentx"`, `"type": "d\"ocument"`)
 }
 
 func TestTopMarksAttachPlacement(t *testing.T) {
@@ -180,7 +186,8 @@ func TestTopMarksAttachRealBodies(t *testing.T) {
 	}
 	// the very bodies of BenchmarkScanRequestReal, with the wants of the proxy
 	for _, c := range realBodies(5 << 20) {
-		if !checkTopMarks(t, c.body, []markSet{mkAttach | imageMark(c.ep), mkParts | mkAttach | imageMark(c.ep)}, nil, nil, false) {
+		img := imageMark(c.ep)
+		if !checkTopMarks(t, c.body, []markSet{mkAttach | img, mkParts | mkAttach | img, mkAttach | mkFile | img, mkParts | mkAttach | mkFile | img}, nil, nil, false) {
 			return
 		}
 	}
@@ -193,10 +200,10 @@ func FuzzScanTopMarksAttach(f *testing.F) {
 	}
 	r := rand.New(rand.NewSource(31))
 	for i := 0; i < 40; i++ {
-		f.Add(randTopBody(r), byte(mkAttach)|byte(r.Intn(64)), i%3 == 0)
+		f.Add(randTopBody(r), byte(mkAttach)|byte(r.Intn(int(mkAll)+1)), i%3 == 0)
 	}
 	for _, c := range realBodies(2 << 10) {
-		f.Add(c.body, byte(mkParts|mkAttach), false)
+		f.Add(c.body, byte(mkParts|mkAttach|mkFile), false)
 	}
 	f.Fuzz(func(t *testing.T, b []byte, want byte, pre bool) {
 		checkTopMarks(t, b, wantsAttach, []markSet{(markSet(want) & mkAll) | mkAttach}, []string{"", "sess-1"}, pre)

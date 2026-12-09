@@ -64,7 +64,6 @@ var scanExempt = map[string]string{
 // so adding one means changing this table and saying why in DESIGN.md 6.8.
 // A marker to look for does not need a new pass: add it to scanMarks.
 var hotScanBudget = map[string]int{
-	"topmarks.go:scanTopMarks":           1, // chat and messages with attachment conversion on: the three attachment words without a quote (attachWords); the quote-anchored markers ride on scanRequest's top-level scan
 	"body.go:initiator":                  1, // messages: content of the last message
 	"images.go:server.fitImages":         1, // the translated body of a Gemini request
 	"gemini_req.go:extractDataURLImages": 2, // per tool result text

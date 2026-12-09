@@ -28,11 +28,11 @@ var wantsNoAttach = func() []markSet {
 // wantsFew: for large bodies, each group alone, all of them, and the sets
 // the proxy asks for.
 var wantsFew = []markSet{0, mkImageURL, mkInputImage, mkTypeImage, mkParts, mkToolResult,
-	mkImageURL | mkParts, mkTypeImage | mkToolResult, mkAll &^ mkAttach}
+	mkImageURL | mkParts, mkTypeImage | mkToolResult, mkAll &^ mkAttach, mkFile, mkTypeImage | mkFile}
 
 // wantsReq: ri.want for scanRequest: the sets of wantsFew, and with the
 // attachment group, which takes the old way.
-var wantsReq = append(append([]markSet(nil), wantsFew...), mkAttach, mkParts|mkAttach, mkAll)
+var wantsReq = append(append([]markSet(nil), wantsFew...), mkAttach, mkParts|mkAttach, mkAttach|mkFile, mkParts|mkAttach|mkFile, mkAll)
 
 // wantsAll: every ri.want.
 var wantsAll = func() []markSet {

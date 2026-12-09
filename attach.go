@@ -249,6 +249,11 @@ type attachment struct {
 }
 
 // findAttachments lists the file blocks of a chat or messages request.
+// The proxy looks for them only in a body with a needle of mkFile
+// (markers.go), which every block returned here has: the raw key
+// "file_data" of a chat file, the "type" key with a value that may decode to
+// "document" of a messages document. Whatever else this comes to accept must
+// have a needle there too.
 func findAttachments(b []byte, ep endpoint) []attachment {
 	var m [1]member
 	if !scanTop(b, m[:], "messages") || !isArray(b, m[0].value) {
@@ -300,14 +305,15 @@ func parseDataURL(s string) (mime, payload string, ok bool) {
 }
 
 // wantsAttachments: is a converter on for this endpoint? Then the marker pass
-// also looks for mkAttach, and a request without it is not parsed for files.
+// also looks for mkAttach and mkFile, and a request without both is not
+// parsed for files.
 func (s *server) wantsAttachments(ep endpoint) bool {
 	return (ep == epChat || ep == epMessages) && len(s.converters()) > 0
 }
 
 // convertAttachments rewrites the file blocks of a chat or messages body that
 // a converter handles. It returns the new body, or nil when nothing changed.
-// The caller has seen mkAttach in the body.
+// The caller has seen mkAttach, asked for with mkFile, in the body.
 func (s *server) convertAttachments(b []byte, ep endpoint) []byte {
 	if !s.wantsAttachments(ep) {
 		return nil

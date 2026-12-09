@@ -61,10 +61,12 @@ var errBadJSON = errors.New("request body is not a JSON object")
 // once, by the top-level scan itself (ends holds what arrayEnds would return
 // for messages and input). On a generation request whose marker pass has not
 // run yet, the same pass also finds what ri.markers would (scanTopMarks), so
-// the body is read once; when the attachment group is wanted and .docx" is
-// not in the body, its three words without a quote take a pass of their own
-// (attachWords), as in scanMarks. The proxy runs it on a fresh ri: once, and
-// once more on the new bytes when attachment conversion replaces them.
+// the body is read once. The attachment group's three words without a quote
+// take a pass of their own (attachWords) when scanMarks would take it: the
+// proxy asks for that group with mkFile, so only for a body that may hold a
+// file block and has no .docx" (markers.go). The proxy runs it on a fresh
+// ri: once, and once more on the new bytes when attachment conversion
+// replaces them.
 func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	var m [kCount]member
 	var ends [kCount]arrEnds
