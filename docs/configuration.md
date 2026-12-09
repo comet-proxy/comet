@@ -24,7 +24,7 @@ features that are on.
 | `COMET_MAX_BODY` | `16MiB` | per request (413 above it) |
 | `COMET_BODY_BUDGET` | `128MiB` | total request bodies held in memory (503 when full) |
 | `COMET_MAX_CONCURRENCY` | `512` | requests in flight (503 above it) |
-| `COMET_HEADER_TIMEOUT` | `5m` | streaming: wait for upstream headers (reasoning models can hold them back; 30 s measured) |
+| `COMET_HEADER_TIMEOUT` | `10m` | streaming: wait for upstream headers (reasoning models can hold them back: 30 s measured for gpt-5.4-nano, over 5 min for Gemini thinking models under load) |
 | `COMET_REQUEST_TIMEOUT` | `15m` | non-streaming |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | cut a response when upstream sends nothing for this long after the headers (streaming and non-streaming) |
 | `COMET_KEEPALIVE` | `25s` | SSE `: ping` at event boundaries; `0` disables |

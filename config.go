@@ -166,7 +166,7 @@ func loadConfig(args []string) (*Config, error) {
 		MaxBody:          envSize("COMET_MAX_BODY", 16<<20),
 		BodyBudget:       envSize("COMET_BODY_BUDGET", 128<<20),
 		MaxConc:          envInt("COMET_MAX_CONCURRENCY", 512),
-		HeaderTimeout:    envDur("COMET_HEADER_TIMEOUT", 5*time.Minute),
+		HeaderTimeout:    envDur("COMET_HEADER_TIMEOUT", 10*time.Minute),
 		ReqTimeout:       envDur("COMET_REQUEST_TIMEOUT", 15*time.Minute),
 		IdleTimeout:      envDur("COMET_STREAM_IDLE_TIMEOUT", 5*time.Minute),
 		Keepalive:        envDur("COMET_KEEPALIVE", 25*time.Second),

@@ -15,7 +15,7 @@
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限，超过返回 413 |
 | `COMET_BODY_BUDGET` | `128MiB` | 内存中同时持有的请求体总量，满了返回 503 |
 | `COMET_MAX_CONCURRENCY` | `512` | 同时处理的请求数，超过返回 503 |
-| `COMET_HEADER_TIMEOUT` | `5m` | 流式请求等待上游响应头的时间（推理模型可能迟迟不回头，实测 30 秒） |
+| `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等待上游响应头的时间（推理模型可能迟迟不回头：gpt-5.4-nano 实测 30 秒，Gemini 思考模型在负载高时超过 5 分钟） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求的超时 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 响应空闲超时：收到响应头后上游这么久没有新数据就断开（流式和非流式都适用） |
 | `COMET_KEEPALIVE` | `25s` | 在 SSE 事件边界发 `: ping`；设为 `0` 关闭 |
