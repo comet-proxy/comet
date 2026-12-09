@@ -1,11 +1,11 @@
 # Publishes the Copilot CLI's client identity (CLI version, X-GitHub-Api-Version,
-# integration id) for comet instances to follow (clientver.go, DESIGN.md 8.5).
+# integration id) for comet instances to follow (cmd/comet/clientver.go, DESIGN.md 8.5).
 #
 # Daily: if npm's latest @github/copilot is the published cli_version, stop
 # (npm versions are immutable, so nothing can have changed); if it is older
 # (a dist-tag moved back), stop with a notice, unless dispatched with force,
 # which then checks the published version. A major other than the built-in
-# one (config.go) fails the run: it needs a comet release. Otherwise, and on
+# one (cmd/comet/config.go) fails the run: it needs a comet release. Otherwise, and on
 # Mondays or when dispatched with force (a canary), the check job extracts the
 # identity from the release and smoke-tests it against Copilot through comet
 # built from main; only when that passes does the publish job commit
@@ -87,9 +87,9 @@ jobs:
         run: |
           latest=$(python3 scripts/client_identity.py latest)
           published=$(jq -r '.cli_version // empty' report/published.json 2>/dev/null || true)
-          builtin=$(sed -n 's/^[[:space:]]*defUserAgent[[:space:]]*=[[:space:]]*"copilot\/\([0-9.]*\) .*"$/\1/p' config.go)
+          builtin=$(sed -n 's/^[[:space:]]*defUserAgent[[:space:]]*=[[:space:]]*"copilot\/\([0-9.]*\) .*"$/\1/p' cmd/comet/config.go)
           if [ -z "$builtin" ]; then
-            echo "::error::cannot read the built-in CLI version from config.go"; exit 1
+            echo "::error::cannot read the built-in CLI version from cmd/comet/config.go"; exit 1
           fi
           # only the built-in major counts: the published file still holds the
           # old major after a comet release for a new one
@@ -147,7 +147,7 @@ jobs:
       - name: build comet
         if: steps.decide.outputs.full == 'true'
         run: |
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/comet" .
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/comet" ./cmd/comet
           git rev-parse HEAD > report/comet-commit
 
       # exit codes of the smoke test: 0 pass, 1 the identity failed, 2 setup
