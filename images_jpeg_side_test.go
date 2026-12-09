@@ -233,6 +233,7 @@ var sofTargets = []int{0, 600, 3000, 3056, 3064, 3068, 3072, 3076, 3088, 4000, 1
 	150000, 196580, 196590, 196596, 196600, 196604, 196608, 200000, 300000}
 
 func TestSideJPEGKinds(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(2))
 	c := newSideCheck(t)
 	c.urls = append(c.urls, `data:image\/jpeg;base64,`, "data:image/jpeg;name=photo.jpg;base64,", "data:image/jpeg;base64", "data:"+strings.Repeat("x", 300)+";base64,")
@@ -264,6 +265,7 @@ func TestSideJPEGKinds(t *testing.T) {
 }
 
 func TestSideJPEGCrafted(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	c := newSideCheck(t)
 	crafted := jpegCrafted()
@@ -330,6 +332,7 @@ func jpegMutations(b64 string, sofChar int, r *rand.Rand) []string {
 }
 
 func TestSideJPEGMutations(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(4))
 	c := newSideCheck(t)
 	kinds := jpegKinds(t)
@@ -358,6 +361,7 @@ func TestSideJPEGMutations(t *testing.T) {
 }
 
 func TestSideJPEGTiny(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	c := newSideCheck(t)
 	for _, s := range []string{"", "/", "/9", "/9j", "/9j/", "/9j/4", "/9j/4A", "/9j/4AA", "/9j/4AAQ", "/9g=", "/9j=", "/9j/=", "/9j/4A==", "/9j\\/4AAQ"} {
@@ -398,6 +402,7 @@ func b64PlainRef(s []byte) bool {
 }
 
 func TestB64PlainMatchesTable(t *testing.T) {
+	t.Parallel()
 	for n := 0; n <= 40; n++ {
 		for p := 0; p < n; p++ {
 			s := bytes.Repeat([]byte("Az09+/"), 7)[:n]
@@ -427,6 +432,7 @@ func TestB64PlainMatchesTable(t *testing.T) {
 
 // b64Reader gives what base64 decoding gives, however it is read and peeked.
 func TestB64Reader(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(6))
 	for i := 0; i < 300; i++ {
 		raw := make([]byte, r.Intn(5000)/3*3)

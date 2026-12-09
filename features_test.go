@@ -198,10 +198,11 @@ func TestVideoSheets(t *testing.T) {
 // give full-range 4:2:0 sheets. Without the format pin and -strict unofficial,
 // ffmpeg 8's mjpeg encoder refuses frames tagged limited range.
 func TestVideoSheetsLimitedRange(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not installed")
 	}
-	h := newHarness(t, nil, func(c *Config) { c.VideoFrames = true; c.VideoSheets = 1 })
+	s := mediaServer(t, func(c *Config) { c.VideoFrames = true; c.VideoSheets = 1 })
 	for _, tc := range []struct{ name, codec, pixFmt string }{
 		{"420", "libx264", "yuv420p"},
 		{"444", "libx264", "yuv444p"},
@@ -218,7 +219,7 @@ func TestVideoSheetsLimitedRange(t *testing.T) {
 				t.Skipf("cannot make test video: %v %s", err, out)
 			}
 			data, _ := os.ReadFile(vid)
-			parts, err := h.s.videoSheets(context.Background(), data, "video/mp4")
+			parts, err := s.videoSheets(context.Background(), data, "video/mp4")
 			if err != nil {
 				t.Fatal(err)
 			}

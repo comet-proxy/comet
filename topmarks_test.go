@@ -113,6 +113,7 @@ func checkTopMarks(t testing.TB, b []byte, tops, reqs []markSet, hdrs []string, 
 // group; and, checked outright, every pair of bytes followed by the rest of
 // every needle.
 func TestMarkNextExact(t *testing.T) {
+	t.Parallel()
 	var tails []string
 	for _, nd := range allNeedles {
 		if len(nd) > 3 && nd[0] == '"' {
@@ -164,6 +165,7 @@ func topPieces() []string {
 }
 
 func TestTopMarksPlacement(t *testing.T) {
+	t.Parallel()
 	n := 0
 	for _, tpl := range topTemplates {
 		for _, p := range topPieces() {
@@ -302,6 +304,7 @@ func randTopBody(r *rand.Rand) []byte {
 }
 
 func TestTopMarksRandom(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261209))
 	n := rounds(50000)
 	ok, marked := 0, 0
@@ -344,6 +347,7 @@ func TestTopMarksRandom(t *testing.T) {
 // clean, with each needle dropped in at the start, the end and at random,
 // cut one byte short of it, and with a byte inserted, deleted or replaced.
 func TestTopMarksRealBodies(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(13))
 	const special = "[]{},\"\\: x1"
 	mut := rounds(200)

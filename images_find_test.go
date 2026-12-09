@@ -289,6 +289,7 @@ func mutate(r *rand.Rand, s string) string {
 }
 
 func TestFindImagesMatchesReference(t *testing.T) {
+	t.Parallel()
 	g := imgGen{rand.New(rand.NewSource(42))}
 	var bodies []string
 	for i := 0; i < rounds(4000); i++ {

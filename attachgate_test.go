@@ -216,6 +216,7 @@ func hex2(c byte, upper bool) string {
 }
 
 func TestFileMarkCoversAttachments(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261210))
 	corpus := gateCorpusSmall()
 	// every shape is what it says on its endpoint, so the corpus holds blocks

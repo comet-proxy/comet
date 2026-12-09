@@ -47,6 +47,7 @@ var indexerCases = []string{
 }
 
 func TestToolIndexerEquivCases(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(4))
 	for _, c := range indexerCases {
 		for k := 0; k < 50; k++ {
@@ -111,6 +112,7 @@ func (g eventGen) chatStream() string {
 }
 
 func TestToolIndexerEquivRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(5))
 	g := eventGen{rng}
 	n := rounds(10000)

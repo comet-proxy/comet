@@ -129,6 +129,7 @@ func sideVariants(b64 string, r *rand.Rand) []string {
 }
 
 func TestSideMatchesReference(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(1))
 	n := 0
 	fast := map[bool]int{} // header path taken: with a size, and with 0

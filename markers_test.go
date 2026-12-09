@@ -175,6 +175,7 @@ func TestMarkSpanCoversNeedles(t *testing.T) {
 // Every needle alone, at either end of a buffer, cut short by the buffer's
 // end, overlapping itself and overlapping each other needle.
 func TestMarksPlacement(t *testing.T) {
+	t.Parallel()
 	pads := []string{"", `"`, `x`, `c`, `\`, ` `, `{"a":"b"}`, strings.Repeat("QUJD", 40), strings.Repeat(`"`, 9), strings.Repeat("p", 9), `ppr`, `app`,
 		strings.Repeat("p", 150), strings.Repeat("pr", 90), strings.Repeat("ap", 90), strings.Repeat("p", 80) + "wordprocessingm"} // the last four: dense enough for the fallback of attachWords
 	n := 0
@@ -212,6 +213,7 @@ func TestMarksPlacement(t *testing.T) {
 // which it gives up. Wherever that happens, before a needle, on its own 'p'
 // or after it, the answer is the old one.
 func TestAttachWordsFallback(t *testing.T) {
+	t.Parallel()
 	for _, nd := range []string{"wordprocessingml", "application/octet-stream", "application/zip", "wordprocessingm", "application/zi", "pplication/zip"} {
 		for _, unit := range []string{"p", "px", "pxxxxxx", "pr", "app"} {
 			for k := 0; k < 140; k++ {
@@ -227,6 +229,7 @@ func TestAttachWordsFallback(t *testing.T) {
 }
 
 func TestMarksRandom(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261208))
 	n := rounds(60000)
 	hits := map[markSet]int{}
@@ -251,6 +254,7 @@ func TestMarksRandom(t *testing.T) {
 // Real-shaped bodies: clean, and with each needle dropped in at a random
 // place, at the very start and at the very end.
 func TestMarksRealBodies(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(7))
 	for _, c := range realBodies(16 << 10) {
 		sameMarks(t, c.body)
@@ -270,6 +274,7 @@ func TestMarksRealBodies(t *testing.T) {
 // After edits, the proxy asks only about the bytes the edits wrote. That is
 // the whole answer whenever the body had no marker before.
 func TestMarksInEdits(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(99))
 	n := rounds(100000)
 	clean, added := 0, 0

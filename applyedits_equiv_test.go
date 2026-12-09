@@ -105,6 +105,7 @@ func checkApplyEditsEquiv(t *testing.T, b []byte, edits []edit, dst []byte) bool
 }
 
 func TestApplyEditsEquivCases(t *testing.T) {
+	t.Parallel()
 	b := []byte(`{"model":"x","input":[1,2,3]}`)
 	cases := [][]edit{
 		nil,
@@ -132,6 +133,7 @@ func TestApplyEditsEquivCases(t *testing.T) {
 }
 
 func TestApplyEditsEquivRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
 	n := rounds(20000)
 	for i := 0; i < n; i++ {

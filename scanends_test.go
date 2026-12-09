@@ -107,6 +107,7 @@ var scanEdgeArrays = []string{
 }
 
 func TestScanEndsEdgeCases(t *testing.T) {
+	t.Parallel()
 	for _, a := range scanEdgeArrays {
 		for _, f := range []string{
 			`{"model":"m","messages":%s}`,
@@ -200,6 +201,7 @@ func randScanBody(r *rand.Rand) []byte {
 }
 
 func TestScanEndsRandom(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(7))
 	n := rounds(60000)
 	for i := 0; i < n; i++ {
@@ -212,6 +214,7 @@ func TestScanEndsRandom(t *testing.T) {
 // TestScanEndsRealBodies: request bodies shaped like real traffic, as they
 // are and with a byte inserted, deleted or replaced at random positions.
 func TestScanEndsRealBodies(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	const special = "[]{},\"\\: x1"
 	for _, c := range realBodies(24 << 10) {
