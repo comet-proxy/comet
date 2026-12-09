@@ -247,7 +247,8 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 		w = cw
 		defer cw.finish()
 	}
-	if _, known := ri.acct.cat.lookup(ri.upModel); ri.acct.cat.loaded() && !known {
+	// no model (images only: the other endpoints refuse that) is Copilot's to judge
+	if _, known := ri.acct.cat.lookup(ri.upModel); ri.upModel != "" && ri.acct.cat.loaded() && !known {
 		le.status = 404
 		s.writeModelNotFound(w, ri.ep, ri.upModel)
 		return
@@ -367,6 +368,9 @@ func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *fai
 		s.writeGeminiFailure(w, f)
 		return
 	}
+	if ri.ep == epImages {
+		jsonErrorType(f)
+	}
 	s.writeFailure(w, f)
 }
 
@@ -485,6 +489,18 @@ func describeMask(m uint8) string {
 	}
 	if m&bitMessages != 0 {
 		parts = append(parts, "/v1/messages")
+	}
+	if m&bitImageGen != 0 {
+		parts = append(parts, "/v1/images/generations")
+	}
+	if m&bitImageEdit != 0 {
+		parts = append(parts, "/v1/images/edits")
+	}
+	if m&bitEmbeddings != 0 {
+		parts = append(parts, "/v1/embeddings")
+	}
+	if m&bitOther != 0 {
+		parts = append(parts, "endpoints comet does not serve")
 	}
 	return strings.Join(parts, ", ")
 }

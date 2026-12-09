@@ -15,9 +15,10 @@ const (
 	epCount
 	epGemini
 	epGeminiCount
+	epImages // /v1/images/generations and /v1/images/edits (imagesapi.go)
 )
 
-var epNames = [...]string{"chat", "responses", "messages", "embeddings", "count_tokens", "gemini", "gemini_count"}
+var epNames = [...]string{"chat", "responses", "messages", "embeddings", "count_tokens", "gemini", "gemini_count", "images"}
 
 func (e endpoint) String() string { return epNames[e] }
 
@@ -32,6 +33,8 @@ func (e endpoint) path() string {
 		return "/v1/messages"
 	case epEmbeddings:
 		return "/embeddings"
+	case epImages:
+		return "/v1/images/generations"
 	}
 	return ""
 }
@@ -39,6 +42,9 @@ func (e endpoint) path() string {
 func (ri *reqInfo) upPath() string {
 	if ri.compact {
 		return "/responses/compact"
+	}
+	if ri.imgEdit {
+		return "/v1/images/edits"
 	}
 	return ri.ep.path()
 }
@@ -48,6 +54,10 @@ const (
 	bitChat uint8 = 1 << iota
 	bitResponses
 	bitMessages
+	bitImageGen   // /v1/images/generations
+	bitImageEdit  // /v1/images/edits
+	bitEmbeddings // /embeddings: named in errors, never checked
+	bitOther      // an endpoint comet does not know
 )
 
 func (e endpoint) bit() uint8 {
@@ -58,6 +68,8 @@ func (e endpoint) bit() uint8 {
 		return bitResponses
 	case epMessages:
 		return bitMessages
+	case epImages:
+		return bitImageGen | bitImageEdit // handleImages checks the path's own bit
 	}
 	return 0
 }
@@ -99,6 +111,9 @@ func (s *server) buildHeaders(in http.Header, cr *upstreamCred, ri *reqInfo) htt
 	h["User-Agent"] = []string{s.cfg.UserAgent}
 	h["X-Github-Api-Version"] = []string{s.cfg.APIVersion}
 	h["Content-Type"] = []string{"application/json"}
+	if ri.ctype != "" {
+		h["Content-Type"] = []string{ri.ctype} // images/edits: multipart, boundary and all
+	}
 	h["Accept-Encoding"] = []string{"identity"}
 	if ri.gem != nil {
 		if ri.stream {

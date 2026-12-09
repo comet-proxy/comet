@@ -99,6 +99,8 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_AUTH_TOKEN=gho_xxx
 | `POST /v1/messages` | `/v1/messages` | passthrough; Claude model names normalised |
 | `POST /v1/messages/count_tokens` | — | local estimate (Copilot has no such endpoint) |
 | `POST /v1/embeddings` | `/embeddings` | passthrough |
+| `POST /v1/images/generations` | `/v1/images/generations` | passthrough (gpt-image models); no streaming: Copilot answers `stream:true` with 400 |
+| `POST /v1/images/edits` | `/v1/images/edits` | passthrough, multipart body and boundary unchanged; `/v1/images/variations` answers 404 |
 | `GET /v1/models` | `/models` | the token's own catalog, cached |
 | `POST /v1beta/models/{m}:generateContent` | `/chat/completions` | Gemini API, translated (see below) |
 | `POST /v1beta/models/{m}:streamGenerateContent` | `/chat/completions` | `?alt=sse` or the JSON-array stream |

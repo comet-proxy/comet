@@ -25,6 +25,8 @@ type reqInfo struct {
 
 	cacheKeyMissing bool    // responses: no prompt_cache_key from the client
 	compact         bool    // POST /responses/compact, forwarded as is
+	imgEdit         bool    // POST /images/edits (imagesapi.go)
+	ctype           string  // images/edits: the client's multipart Content-Type, sent upstream as is
 	modelSpan       span    // value span of "model"
 	want            markSet // marker groups the pipeline asks for besides the image one
 	marks           markSet // result of the marker pass

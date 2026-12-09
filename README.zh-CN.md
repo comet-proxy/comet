@@ -54,7 +54,7 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
 ## 要点
 
 - **接口**：
-  - chat、Responses（含 `/responses/compact`）、Messages、embeddings 原样透传。
+  - chat、Responses（含 `/responses/compact`）、Messages、embeddings、图片生成与编辑（`/v1/images/generations`、`/v1/images/edits`，gpt-image 模型，不支持流式；`/v1/images/variations` 返回 404）原样透传。
   - Gemini 路径在 `/v1beta/models/...` 下。
   - 模型调错端点时返回 400，并指明正确的端点；该 token 的模型目录里没有的模型返回 404，格式按各 SDK 的习惯（`model_not_found`、`not_found_error`、Gemini 的 `NOT_FOUND`）。
   - `count_tokens` 和 `countTokens` 在本地估算。

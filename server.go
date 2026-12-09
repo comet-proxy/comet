@@ -115,6 +115,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ep = epCount
 	case "/embeddings":
 		ep = epEmbeddings
+	case "/images/generations", "/images/edits":
+		ep = epImages
+	case "/images/variations":
+		s.writeError(w, epImages, 404, "invalid_request_error", "/v1/images/variations is not served by Copilot; use /v1/images/edits")
+		return
 	case "/models", "/stats", "/metrics":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", 405)
@@ -193,6 +198,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.stats.inflight.Add(-1)
 	if ep == epCount {
 		s.handleCount(w, r) // an estimate: needs no account
+		return
+	}
+	if ep == epImages {
+		s.handleImages(w, r, ca)
 		return
 	}
 	s.handleGenerate(w, r, ca, ep)

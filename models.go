@@ -18,7 +18,7 @@ import (
 
 type modelRow struct {
 	id        string
-	mask      uint8 // 0 = catalog did not say
+	mask      uint8 // 0 = catalog did not say (no supported_endpoints)
 	maxPrompt int64
 	raw       json.RawMessage
 }
@@ -98,16 +98,28 @@ func catTableLen() int {
 	return len(catTable.m)
 }
 
+// endpointMask maps a row's supported_endpoints to bits. A row that lists
+// any endpoint never yields 0 ("the catalog did not say"): one comet does
+// not know sets bitOther, so a model served only there (an image model,
+// say) is refused on chat, responses, messages and Gemini with a clear 400.
 func endpointMask(eps []string) uint8 {
 	var m uint8
 	for _, e := range eps {
 		switch e {
-		case "/chat/completions":
+		case "/chat/completions", "/v1/chat/completions":
 			m |= bitChat
-		case "/responses", "ws:/responses":
+		case "/responses", "ws:/responses", "/v1/responses":
 			m |= bitResponses
-		case "/v1/messages":
+		case "/v1/messages", "/messages":
 			m |= bitMessages
+		case "/v1/images/generations", "/images/generations":
+			m |= bitImageGen
+		case "/v1/images/edits", "/images/edits":
+			m |= bitImageEdit
+		case "/embeddings", "/v1/embeddings":
+			m |= bitEmbeddings
+		default:
+			m |= bitOther
 		}
 	}
 	return m

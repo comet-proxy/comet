@@ -62,6 +62,7 @@
 | `POST /v1/messages` | `/v1/messages` | 透传，模型名规范化 |
 | `POST /v1/messages/count_tokens` | 无 | 本地估算，因为 Copilot 没有这个接口 |
 | `POST /v1/embeddings` | `/embeddings` | 透传 |
+| `POST /v1/images/generations`、`POST /v1/images/edits` | `/v1/images/generations`、`/v1/images/edits` | 透传，只读 `model`（见 2.6）；`/v1/images/variations` 回 404 |
 | `GET /v1/models` | `/models` | 返回该客户端账号缓存的目录（见 4.2） |
 | `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | 用请求里的 GitHub token 透传，状态码和响应体原样返回；也接受 `Authorization: token …`；还没验证过的 token 受首次检查上限约束（见 4.1） |
 | `GET /healthz` | 无 | 不需要 token |
@@ -73,7 +74,21 @@
 
 模型目录记录每个模型的 `supported_endpoints`。客户端用了模型不支持的协议时，comet 直接回 400，并在消息里写明该模型支持哪些端点。例如：`model "gpt-x" is only served via /v1/responses on Copilot`。
 
+端点位掩码（`endpointMask`）认得 chat、responses、messages、图片生成、图片编辑、embeddings；列了端点、但其中没有 comet 认得的行（`/v1/decisions` 之类）记为 `bitOther`。所以列了端点的行掩码从不为 0，只用于图片等端点的模型在 chat、responses、messages、Gemini 上都得到这个 400（消息写 `/v1/images/generations, /v1/images/edits` 或 `endpoints comet does not serve`）；只有没列 `supported_endpoints` 的行（掩码 0）仍然放行，交给上游。embeddings 端点不检查掩码。
+
 理由：不透明地翻译会让客户端拿到形状正确但语义有损的结果；明确的 400 让用户改一行配置就能走原生路径。
+
+### 2.6 图片端点（`imagesapi.go`，2026-12-09 加入）
+
+实测：Copilot 目录里的 gpt-image 模型 `supported_endpoints` 为 `["/v1/images/generations","/v1/images/edits"]`；`POST {api}/v1/images/generations` 收 OpenAI 的请求体，回 OpenAI 的 JSON（`data[].b64_json` 约 1 MB，`usage`，另有 `copilot_usage`）；`"stream":true` 回 400，错误体是 JSON 但 `Content-Type: text/plain`。
+
+- 与其他 POST 端点一样经过 `admit`、并发名额、`readBody`（`COMET_MAX_BODY` 与请求体预算），超限 413。不做标记扫描、附件转换、图片缩放、上下文预检、模型映射。
+- 只读 `model`：generations（以及 JSON 形式的 edits）用 `scanTop`；multipart 的 edits 用 `mime/multipart` 在已读入内存的字节上找 `model` 字段，文件部分只跳过不复制。请求体原样发往上游，multipart 的 `Content-Type`（含 boundary）原样转发（`reqInfo.ctype`）。
+- 模型检查：目录里该模型的掩码不含所请求的图片端点时回 400（同 2.2）；目录里没有的模型 404（`writeModelNotFound`）；没有 `model` 时不拦，交给 Copilot。
+- `"stream":true` 照样转发。上游错误体是 JSON 而类型不是 `application/json` 时改标为 `application/json`（`jsonErrorType`，只用于图片端点），OpenAI SDK 才能解析。
+- 成功响应走普通的 `serveSuccess` 原样转发，不经 SSE 过滤。401 换 token 重发与其他端点相同；multipart 请求体不进 4xx 采样（`COMET_CAPTURE_DIR`），因为采样文件是 JSON。
+- 统计标签 `images`，访问日志的 `ep` 为 `images_generations` 或 `images_edits`。用量只从响应末尾读（`readTail`），`data` 在 `usage` 之后时读不到。
+- `/v1/images/variations` Copilot 没有，回 404 `not served by Copilot`。
 
 ### 2.3 翻译层
 
@@ -222,7 +237,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 - 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。账号仍未验证而请求要发往 Copilot 时，`admit` 先取凭据，这是一次首次检查（见 4.1「漏洞一」）。
 - 拉成功后每 10 分钟在后台刷新一次（失败后 30 秒再试），请求不等待，继续用旧目录。
 - 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
-- 目录保存端点位掩码（chat、responses、messages）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 稳定排序去重，请求时直接写出）。同一个 id 出现多次时取上游列表里的第一行（`sort.SliceStable`；以前是不稳定排序，取哪一行不确定）。Gemini 形状的列表在第一次用到时从它生成（见 13.12）。
+- 目录保存端点位掩码（chat、responses、messages、图片生成、图片编辑、embeddings、其他，见 2.2）、`max_prompt_tokens`（供 14.2 的本地预检），以及预先渲染好的 `/v1/models` 响应体（按 id 稳定排序去重，请求时直接写出）。同一个 id 出现多次时取上游列表里的第一行（`sort.SliceStable`；以前是不稳定排序，取哪一行不确定）。Gemini 形状的列表在第一次用到时从它生成（见 13.12）。
 - 这些内容放在一个不可变的 `catData`（`body`、`masks`、`limits`、`gem`）里，`catalog` 只持有指向它的 `atomic.Pointer`。`internCatalog` 按渲染后响应体的 sha256 在一张弱指针表里查：已有账号用着同样的列表时直接共用那一份，后台刷新拿到相同字节时也继续用原来那份。表里只存 `weak.Pointer`，没有账号再指向的列表被回收后由 `runtime.AddCleanup` 删掉表项，所以被淘汰、丢弃或换了列表的账号不留下任何东西。同一个套餐的账号通常列表相同。
 - 实测（99.6 KB、40 个模型的列表，200 个账号）：每个账号的堆占用从 227 KB 降到约 0.9 KB（列表相同）；列表各不相同时为 124 KB。`TestCatalogHeapPerAccount` 断言列表相同时每个账号少于 16 KB。`BenchmarkCatalogLookup` 57 ns，0 allocs。
 - 目录已加载而其中没有请求的模型时，回 404，形状与各 SDK 的「模型不存在」一致（`writeModelNotFound`）。目录没加载时不拦，交给上游。
@@ -1183,7 +1198,8 @@ README 里要写明：本项目使用的是 Copilot 的内部接口和官方客�
 | 含 `/chat/completions`（Copilot 的 Gemini 模型，以及目录里同时列了 chat 的 Claude、GPT-4 类模型） | 翻译 |
 | 只有 `/responses`（GPT-5 系） | 400 `INVALID_ARGUMENT`：`model "X" is only served via /v1/responses on Copilot; the Gemini-compatible endpoint requires /chat/completions support` |
 | 只有 `/v1/messages` | 400，同上，指向 `/v1/messages` |
-| 目录未加载或模型未知 | 放行，交给上游 |
+| 只有图片端点或 comet 不认得的端点 | 400，同上，指向图片端点或写 `endpoints comet does not serve`（见 2.2） |
+| 目录未加载、模型未知或没列 `supported_endpoints` | 放行，交给上游 |
 
 理由：
 
