@@ -111,7 +111,11 @@ func (s *server) prepareGenerate(w http.ResponseWriter, r *http.Request, ca *cli
 	}
 	attach := s.wantsAttachments(ep)
 	if attach {
-		ri.want |= mkAttach
+		// With mkFile, the attachment group is present only in a body that
+		// may hold a block findAttachments returns, and the attachment words
+		// without a quote are looked for only there; on any other body
+		// conversion would change nothing (markers.go, mkFile).
+		ri.want |= mkAttach | mkFile
 	}
 	pre := *ri // what scanRequest starts from
 	sessHdr := r.Header.Get("X-Session-Id")
@@ -125,9 +129,9 @@ func (s *server) prepareGenerate(w http.ResponseWriter, r *http.Request, ca *cli
 			le.upIn = int64(len(nb))
 			// The new bytes are scanned afresh: what scanRequest took from
 			// the old ones (spans, edits, marks) goes, what was set before
-			// it stays, and the attachment group is no longer asked for.
+			// it stays, and the attachment groups are no longer asked for.
 			*ri = pre
-			ri.want &^= mkAttach
+			ri.want &^= mkAttach | mkFile
 			err = scanRequest(bb.b, ri, sessHdr)
 		}
 	}

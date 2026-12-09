@@ -9,10 +9,13 @@ import (
 )
 
 // BenchmarkScanRequestAttach: scanRequest with what the proxy asks for when
-// attachment conversion is on (chat: unsupported parts and attachments;
-// messages: attachments), on the 5 MB bodies of BenchmarkScanRequestReal.
-// "new": scanRequest alone, whose one pass now answers the attachment gate
-// too; "prev": the order before, the gate's own marker pass (ri.markers,
+// attachment conversion is on (chat: unsupported parts, attachments and file
+// blocks; messages: attachments and file blocks), on the 5 MB bodies of
+// BenchmarkScanRequestReal, which hold no file. "new": scanRequest alone,
+// whose one pass answers the attachment gate; without a needle of mkFile it
+// makes no pass for the attachment words. "words": the same without mkFile,
+// as the proxy asked before, so the words take their pass (attachWords).
+// "prev": the order before that, the gate's own marker pass (ri.markers,
 // scanMarks) and then scanRequest, which then only scans the top level.
 func BenchmarkScanRequestAttach(b *testing.B) {
 	for _, c := range realBodies(5 << 20) {
@@ -25,20 +28,19 @@ func BenchmarkScanRequestAttach(b *testing.B) {
 		default:
 			continue
 		}
-		for _, prev := range []bool{false, true} {
-			name := "/new"
-			if prev {
-				name = "/prev"
-			}
-			b.Run(benchName(c)+name, func(b *testing.B) {
+		for _, v := range []string{"new", "words", "prev"} {
+			b.Run(benchName(c)+"/"+v, func(b *testing.B) {
 				b.SetBytes(int64(len(c.body)))
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
 					ri := reqInfo{ep: c.ep, want: want}
-					if prev {
+					switch v {
+					case "new":
+						ri.want |= mkFile
+					case "prev":
 						ri.markers(c.body)
 					}
-					if err := scanRequest(c.body, &ri, ""); err != nil || ri.marks&mkAttach != 0 {
+					if err := scanRequest(c.body, &ri, ""); err != nil || ri.marks&(mkAttach|mkFile) != 0 {
 						b.Fatal(err, ri.marks)
 					}
 				}

@@ -5,14 +5,19 @@ package main
 // replaced the body) against prevPrepareGenerate (prepare_ref_test.go: the
 // gate's own marker pass, conversion, then one scanRequest). For each body,
 // path and configuration both run on identical buffers and must leave the
-// same thing behind: the reqInfo (every field), the bytes that would go
-// upstream and the state of the body buffer, the response when the request
-// is answered before dispatch, the log entry, the counters and the log lines.
+// same thing behind: the reqInfo (every field; the marker groups asked for
+// and found differ only as mkFile makes them, see fileMarkDiff), the bytes
+// that would go upstream and the state of the body buffer, the response when
+// the request is answered before dispatch, the log entry, the counters and
+// the log lines. So a request the attachment gate now passes over without
+// the pass for the words (no needle of mkFile) ends exactly as it did when
+// the gate opened and conversion found nothing.
 
 import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -137,9 +142,16 @@ func samePrepare(t testing.TB, env prepEnv, path string, body []byte, sess strin
 	t.Helper()
 	got := runPrepare(t, env.h, env.ca, newPrepare, path, body, sess)
 	want := runPrepare(t, env.h, env.ca, prevPrepareGenerate, path, body, sess)
-	if (got.ri == nil) != (want.ri == nil) || (got.ri != nil && !reflect.DeepEqual(*got.ri, *want.ri)) {
+	if (got.ri == nil) != (want.ri == nil) {
 		t.Errorf("%s %s on %q:\nreqInfo  %+v\nprevious %+v", env.name, path, clipBytes(body), got.ri, want.ri)
 		return want, false
+	}
+	if got.ri != nil {
+		ri := *got.ri
+		if diff := fileMarkDiff(&ri, want.ri, body); diff != "" || !reflect.DeepEqual(ri, *want.ri) {
+			t.Errorf("%s %s on %q: %s\nreqInfo  %+v\nprevious %+v", env.name, path, clipBytes(body), diff, got.ri, want.ri)
+			return want, false
+		}
 	}
 	ri := want.ri
 	got.ri, want.ri = nil, nil
@@ -149,6 +161,33 @@ func samePrepare(t testing.TB, env prepEnv, path string, body []byte, sess strin
 	}
 	want.ri = ri
 	return want, true
+}
+
+// fileMarkDiff takes out of ri, the reqInfo prepareGenerate left, the one
+// way it is meant to differ from prev, what the previous pipeline left on
+// the same body, and reports anything else in that place. With attachment
+// conversion on, the proxy now asks for mkFile with mkAttach (markers.go).
+// Unless conversion replaced the body, after which neither is asked for,
+// ri.want therefore holds mkFile as well, and the marks of the body hold
+// mkFile where fileMarkRE finds it and mkAttach only where they do. The
+// previous pipeline's marks are scanMarks of the body as it came: the gate's
+// own pass, before conversion.
+func fileMarkDiff(ri, prev *reqInfo, body []byte) string {
+	if prev.want&mkAttach == 0 { // conversion off, or the body was converted
+		return ""
+	}
+	if ri.want != prev.want|mkFile {
+		return fmt.Sprintf("want %07b, previously %07b: mkFile must come with mkAttach", ri.want, prev.want)
+	}
+	exp := prev.marks | mkFile
+	if !fileMarkRE.Match(body) {
+		exp = prev.marks &^ mkAttach
+	}
+	if ri.marks != exp {
+		return fmt.Sprintf("marks %07b, previously %07b, expected %07b", ri.marks, prev.marks, exp)
+	}
+	ri.want, ri.marks = prev.want, prev.marks
+	return ""
 }
 
 // --- bodies ---
@@ -439,15 +478,17 @@ func TestPrepareEquivRandom(t *testing.T) {
 }
 
 // TestPrepareThroughProxy: prepareGenerate is what ServeHTTP runs before
-// dispatch: on the hand corpus, the body upstream receives and its X-Initiator
+// dispatch: on the hand corpus and the block shapes of attachgate_test.go,
+// the body upstream receives and its X-Initiator
 // and Copilot-Vision-Request headers are those of the previous pipeline, and
 // a request answered before dispatch gets the previous pipeline's answer.
 func TestPrepareThroughProxy(t *testing.T) {
 	envs := newPrepEnvs(t)
 	n := 0
+	bodies := append(handBodies(t), gateBodies(t)...)
 	for _, env := range envs[:2] { // conversion on and off
 		h := env.h
-		for _, body := range handBodies(t) {
+		for _, body := range bodies {
 			for _, path := range prepPaths {
 				want := runPrepare(t, h, env.ca, prevPrepareGenerate, path, []byte(body), "")
 				before := len(h.f.requests(""))

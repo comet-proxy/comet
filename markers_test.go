@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -51,7 +52,25 @@ func oldMayHaveAttachments(b []byte) bool {
 
 func oldHasToolResult(b []byte) bool { return bytes.Contains(b, []byte(`"tool_result"`)) }
 
-// oldMarks is every group as the old gates computed it.
+// fileMarkRE is mkFile written as a regular expression, apart from marksAt:
+// the key "file_data"; or the key "type", JSON whitespace, a colon,
+// whitespace and a string that is document, or 0 to 7 letters of it and a
+// backslash.
+var fileMarkRE = regexp.MustCompile(`"file_data"|"type"[ \t\r\n]*:[ \t\r\n]*"(?:document"|(?:d|do|doc|docu|docum|docume|documen)?\\)`)
+
+// refMarks is what scanMarks must return for want, given every group as
+// oldMarks finds it: the wanted groups, with mkAttach dropped where mkFile is
+// wanted and absent.
+func refMarks(all, want markSet) markSet {
+	got := all & want
+	if want&mkFile != 0 && got&mkFile == 0 {
+		got &^= mkAttach
+	}
+	return got
+}
+
+// oldMarks is every group as the old gates computed it, and mkFile as
+// fileMarkRE finds it.
 func oldMarks(b []byte) markSet {
 	var m markSet
 	if oldHasImage(b, epChat) {
@@ -72,15 +91,22 @@ func oldMarks(b []byte) markSet {
 	if oldMayHaveAttachments(b) {
 		m |= mkAttach
 	}
+	if fileMarkRE.Match(b) {
+		m |= mkFile
+	}
 	return m
 }
 
-const mkAll = mkImageURL | mkInputImage | mkTypeImage | mkParts | mkToolResult | mkAttach
+const mkAll = mkImageURL | mkInputImage | mkTypeImage | mkParts | mkToolResult | mkAttach | mkFile
 
+// allNeedles: every needle, and for mkFile, whose second needle is a
+// pattern, a few of its spellings (whitespace, escapes).
 var allNeedles = []string{
 	`"image_url"`, `"input_image"`, `"type":"image"`, `"type": "image"`,
 	`"input_audio"`, `"audio_url"`, `"video_url"`, `"type":"file"`, `"type": "file"`,
 	`"tool_result"`, `.docx"`, "wordprocessingml", "application/octet-stream", "application/zip",
+	`"file_data"`, `"type":"document"`, `"type": "document"`, "\"type\"\t:\r\n\"document\"",
+	`"type" : "\u0064ocument"`, `"type":"docum\u0065nt"`, `"type":"documen\u0074"`, `"type":"doc\/ument"`,
 }
 
 // --- the comparison ---
@@ -90,8 +116,8 @@ func sameMarks(t testing.TB, b []byte) {
 	t.Helper()
 	ref := oldMarks(b)
 	for want := markSet(0); want <= mkAll; want++ {
-		if got := scanMarks(b, want); got != ref&want {
-			t.Fatalf("scanMarks(%q, %06b) = %06b, the old gates say %06b", clipBytes(b), want, got, ref&want)
+		if got := scanMarks(b, want); got != refMarks(ref, want) {
+			t.Fatalf("scanMarks(%q, %07b) = %07b, the old gates say %07b", clipBytes(b), want, got, refMarks(ref, want))
 		}
 	}
 	for _, ep := range []endpoint{epChat, epResponses, epMessages, epEmbeddings, epCount, epGemini} {
@@ -120,6 +146,8 @@ var markTokens = func() []string {
 		`appli`, `application`, `application/`, `application/json`, `application/zi`, `application/octet`, `octet-stream`, `zip`,
 		`wordpro`, `wordprocessing`, `essingml`, `ml`, `data:`, `data:imag`, `data:image/png;base64,iVBORw0KGgo=`, `data:image\/png;base64,`,
 		`role`, `"role":"user"`, `"content":`, `QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo`, `hello world`, `é`, "\x00", "\xff",
+		`"file_data"`, `file_data`, `"file_data":`, `"document"`, `document`, `docu`, `"docu`, `d`, `ment"`, "\t", "\r\n",
+		`"type"`, `"type"` + "\n:", `"type":"\`, `"type":"d`, `"type":"documents"`, `"type":"Document"`,
 	}
 	for _, nd := range allNeedles {
 		toks = append(toks, nd, nd, nd[:len(nd)-1], nd[1:], nd[:len(nd)/2], nd[len(nd)/2:])
@@ -211,7 +239,7 @@ func TestMarksRandom(t *testing.T) {
 		hits[oldMarks(b)]++
 	}
 	if len(hits) < 40 || hits[0] < n/100 {
-		t.Fatalf("the random bodies cover only %d of 64 combinations (%d with no marker): the generator has drifted", len(hits), hits[0])
+		t.Fatalf("the random bodies cover only %d of %d combinations (%d with no marker): the generator has drifted", len(hits), mkAll+1, hits[0])
 	}
 	// raw bytes, where nothing is likely to match
 	for i := 0; i < n/20; i++ {
@@ -275,15 +303,15 @@ func TestMarksInEdits(t *testing.T) {
 		before := oldMarks(b)
 		out := applyEdits(b, edits, nil)
 		after := oldMarks(out)
-		for _, m := range []markSet{mkImageURL, mkInputImage, mkTypeImage, mkParts, mkToolResult, mkAttach} {
+		for _, m := range []markSet{mkImageURL, mkInputImage, mkTypeImage, mkParts, mkToolResult, mkAttach, mkFile, mkAttach | mkFile} {
 			got := marksInEdits(out, edits, m)
 			if got&^after != 0 {
-				t.Fatalf("marksInEdits reports %06b, which %q does not have", got, clipBytes(out))
+				t.Fatalf("marksInEdits reports %07b, which %q does not have", got, clipBytes(out))
 			}
 			if before&m == 0 {
 				clean++
-				if got != after&m {
-					t.Fatalf("body %q had no %06b; after the edits it is %q and the old gate says %06b, marksInEdits %06b", clipBytes(b), m, clipBytes(out), after&m, got)
+				if got != refMarks(after, m) {
+					t.Fatalf("body %q had no %07b; after the edits it is %q and the old gate says %07b, marksInEdits %07b", clipBytes(b), m, clipBytes(out), refMarks(after, m), got)
 				}
 				if got != 0 {
 					added++
