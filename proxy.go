@@ -80,6 +80,19 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ca *clie
 	defer releaseHeld()
 	le.in = int64(len(bb.b))
 
+	ri := s.prepareGenerate(w, r, ca, ep, bb, &le)
+	if ri == nil {
+		return
+	}
+	held = false // dispatch takes over the body reference
+	s.dispatch(w, r, ri, bb, &le, start)
+}
+
+// prepareGenerate reads the request in bb and makes bb what goes upstream:
+// the scan, attachment conversion, the model check and the edits. It returns
+// nil when it has answered the request itself. The caller holds the only
+// reference on bb.
+func (s *server) prepareGenerate(w http.ResponseWriter, r *http.Request, ca *clientAcct, ep endpoint, bb *bodyBuf, le *logEntry) *reqInfo {
 	ri := &reqInfo{ep: ep, requestID: r.Header.Get("X-Request-Id"), acct: ca}
 	if ep == epResponses && strings.HasSuffix(r.URL.Path, "/compact") {
 		ri.compact = true
@@ -89,31 +102,45 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ca *clie
 		ri.requestID = newUUID()
 	}
 	le.id = ri.requestID
-	// One pass answers the three marker gates: attachments (here), images
-	// (scanRequest, fitImages) and unsupported parts (below).
+	// One marker pass answers the gates: attachments (right after the scan),
+	// images (scanRequest, fitImages) and unsupported parts (below).
+	// scanRequest's top-level scan makes it (scanTopMarks), so the body is
+	// read once; only a converted body is scanned again.
 	if ep == epChat && s.cfg.StripParts {
 		ri.want |= mkParts
 	}
-	if s.wantsAttachments(ep) {
+	attach := s.wantsAttachments(ep)
+	if attach {
 		ri.want |= mkAttach
-		if ri.markers(bb.b)&mkAttach != 0 {
-			if nb := s.convertAttachments(bb.b, ep); nb != nil {
-				bb.replace(nb) // sole holder of the body here; spans below are taken from the new bytes
-				le.upIn = int64(len(nb))
-				ri.want, ri.marked = ri.want&^mkAttach, false // new bytes: scanRequest scans them
-			}
+	}
+	pre := *ri // what scanRequest starts from
+	sessHdr := r.Header.Get("X-Session-Id")
+	err := scanRequest(bb.b, ri, sessHdr)
+	// A body scanRequest rejects has no attachments to convert either:
+	// convertAttachments finds blocks through scanTop, which accepts the
+	// same bodies.
+	if err == nil && attach && ri.markers(bb.b)&mkAttach != 0 {
+		if nb := s.convertAttachments(bb.b, ep); nb != nil {
+			bb.replace(nb) // sole holder of the body here
+			le.upIn = int64(len(nb))
+			// The new bytes are scanned afresh: what scanRequest took from
+			// the old ones (spans, edits, marks) goes, what was set before
+			// it stays, and the attachment group is no longer asked for.
+			*ri = pre
+			ri.want &^= mkAttach
+			err = scanRequest(bb.b, ri, sessHdr)
 		}
 	}
-	if err := scanRequest(bb.b, ri, r.Header.Get("X-Session-Id")); err != nil {
+	if err != nil {
 		le.status = 400
 		s.writeError(w, ep, 400, "invalid_request_error", err.Error())
-		return
+		return nil
 	}
 	le.model, le.stream, le.maxOut = ri.model, ri.stream, ri.maxOut
 	if ri.model == "" {
 		le.status = 400
 		s.writeError(w, ep, 400, "invalid_request_error", "missing model")
-		return
+		return nil
 	}
 	ri.upModel = s.models.resolve(ri.model, ri.acct.cat.has())
 	le.upModel, le.init = ri.upModel, ri.initiator
@@ -123,14 +150,14 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ca *clie
 			le.status = 400
 			s.writeError(w, ep, 400, "invalid_request_error",
 				"model \""+ri.upModel+"\" is only served via "+describeMask(mask)+" on Copilot")
-			return
+			return nil
 		}
 	}
 	if ep != epEmbeddings && !ri.compact {
 		if eb := s.precheckContext(&ri.acct.cat, ep, ri.upModel, bb.b); eb != nil {
 			le.status, le.err = 400, "context check: prompt over limit"
 			writeJSON(w, 400, eb)
-			return
+			return nil
 		}
 	}
 
@@ -190,9 +217,7 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ca *clie
 		ri.marked = false
 		le.upIn = int64(len(bb.b))
 	}
-
-	held = false // dispatch takes over the body reference
-	s.dispatch(w, r, ri, bb, &le, start)
+	return ri
 }
 
 // dispatch sends the request with the client's account, retrying on the same
