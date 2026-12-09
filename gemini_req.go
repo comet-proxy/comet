@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,7 @@ type gemOpts struct {
 	attach       *server         // attachment-to-text converters (attach.go); nil: none
 	search       bool            // emulate googleSearch (search.go)
 	keepToolURLs bool            // leave data URL images in tool results as text (COMET_TOOL_RESULT_IMAGES=0)
+	partsKept    int             // parts readContent keeps per content: 0 is partsKept; tests keep fewer (-1: none)
 }
 
 type gemResult struct {
@@ -92,12 +94,135 @@ type pendCall struct {
 	id, name string
 	clientID bool
 	seq      int
+	done     bool     // answered (pendQueue.take)
+	next     [3]int32 // indexed: per list (pendByID...), the position of the next call in it, -1 at the end
+}
+
+// pendQueue holds the calls waiting for a result, in order. A result may
+// answer any of them (pair), so taking one out of the middle only marks it
+// done. With more than pendIndexAt calls waiting, the lookups pair makes go
+// through lists of the calls in order, per id, per name, and per name of the
+// calls without a client id, linked through pendCall.next, instead of a
+// scan. Before, each result scanned the queue and closed the gap: quadratic
+// in a turn with thousands of calls.
+type pendQueue struct {
+	calls []pendCall
+	head  int                     // calls[:head] are done
+	left  int                     // calls not done
+	lists [3]map[string]pendChain // pendByID, pendByName, pendByAuto; nil until indexed
+	seen  int                     // calls first looked at, for tests: pairing stays linear
+}
+
+const (
+	pendByID = iota
+	pendByName
+	pendByAuto
+	pendIndexAt = 16 // calls waiting from which they are indexed
+)
+
+// pendChain is a list of calls, by position: the first and the last. Calls
+// that are done are dropped from the front as the list is read.
+type pendChain struct{ first, last int32 }
+
+func (q *pendQueue) add(p pendCall) {
+	q.calls = append(q.calls, p)
+	q.left++
+	switch {
+	case q.lists[0] != nil:
+		q.index(len(q.calls) - 1)
+	case q.left > pendIndexAt:
+		for l := range q.lists {
+			q.lists[l] = map[string]pendChain{}
+		}
+		for i := q.head; i < len(q.calls); i++ {
+			if !q.calls[i].done {
+				q.index(i)
+			}
+		}
+	}
+}
+
+func (q *pendQueue) index(i int) {
+	p := &q.calls[i]
+	q.link(pendByID, p.id, i)
+	q.link(pendByName, p.name, i)
+	if !p.clientID {
+		q.link(pendByAuto, p.name, i)
+	}
+}
+
+// link appends calls[i] to list l of key.
+func (q *pendQueue) link(l int, key string, i int) {
+	q.calls[i].next[l] = -1
+	c, ok := q.lists[l][key]
+	if ok {
+		q.calls[c.last].next[l] = int32(i)
+		c.last = int32(i)
+	} else {
+		c = pendChain{int32(i), int32(i)}
+	}
+	q.lists[l][key] = c
+}
+
+// first returns the position of the first call not done that ok accepts:
+// from list l of key (whose calls are those ok accepts) when indexed, else
+// by a scan. -1 if none.
+func (q *pendQueue) first(l int, key string, ok func(p *pendCall) bool) int {
+	m := q.lists[l]
+	if m == nil {
+		for i := q.head; i < len(q.calls); i++ {
+			q.seen++
+			if p := &q.calls[i]; !p.done && ok(p) {
+				return i
+			}
+		}
+		return -1
+	}
+	c, found := m[key]
+	if !found {
+		return -1
+	}
+	i := c.first
+	for q.seen++; i >= 0 && q.calls[i].done; q.seen++ {
+		i = q.calls[i].next[l]
+	}
+	if i < 0 {
+		delete(m, key)
+		return -1
+	}
+	if i != c.first {
+		c.first = i
+		m[key] = c
+	}
+	return int(i)
+}
+
+// take marks calls[i] done and returns it.
+func (q *pendQueue) take(i int) pendCall {
+	q.calls[i].done = true
+	q.left--
+	for q.head < len(q.calls) && q.calls[q.head].done {
+		q.head++
+	}
+	return q.calls[i]
+}
+
+func (q *pendQueue) reset() {
+	q.calls, q.head, q.left = q.calls[:0], 0, 0
+	q.lists = [3]map[string]pendChain{}
 }
 
 type nameMap struct {
 	up    map[string]string
 	taken map[string]string
 	rev   map[string]string
+	next  map[nameKey]int // the first suffix worth trying: every lower one of its width is taken
+}
+
+// nameKey: the suffixed names prefix_N with N of digits digits.
+type nameKey struct {
+	prefix string
+	digits int
 }
 
 func newNameMap() *nameMap {
@@ -132,16 +257,32 @@ func (m *nameMap) get(orig string) string {
 	}
 	base := sanitizeToolName(orig)
 	u := base
-	for n := 2; ; n++ {
-		if o, ok := m.taken[u]; !ok || o == orig {
-			break
+	if o, ok := m.taken[u]; ok && o != orig {
+		// base_2, base_3, ...: the first one free. The base is cut to leave
+		// room for the suffix, so names whose bases differ only past the cut
+		// share suffixed names: they are kept per cut base and suffix width
+		// (nameKey). Names are never given back, so the suffixes below
+		// next[k] are still taken; starting there keeps any number of names
+		// sharing a cut base linear (from 2 every time it was quadratic,
+		// with a string built per try).
+		if m.next == nil {
+			m.next = map[nameKey]int{}
 		}
-		suf := "_" + strconv.Itoa(n)
-		u = base
-		if len(u)+len(suf) > 64 {
-			u = u[:64-len(suf)]
+		for digits, lo, hi := 1, 2, 10; ; digits, lo, hi = digits+1, hi, hi*10 {
+			k := nameKey{base[:min(len(base), 64-1-digits)], digits}
+			n := max(lo, m.next[k])
+			for ; n < hi; n++ {
+				u = k.prefix + "_" + strconv.Itoa(n)
+				if o, ok := m.taken[u]; !ok || o == orig {
+					break
+				}
+			}
+			if n < hi {
+				m.next[k] = n + 1
+				break
+			}
+			m.next[k] = hi
 		}
-		u += suf
 	}
 	m.up[orig], m.taken[u] = u, orig
 	if u != orig {
@@ -176,7 +317,7 @@ type gtr struct {
 	b          []byte
 	o          gemOpts
 	msgs       []cmsg
-	pending    []pendCall
+	pending    pendQueue
 	names      *nameMap
 	nameCount  map[string]int
 	seq        int
@@ -185,8 +326,17 @@ type gtr struct {
 	jsonHint   []byte
 	searchName string
 	err        *gemError
-	parts      []partRec // the parts of the content being translated (readContent)
-	maxOut     int64     // maxOutputTokens as written by genConfig
+	maxOut     int64      // maxOutputTokens as written by genConfig
+	work       schemaWork // tool and response schema cleaning (schemaWorkFor)
+	workOut    int        // the bytes work allowed, for the error
+	// the content being translated: where its parts are, the first keep
+	// of them (readContent) and whether there are more (contentParts), and
+	// the record a part past those is read into
+	cur   curContent
+	keep  int
+	parts []partRec
+	more  bool
+	part  *partRec
 }
 
 var (
@@ -196,39 +346,26 @@ var (
 
 // translateGemini converts a Gemini request body into a chat completions body appended to dst.
 func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
+	g, gerr := readGemini(in)
+	if gerr != nil {
+		return dst, gemResult{}, gerr
+	}
+	return g.translate(dst, o)
+}
+
+// translate is translateGemini on a body readGemini accepted.
+func (g *gemBody) translate(dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	var res gemResult
-	const (
-		kContents = iota
-		kSys
-		kSys2
-		kTools
-		kToolCfg
-		kToolCfg2
-		kGen
-		kGen2
-		kCached
-		kCached2
-		kN
-	)
-	var m [kN]member
-	if !scanTop(in, m[:], "contents", "systemInstruction", "system_instruction", "tools", "toolConfig", "tool_config",
-		"generationConfig", "generation_config", "cachedContent", "cached_content") {
-		return dst, res, badArg("request body is not a JSON object")
+	in, m, pick := g.in, &g.m, g.pick
+	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}, work: schemaWorkFor(g)}
+	t.workOut = t.work.out
+	if t.keep = partsKept; o.partsKept != 0 {
+		t.keep = max(o.partsKept, 0)
 	}
-	pick := func(a, b int) span {
-		if m[a].found() {
-			return m[a].value
-		}
-		return m[b].value
-	}
-	if pick(kCached, kCached2).ok() {
-		return dst, res, badArg("cachedContent is not supported: Copilot caches prompts implicitly")
-	}
-	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}}
 
 	// session key: raw client bytes, before translation
-	sys := pick(kSys, kSys2)
-	contents := m[kContents].value
+	sys := pick(gkSys, gkSys2)
+	contents := m[gkContents].value
 	h := fnvAddStr(fnvOffset, "gemini")
 	h = fnvAddStr(h, o.clientModel)
 	if sys.ok() {
@@ -248,7 +385,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	if sys.ok() {
 		t.system(sys)
 	}
-	toolsJSON, toolChoice, gerr := t.tools(m[kTools].value, pick(kToolCfg, kToolCfg2))
+	toolsJSON, toolChoice, gerr := t.tools(m[gkTools].value, pick(gkToolCfg, gkToolCfg2))
 	if gerr != nil {
 		return dst, res, gerr
 	}
@@ -260,7 +397,7 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 		return dst, res, t.err
 	}
 	t.fillPending()
-	gen, inclThoughts, gerr := t.genConfig(pick(kGen, kGen2))
+	gen, inclThoughts, gerr := t.genConfig(pick(gkGen, gkGen2))
 	if gerr != nil {
 		return dst, res, gerr
 	}
@@ -483,15 +620,12 @@ func (t *gtr) contents(sp span) string {
 		if !ok {
 			break
 		}
-		var parts []partRec
-		if isArray(arr, cm[1]) {
-			parts = t.parts
-		}
+		t.cur = curContent{arr: arr, parts: cm[1], skipping: d.odd}
 		if strValue(arr, cm[0]) == "model" {
-			t.model(parts)
+			t.model()
 			initiator = "agent"
 		} else {
-			hasFR := t.user(parts, ci)
+			hasFR := t.user(ci)
 			if hasFR {
 				initiator = "agent"
 			} else {
@@ -565,12 +699,28 @@ func pick[T any](m *[kPartN]span, recs *[2]T, a int) *T {
 	return &recs[1]
 }
 
+// partsKept is how many parts of a content readContent keeps (gtr.keep;
+// tests keep fewer, gemOpts.partsKept). A content with more is read once
+// more, a part at a time, as it is translated (contentParts): kept, each
+// part cost a partRec (688 bytes, in a slice grown by copying), and a
+// 0.5 MiB content of {} parts allocated 583 MiB.
+const partsKept = 64
+
+// curContent is the content being translated: where its parts are
+// (contentKeys' parts member, cm[1]) and how they were read.
+type curContent struct {
+	arr      []byte // the body, cut after contents (the descent's buffer)
+	parts    span   // the last parts member; not an array: no parts
+	skipping bool   // read with the skipping primitives (readContentSkipping)
+}
+
 // readContent reads the content element at d.b[i] into cm (contentKeys) and
-// its parts into t.parts. end and ok are what skipValue gives for the
-// element, unless d.odd is set.
+// the first t.keep of its parts into t.parts, setting t.more when there
+// are others. end and ok are what skipValue gives for the element, unless
+// d.odd is set.
 func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
 	b := d.b
-	t.parts = t.parts[:0]
+	t.parts, t.more = t.parts[:0], false
 	if b[i] != '{' {
 		return d.skip(i)
 	}
@@ -578,11 +728,15 @@ func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
 		if k != 1 {
 			return 0, false, false
 		}
-		t.parts = t.parts[:0] // a later "parts" replaces an earlier one
+		t.parts, t.more = t.parts[:0], false // a later "parts" replaces an earlier one
 		if b[v] != '[' {
 			return 0, false, false
 		}
 		end, ok := d.arr(v, func(at int) (int, bool) {
+			if len(t.parts) == t.keep {
+				t.more = true
+				return d.part(at, t.scratch()) // read for its end only
+			}
 			t.parts = append(t.parts, partRec{})
 			end, ok := d.part(at, &t.parts[len(t.parts)-1])
 			if !ok {
@@ -592,6 +746,69 @@ func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
 		})
 		return end, ok, true
 	})
+}
+
+// scratch is t.part, cleared, made on first use.
+func (t *gtr) scratch() *partRec {
+	if t.part == nil {
+		t.part = new(partRec)
+	}
+	*t.part = partRec{}
+	return t.part
+}
+
+// contentParts yields the parts of t.cur with their index: those in
+// t.parts, or, when there were more than t.keep, every part read again
+// into t.part the way it was read the first time (the descent, or the
+// skipping primitives). The same bytes read the same way give the same
+// parts, so translating them as they come is translating the list.
+func (t *gtr) contentParts(yield func(int, *partRec) bool) {
+	c := &t.cur
+	if !isArray(c.arr, c.parts) {
+		return
+	}
+	if !t.more {
+		for i := range t.parts {
+			if !yield(i, &t.parts[i]) {
+				return
+			}
+		}
+		return
+	}
+	pi := 0
+	if c.skipping {
+		forEachElem(t.b, c.parts, func(p span) bool {
+			r := t.scratch()
+			r.sp = p
+			readPartSkipping(t.b, r)
+			pi++
+			return yield(pi-1, r)
+		})
+		return
+	}
+	// the loop of descent.arr, which after a stop would skip the array
+	// again for an end not needed here
+	d := descent{b: c.arr}
+	b, j := c.arr, c.parts.start+1
+	for {
+		j = skipWS(b, j)
+		if j < len(b) && b[j] == ',' {
+			j = skipWS(b, j+1)
+		}
+		if j >= len(b) || b[j] == ']' {
+			return
+		}
+		r := t.scratch()
+		end, ok := d.part(j, r)
+		if !ok {
+			return
+		}
+		pi++
+		if !yield(pi-1, r) {
+			return
+		}
+		j = end
+	}
 }
 
 // part reads the part at d.b[at] into r.
@@ -657,30 +874,39 @@ func (d *descent) part(at int, r *partRec) (int, bool) {
 // skipping primitives the translator used before the single descent.
 func (t *gtr) readContentSkipping(c span, cm *[2]span) {
 	b := t.b
-	t.parts = t.parts[:0]
+	t.parts, t.more = t.parts[:0], false
 	fields(b, c, cm[:], contentKeys[:]...)
 	forEachElem(b, cm[1], func(p span) bool {
-		t.parts = append(t.parts, partRec{sp: p})
-		r := &t.parts[len(t.parts)-1]
-		fields(b, p, r.m[:], partKeys[:]...)
-		for j := range 2 {
-			fields(b, r.m[kPartCall+j], r.call[j][:], callKeys[:]...)
-			fields(b, r.m[kPartInline+j], r.inl[j][:], inlineKeys[:]...)
-			fr := &r.fr[j]
-			fields(b, r.m[kPartFR+j], fr.m[:], frKeys[:]...)
-			if resp := fr.m[1]; isObject(b, resp) {
-				eachMember(b, resp, func(k []byte, v span) bool {
-					fr.n++
-					fr.key, fr.last = k, v
-					return true
-				})
-			}
+		if len(t.parts) == t.keep {
+			t.more = true // contentParts reads them all again
+			return false
 		}
+		t.parts = append(t.parts, partRec{sp: p})
+		readPartSkipping(b, &t.parts[len(t.parts)-1])
 		return true
 	})
 }
 
-func (t *gtr) model(parts []partRec) {
+// readPartSkipping fills r (r.sp set) with the skipping primitives.
+func readPartSkipping(b []byte, r *partRec) {
+	p := r.sp
+	fields(b, p, r.m[:], partKeys[:]...)
+	for j := range 2 {
+		fields(b, r.m[kPartCall+j], r.call[j][:], callKeys[:]...)
+		fields(b, r.m[kPartInline+j], r.inl[j][:], inlineKeys[:]...)
+		fr := &r.fr[j]
+		fields(b, r.m[kPartFR+j], fr.m[:], frKeys[:]...)
+		if resp := fr.m[1]; isObject(b, resp) {
+			eachMember(b, resp, func(k []byte, v span) bool {
+				fr.n++
+				fr.key, fr.last = k, v
+				return true
+			})
+		}
+	}
+}
+
+func (t *gtr) model() {
 	b := t.b
 	var msg *cmsg
 	if t.lastModel && len(t.msgs) > 0 && t.msgs[len(t.msgs)-1].role == "assistant" {
@@ -691,8 +917,7 @@ func (t *gtr) model(parts []partRec) {
 		msg = &t.msgs[len(t.msgs)-1]
 	}
 	t.lastModel = true
-	for i := range parts {
-		r := &parts[i]
+	for _, r := range t.contentParts {
 		sig := either(r.m[:], kPartSig, kPartSig2)
 		if fc := either(r.m[:], kPartCall, kPartCall2); fc.ok() {
 			t.modelCall(msg, pick(&r.m, &r.call, kPartCall))
@@ -741,64 +966,53 @@ func (t *gtr) modelCall(msg *cmsg, fm *[3]span) {
 	t.nameCount[up]++
 	t.seq++
 	msg.calls = append(msg.calls, ccall{id: cid, name: up, args: args, seq: t.seq})
-	t.pending = append(t.pending, pendCall{id: cid, name: up, clientID: clientID, seq: t.seq})
+	t.pending.add(pendCall{id: cid, name: up, clientID: clientID, seq: t.seq})
 }
 
 // fillPending answers every open call with a placeholder tool message.
 func (t *gtr) fillPending() {
-	for _, p := range t.pending {
-		t.msgs = append(t.msgs, cmsg{role: "tool", toolID: p.id, text: [][]byte{noResult}, seq: p.seq})
+	q := &t.pending
+	t.msgs = slices.Grow(t.msgs, q.left) // one growth, not one per 25%
+	for i := q.head; i < len(q.calls); i++ {
+		if p := &q.calls[i]; !p.done {
+			t.msgs = append(t.msgs, cmsg{role: "tool", toolID: p.id, text: [][]byte{noResult}, seq: p.seq})
+		}
 	}
-	t.pending = t.pending[:0]
+	q.reset()
 }
 
-// pair finds the pending call a functionResponse answers (DESIGN 13.5.5).
+// pair finds the pending call a functionResponse answers (DESIGN 13.5.5):
+// the first one, in order, by id; else the first by name without a client
+// id (with an id given) or by name (without one); else the first one.
 func (t *gtr) pair(id, name string) (pendCall, bool) {
+	q := &t.pending
 	idx := -1
 	if id != "" {
 		id = normCallID(id)
-		for i, p := range t.pending {
-			if p.id == id {
-				idx = i
-				break
-			}
-		}
+		idx = q.first(pendByID, id, func(p *pendCall) bool { return p.id == id })
 		if idx < 0 {
-			for i, p := range t.pending {
-				if p.name == name && !p.clientID {
-					idx = i
-					break
-				}
-			}
+			idx = q.first(pendByAuto, name, func(p *pendCall) bool { return p.name == name && !p.clientID })
 		}
 	} else {
-		for i, p := range t.pending {
-			if p.name == name {
-				idx = i
-				break
-			}
-		}
+		idx = q.first(pendByName, name, func(p *pendCall) bool { return p.name == name })
 	}
-	if idx < 0 && len(t.pending) > 0 {
-		idx = 0
+	if idx < 0 && q.left > 0 {
+		idx = q.head
 	}
 	if idx < 0 {
 		return pendCall{}, false
 	}
-	p := t.pending[idx]
-	t.pending = append(t.pending[:idx], t.pending[idx+1:]...)
-	return p, true
+	return q.take(idx), true
 }
 
 // user handles a user-side content; reports whether it carried function responses.
-func (t *gtr) user(parts []partRec, ci int) bool {
+func (t *gtr) user(ci int) bool {
 	b := t.b
 	t.lastModel = false
 	var tools []cmsg
 	var up []cpart
 	hasFR := false
-	for pi := range parts {
-		r := &parts[pi]
+	for pi, r := range t.contentParts {
 		if rep, ok := t.o.media[r.sp.start]; ok {
 			for _, c := range rep {
 				if c.img {
@@ -1101,7 +1315,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 					schema := []byte(`{"type":"object","properties":{}}`)
 					if isObject(b, ps) {
 						if n, ok := parseONode(b, ps, 0); ok {
-							if cleanSchema(n, gemini) {
+							if cleanSchemaIn(n, gemini, &t.work) && !t.work.spent() {
 								logEvent("schema cleaning did not converge", "function", name)
 							}
 							if n.get("type") == nil && n.get("anyOf") == nil && n.get("oneOf") == nil {
@@ -1110,12 +1324,17 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 									n.set("properties", objNode())
 								}
 							}
-							schema = n.bytes()
+							if schema = n.bytesIn(&t.work); schema == nil {
+								return false // t.work ran out
+							}
 						}
 					}
 					decls = append(decls, decl{up: t.names.get(name), desc: dm["description"], schema: schema})
 					return true
 				})
+				if t.work.spent() {
+					return false
+				}
 			} else if bn, ok := builtinTools[k]; ok {
 				if k == "googlesearch" || k == "googlesearchretrieval" {
 					searchTool = true
@@ -1130,6 +1349,9 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 		}
 		return true
 	})
+	if t.work.spent() {
+		return nil, nil, schemaWorkError(t.workOut)
+	}
 	if searchTool && t.o.search {
 		name := "web_search"
 		for _, d := range decls {
@@ -1286,8 +1508,10 @@ func (t *gtr) genConfig(sp span) (out []byte, includeThoughts bool, gerr *gemErr
 			schema = b[v.start:v.end]
 		} else if v, ok := g["responseschema"]; ok && isObject(b, v) {
 			if n, ok := parseONode(b, v, 0); ok {
-				cleanSchema(n, false)
-				schema = n.bytes()
+				cleanSchemaIn(n, false, &t.work)
+				if schema = n.bytesIn(&t.work); schema == nil {
+					return nil, false, schemaWorkError(t.workOut)
+				}
 			}
 		}
 		if strings.HasPrefix(t.o.upModel, "gemini") {
