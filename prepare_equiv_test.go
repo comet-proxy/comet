@@ -435,10 +435,7 @@ func TestPrepareEquivRandom(t *testing.T) {
 	envs := newPrepEnvs(t)
 	files := prepFiles(t)
 	r := rand.New(rand.NewSource(7))
-	n := 4000
-	if testing.Short() || raceEnabled {
-		n = 400
-	}
+	n := rounds(4000)
 	runs, converted, gated := 0, 0, 0
 	for i := 0; i < n; i++ {
 		var b []byte

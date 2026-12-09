@@ -145,6 +145,7 @@ func TestEditInPlacePadLimit(t *testing.T) {
 // carry markers, or a marker's start or end so that one can only form across
 // a seam.
 func TestEditInPlaceRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
 	frags := []string{`"image_url"`, `"input_image"`, `"type":"image"`, `"type": "image"`, `"type":`, `"image"`, `"image_`, `url"`, ` `, `"`, `x`, `,`, `{}`, `[]`}
 	base := strings.Repeat(`{"a":"bcd efg","h":[1,2,3],"type":"text"}, `, 40)

@@ -169,6 +169,7 @@ var pinnerCases = []string{
 }
 
 func TestIDPinnerEquivCases(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(2))
 	for _, c := range pinnerCases {
 		for k := 0; k < 50; k++ {
@@ -318,12 +319,10 @@ func (g eventGen) stream() string {
 }
 
 func TestIDPinnerEquivRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(3))
 	g := eventGen{rng}
-	n := 20000
-	if testing.Short() {
-		n = 2000
-	}
+	n := rounds(20000)
 	for i := 0; i < n; i++ {
 		if !checkPinnerEquiv(t, rng, g.stream()) {
 			return

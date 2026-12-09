@@ -154,6 +154,7 @@ func TestBoxResizeRGBUniform(t *testing.T) {
 
 // The pure-Go YCbCr path: every subsampling, odd sizes.
 func TestShrinkGoYCbCr(t *testing.T) {
+	t.Parallel()
 	for _, r := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422,
 		image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410} {
 		out, ok, _ := shrinkImageWith(nil, twoColorJPEG(t, 1001, 777, r), 333, false)
@@ -199,6 +200,7 @@ func TestShrinkTools(t *testing.T) {
 // A truncated JPEG: Go rejects it and the original stays; the tool paths
 // must agree rather than encode djpeg's partial decode.
 func TestShrinkToolsTruncatedJPEG(t *testing.T) {
+	t.Parallel()
 	tl := testImgTools(t)
 	for _, sz := range [][2]int{{800, 600}, {3000, 2000}} {
 		raw, _ := base64.StdEncoding.DecodeString(photoJPEG(t, sz[0], sz[1]))

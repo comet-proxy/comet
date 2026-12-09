@@ -9,6 +9,7 @@ package main
 
 import (
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,7 @@ var wantsAttachReq = []markSet{mkParts | mkAttach | mkFile, mkAttach | mkFile, m
 // quote, followed by the rest of each needle, after ".docx" (both ends at
 // once) and at the start of the buffer.
 func TestMarkNextExactDocx(t *testing.T) {
+	t.Parallel()
 	var leads [mkAll + 1]uint8
 	for w := markSet(0); w <= mkAll; w++ {
 		leads[w] = leadOf(w)
@@ -102,6 +104,7 @@ func attachPieces() []string {
 }
 
 func TestTopMarksAttachPlacement(t *testing.T) {
+	t.Parallel()
 	n := 0
 	for _, tpl := range topTemplates {
 		for _, p := range attachPieces() {
@@ -122,11 +125,9 @@ func TestTopMarksAttachPlacement(t *testing.T) {
 }
 
 func TestTopMarksAttachRandom(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261210))
-	n := 30000
-	if testing.Short() || raceEnabled {
-		n = 3000
-	}
+	n := rounds(30000)
 	ok, attach := 0, 0
 	for i := 0; i < n; i++ {
 		var b []byte
@@ -166,12 +167,13 @@ func TestTopMarksAttachRandom(t *testing.T) {
 // TestTopMarksAttachRealBodies: bodies shaped like real traffic with each
 // needle dropped in, cut one byte short, and the attachment words alone.
 func TestTopMarksAttachRealBodies(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(29))
 	for _, c := range realBodies(24 << 10) {
 		if !checkTopMarks(t, c.body, wantsAttach, wantsAttachReq, []string{"", "sess-1"}, true) {
 			return
 		}
-		for _, nd := range append(allNeedles, `a.docx\"`, `"x.docx"`) {
+		for _, nd := range slices.Concat(allNeedles, []string{`a.docx\"`, `"x.docx"`}) {
 			for _, at := range []int{1, len(c.body) - 2, len(c.body) - 1, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
 				b := append(append(append([]byte(nil), c.body[:at]...), nd...), c.body[at:]...)
 				if !checkTopMarks(t, b, wantsAttach, wantsAttachReq[:2], []string{""}, false) ||

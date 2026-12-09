@@ -114,6 +114,7 @@ func TestCompactInPlace(t *testing.T) {
 // body by more than the headroom). marksInEdits over the edits left behind
 // equals a full pass over the result.
 func TestCompactInPlaceRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(2))
 	frags := []string{`"image_url"`, `"input_image"`, `"type":"image"`, `"type": "image"`, `"type":`, `"image"`, `"image_`, `url"`, ` `, `"`, `x`, `,`, `{}`, `[]`}
 	base := strings.Repeat(`{"a":"bcd efg","h":[1,2,3],"type":"text"}, `, 40)

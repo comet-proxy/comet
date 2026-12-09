@@ -31,6 +31,7 @@ func checkSkipString(t testing.TB, b []byte) bool {
 }
 
 func TestSkipStringEdgeCases(t *testing.T) {
+	t.Parallel()
 	var cases []string
 	for _, s := range []string{
 		``, `"`, `""`, `"a"`, `"\"`, `"\""`, `"\\"`, `"\\\"`, `"\\\""`, `"\\\\"`, `"a\`, `"a\\`, `"\`, `"abc`,
@@ -63,12 +64,10 @@ func TestSkipStringEdgeCases(t *testing.T) {
 }
 
 func TestSkipStringRandom(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	const alpha = `""\\\aaaaaaaaaaaaaaa x` + "\x00\x80\xff"
-	n := 20000
-	if testing.Short() {
-		n = 2000
-	}
+	n := rounds(20000)
 	for i := 0; i < n; i++ {
 		b := make([]byte, r.Intn(120))
 		for j := range b {
@@ -94,6 +93,7 @@ func TestSkipStringRandom(t *testing.T) {
 
 // TestSkipStringRealBodies: every string of bodies shaped like real traffic.
 func TestSkipStringRealBodies(t *testing.T) {
+	t.Parallel()
 	for _, c := range realBodies(16 << 10) {
 		b := c.body
 		for i := 0; i < len(b); i++ {

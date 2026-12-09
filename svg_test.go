@@ -146,6 +146,21 @@ func needRSVG(t *testing.T) {
 	}
 }
 
+// mediaServer is a server with the default config (changed by mod), for
+// tests that call renderSVG or videoSheets directly: those read only s.cfg.
+// Unlike newHarness it installs no log hook, so a parallel test may use it.
+func mediaServer(t *testing.T, mod func(*Config)) *server {
+	t.Helper()
+	cfg, err := loadConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod != nil {
+		mod(cfg)
+	}
+	return &server{cfg: cfg}
+}
+
 func decodePNG(t *testing.T, raw []byte) image.Image {
 	t.Helper()
 	img, err := png.Decode(bytes.NewReader(raw))
@@ -195,9 +210,10 @@ func TestSVGRenderEndToEnd(t *testing.T) {
 }
 
 func TestSVGRenderTallBounded(t *testing.T) {
+	t.Parallel()
 	needRSVG(t)
-	h := newHarness(t, nil, nil)
-	raw, err := h.s.renderSVG(context.Background(), []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="1000"><rect width="10" height="1000" fill="blue"/></svg>`))
+	s := mediaServer(t, nil)
+	raw, err := s.renderSVG(context.Background(), []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="1000"><rect width="10" height="1000" fill="blue"/></svg>`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +253,7 @@ func TestSVGRenderFailurePassesThrough(t *testing.T) {
 // External references are not loaded: ffmpeg hands librsvg the SVG from
 // memory with no base file. The data: URL control shows images do render.
 func TestSVGRenderNoExternalResources(t *testing.T) {
+	t.Parallel()
 	needRSVG(t)
 	dir := t.TempDir()
 	red := image.NewRGBA(image.Rect(0, 0, 32, 32))
@@ -251,7 +268,7 @@ func TestSVGRenderNoExternalResources(t *testing.T) {
 	if err := os.WriteFile(pngPath, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := newHarness(t, nil, nil)
+	s := mediaServer(t, nil)
 	for _, c := range []struct {
 		href string
 		red  bool
@@ -263,7 +280,7 @@ func TestSVGRenderNoExternalResources(t *testing.T) {
 	} {
 		svg := `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">` +
 			`<image x="0" y="0" width="100" height="100" href="` + c.href + `" xlink:href="` + c.href + `"/></svg>`
-		raw, err := h.s.renderSVG(context.Background(), []byte(svg))
+		raw, err := s.renderSVG(context.Background(), []byte(svg))
 		if err != nil {
 			t.Fatalf("%s: %v", c.href[:min(len(c.href), 40)], err)
 		}
@@ -283,9 +300,9 @@ func TestSVGRenderMemoryBounded(t *testing.T) {
 		b.WriteString(`<feFlood flood-color="#` + fmt.Sprintf("%02x0000", i%256) + `" result="r` + strconv.Itoa(i) + `"/>`)
 	}
 	b.WriteString(`</filter><rect width="1000" height="1000" filter="url(#f)"/></svg>`)
-	h := newHarness(t, nil, nil)
+	s := mediaServer(t, nil)
 	start := time.Now()
-	_, err := h.s.renderSVG(context.Background(), []byte(b.String()))
+	_, err := s.renderSVG(context.Background(), []byte(b.String()))
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("took %v (err %v)", d, err)
 	}

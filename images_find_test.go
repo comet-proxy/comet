@@ -289,9 +289,11 @@ func mutate(r *rand.Rand, s string) string {
 }
 
 func TestFindImagesMatchesReference(t *testing.T) {
+	t.Parallel()
 	g := imgGen{rand.New(rand.NewSource(42))}
 	var bodies []string
-	for i := 0; i < 4000; i++ {
+	generated := rounds(4000) // bodies[:generated] come from imgGen, the rest are built by hand
+	for i := 0; i < generated; i++ {
 		bodies = append(bodies, g.body())
 	}
 	for d := 55; d <= 70; d++ {
@@ -301,26 +303,28 @@ func TestFindImagesMatchesReference(t *testing.T) {
 		bodies = append(bodies, nestedImage(d, false), nestedImage(d, true))
 	}
 	n, found, mutated := 0, 0, 0
-	check := func(s string) {
+	check := func(s string) bool {
 		t.Helper()
 		got, want := findImages([]byte(s)), findImagesRef([]byte(s))
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("body %.300q\nfindImages %+v\nreference  %+v", s, got, want)
 		}
 		n++
-		if len(want) > 0 {
+		return len(want) > 0
+	}
+	// found and mutated count the generated bodies only: the floors below are
+	// about imgGen, and the hand-built ones always carry an image
+	for i, s := range bodies {
+		if check(s) && i < generated {
 			found++
 		}
-	}
-	for _, s := range bodies {
-		check(s)
 		for k := 0; k < 12; k++ {
 			m := s
 			for j := g.r.Intn(3); j >= 0; j-- {
 				m = mutate(g.r, m)
 			}
-			check(m)
-			if len(findImagesRef([]byte(m))) > 0 {
+			if check(m) && i < generated {
+				found++
 				mutated++
 			}
 		}
@@ -331,8 +335,8 @@ func TestFindImagesMatchesReference(t *testing.T) {
 			fast++
 		}
 	}
-	t.Logf("%d bodies, %d with images (%d of them damaged); one-pass walk on %d of %d undamaged", n, found, mutated, fast, len(bodies))
-	if found < 1000 || mutated < 1000 {
+	t.Logf("%d bodies; of the generated ones and their mutations, %d with images (%d of them mutated); one-pass walk on %d of %d undamaged", n, found, mutated, fast, len(bodies))
+	if found < rounds(1000) || mutated < rounds(1000) {
 		t.Fatal("too few bodies with images: the generator is off")
 	}
 	if fast < len(bodies)/2 {
