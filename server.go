@@ -22,9 +22,10 @@ type server struct {
 	stats    *stats
 	sem      chan struct{}
 	started  time.Time
-	// first-time checks of new tokens (see ensureCatalog): firstCheckMax
-	// slots, waited for up to checkWait. One server per process.
-	checks    chan struct{}
+	// first-time checks, GitHub calls for tokens not verified (see
+	// firstCheck): firstCheckMax slots, waited for up to checkWait. One
+	// server per process; gh shares them.
+	checks    checkSlots
 	checkWait time.Duration
 }
 
@@ -59,10 +60,11 @@ func newServer(cfg *Config) *server {
 		sem:      make(chan struct{}, cfg.MaxConc),
 		started:  time.Now(),
 
-		checks:    make(chan struct{}, firstCheckMax),
+		checks:    make(checkSlots, firstCheckMax),
 		checkWait: firstCheckWait,
 	}
-	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now, shared: newSharedCache(cfg.SharedDir)}
+	s.gh = &githubClient{hc: &http.Client{Transport: tr, Timeout: 20 * time.Second}, apiBase: cfg.GitHubAPI, cfg: cfg, now: time.Now, shared: newSharedCache(cfg.SharedDir),
+		checks: s.checks, checkWait: s.checkWait}
 	s.capture = newCapturer(cfg, s.stats)
 	if cfg.ImageShrink {
 		initImgTools(cfg.DJPEG, cfg.CJPEG)

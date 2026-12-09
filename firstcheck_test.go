@@ -344,7 +344,7 @@ func TestCopilotUserFirstCheck(t *testing.T) {
 		h.s.checks <- struct{}{}
 	}
 	calls := g.ncalls()
-	r := user("gho_new")
+	r := user("gho_new2") // gho_new's 200 verified it (firstcheck_gaps_test.go)
 	checkBusy(t, "unverified token, no slot free", r, busyOpenAI)
 	if r.dur < wait {
 		t.Fatalf("refused after %v, before the %v wait", r.dur, wait)
@@ -358,7 +358,7 @@ func TestCopilotUserFirstCheck(t *testing.T) {
 	for range firstCheckMax {
 		<-h.s.checks
 	}
-	if r := user("gho_new"); r.status != 200 {
+	if r := user("gho_new2"); r.status != 200 {
 		t.Fatalf("unverified token, slots free: %d %s", r.status, r.body)
 	}
 	if !strings.Contains(h.logs.String(), `ep=copilot_user acct=`) {
