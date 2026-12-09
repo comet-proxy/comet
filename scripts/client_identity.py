@@ -7,6 +7,8 @@ string inside the CLI's native module. This reads it out of the release, for
 
   client_identity.py latest
       print the "latest" dist-tag of @github/copilot (a plain X.Y.Z)
+  client_identity.py compare A B
+      print older, same or newer: how version A orders against B
   client_identity.py extract [--version V] [--published FILE] [--workdir DIR]
       download @github/copilot-linux-x64 V (default: latest), verify its
       integrity, read the identity, print it as JSON
@@ -47,11 +49,14 @@ NATIVE_MEMBER = "package/prebuilds/linux-x64/cli-native.node"
 CLI_MAIN_MEMBER = "package/cli-main.js"
 
 INTEGRATION_ID = "copilot-developer-cli"
-INTEGRATION_MARK = b'="' + INTEGRATION_ID.encode() + b'"'
+# the id as a string literal assigned in cli-main.js, in any quote style the
+# bundler may emit: ="id", ='id' or =`id` (spaces around = allowed)
+INTEGRATION_RE = re.compile(rb"""=\s*(["'`])""" + re.escape(INTEGRATION_ID.encode()) + rb"\1")
 UA_MARK = b") term/"  # copilot/<ver> (client/github/cli <os> <node>) term/<term>
 # case-sensitive: the lowercase x-github-api-version is GitHub REST's, not Copilot's
 API_RE = re.compile(rb"X-GitHub-Api-Version(\d{4}-\d{2}-\d{2})")
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+# X.Y.Z without leading zeros (npm would not publish 1.0.0130)
+VERSION_RE = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
 
 MAX_JSON = 4 << 20
 MAX_TARBALL = 1 << 30
@@ -104,6 +109,12 @@ def latest_from_tags(tags):
     v = tags["latest"]
     version_tuple(v)
     return v
+
+
+def compare(a, b):
+    """'older', 'same' or 'newer': a against b, both plain X.Y.Z."""
+    ta, tb = version_tuple(a), version_tuple(b)
+    return "older" if ta < tb else "newer" if ta > tb else "same"
 
 
 def latest():
@@ -198,8 +209,9 @@ def read_identity(files):
     if UA_MARK not in runtime and UA_MARK not in native:
         raise Fail(f"UA template fragment {UA_MARK!r} not found: the CLI's User-Agent shape may have changed")
     with open(files[CLI_MAIN_MEMBER], "rb") as f:
-        if INTEGRATION_MARK not in f.read():
-            raise Fail(f"{INTEGRATION_MARK.decode()} not in cli-main.js: the integration id may have changed")
+        if not INTEGRATION_RE.search(f.read()):
+            raise Fail(f"no string literal {INTEGRATION_ID!r} assigned in cli-main.js: "
+                       "the integration id may have changed (or the bundle's shape did)")
     return api, INTEGRATION_ID
 
 
@@ -231,9 +243,13 @@ def check_forward(cand, published):
 def extract(version, workdir, published):
     version_tuple(version)
     man = get_json(f"{REGISTRY}/{PLATFORM_PKG}/{version}")
+    if not isinstance(man, dict):
+        raise Fail(f"{PLATFORM_PKG}@{version}: the manifest is not a JSON object")
     if man.get("version") != version:
         raise Fail(f"manifest is for {man.get('version')!r}, not {version}")
-    dist = man.get("dist") or {}
+    dist = man.get("dist")
+    if not isinstance(dist, dict):
+        raise Fail(f"{PLATFORM_PKG}@{version}: the manifest's dist is not an object")
     url = dist.get("tarball")
     if not isinstance(url, str) or not url.startswith("https://"):
         raise Fail(f"bad tarball URL {url!r}")
@@ -264,6 +280,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("latest")
+    cmp = sub.add_parser("compare")
+    cmp.add_argument("a")
+    cmp.add_argument("b")
     ex = sub.add_parser("extract")
     ex.add_argument("--version")
     ex.add_argument("--published", help="the published client-identity.json, if any")
@@ -272,6 +291,9 @@ def main(argv=None):
     try:
         if a.cmd == "latest":
             print(latest())
+            return 0
+        if a.cmd == "compare":
+            print(compare(a.a, a.b))
             return 0
         published = load_published(a.published)
         version = a.version or latest()
