@@ -78,12 +78,13 @@ func parseONode(b []byte, sp span, depth int) (*onode, bool) {
 //
 //   - left, in units: a visit (walkSchema) takes one plus what the rules
 //     read at the node (visitCost: its members, their elements or members,
-//     the union branches' members and type names, a unit per value and per
-//     64 bytes of scalar); a node written (appendONode, commonSchema), a
-//     name or property placed by propertyOrdering and an element moved by
-//     a rule that reaches further down take one each;
+//     the union branches' members and type names, a unit per value and
+//     per 64 bytes of key or scalar); a node written (appendONode,
+//     commonSchema), a name or property placed by propertyOrdering and an
+//     element moved by a rule that reaches further down take one each;
 //   - out, in bytes: what appendONode writes (keys, scalars, punctuation),
-//     tied to the size of the schemas in the request (schemaWorkFor).
+//     the size of the schemas in the request and a little more
+//     (schemaWorkFor): a tree writes about its size, a graph each path.
 //
 // Past either limit over is set and the walk and the writing stop; the
 // translator answers 400. A nil *schemaWork does not count. For the units
@@ -358,18 +359,22 @@ func walkSchema(n *onode, root, under bool, w *schemaWork, fn func(n *onode, roo
 }
 
 // visitCost is the units a visit of n takes: one, plus what layerA and
-// layerB read there, a unit per value and per 64 bytes of scalar: n's
-// members, the elements or members of each, and the members and type
+// layerB read there, a unit per value and per 64 bytes of key or scalar:
+// n's members, the elements or members of each, and the members and type
 // names of each union branch (items_beside_any_of asks each its type).
 // What a rule reads further down it pays for itself. Computing it reads
-// what it counts.
+// what it counts. Bytes no rule reads (deeper in default or examples) are
+// only written: the write budget bounds them.
 func visitCost(n *onode) int {
 	units, raw := 1+len(n.vals), 0
 	for i, v := range n.vals {
 		units += len(v.vals)
-		raw += len(v.raw)
-		for _, x := range v.vals {
+		raw += len(n.keys[i]) + len(v.raw)
+		for j, x := range v.vals {
 			raw += len(x.raw)
+			if v.kind == 'o' {
+				raw += len(v.keys[j])
+			}
 		}
 		if k := n.keys[i]; (k == "anyOf" || k == "oneOf") && v.kind == 'a' {
 			for _, br := range v.vals {

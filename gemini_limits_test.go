@@ -845,6 +845,7 @@ func TestSchemaWorkBoundedWideNodes(t *testing.T) {
 	}{
 		{"description of 8 KiB", 14, `{"type":"string","description":"` + strings.Repeat("d", 8<<10) + `"}`, 8 << 10 / 64},
 		{"description of 64 KiB", 11, `{"type":"string","description":"` + strings.Repeat("d", 64<<10) + `"}`, 64 << 10 / 64},
+		{"property name of 64 KiB", 11, `{"type":"object","properties":{"` + strings.Repeat("k", 64<<10) + `":{"type":"string"}}}`, 64 << 10 / 64},
 		// cleaned within the units; writing it would take 8 MiB
 		{"description of 64 KiB, written", 7, `{"type":"string","description":"` + strings.Repeat("d", 64<<10) + `"}`, 64 << 10 / 64},
 		{"type list of 1000", 14, `{"type":[` + list(1000, `"string"`) + `]}`, 1000},
@@ -885,8 +886,204 @@ func TestSchemaWorkBoundedWideNodes(t *testing.T) {
 			t.Fatalf("%s, 2^%d paths: got %v, want the schema work error", c.name, c.k, gerr)
 		}
 		t.Logf("%s, 2^%d paths, %d-byte body: %d bytes allocated", c.name, c.k, len(in), got)
-		if got > 8<<20 { // the most: writing up to 4 times the size of tools and 1 MiB (gemSchemaOut)
+		if got > 8<<20 { // writing takes up to the size of tools and 1 MiB (gemSchemaOutBase)
 			t.Errorf("%s, 2^%d paths: a %d-byte body allocated %d bytes", c.name, c.k, len(in), got)
+		}
+	}
+}
+
+// Bytes no rule reads (a long key, a scalar deep in default or examples)
+// are written once per path of a graph. Writing stops at the size of the
+// schemas plus gemSchemaOutBase: two levels over a 4 MiB node (16 MiB to
+// write) get 400 after writing it once, and translating allocates a few
+// times that bound at most (a long key is decoded, copied to be quoted and
+// written into a growing output: 3.6 times).
+// With 4 times the size allowed, as before, they were translated, the
+// output four times the request (an 8 MB body peaked at 75 to 106 MiB).
+func TestSchemaWriteBounded(t *testing.T) {
+	d := strings.Repeat("d", 4<<20)
+	opts := gemOpts{upModel: "gemini-x", clientModel: "g"}
+	for _, c := range []struct{ name, leaf string }{
+		{"long property name", `{"type":"object","properties":{"` + d + `":{"type":"string"}}}`},
+		{"default three levels down", `{"type":"string","default":{"x":{"y":"` + d + `"}}}`},
+		{"examples three levels down", `{"type":"string","examples":[["` + d + `"]]}`},
+	} {
+		s := c.leaf
+		for range 2 {
+			s = `{"items":` + s + `,"anyOf":[{},{}]}`
+		}
+		in := []byte(`{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"p":` + s +
+			`}}}]}],"contents":[{"parts":[{"text":"x"}]}]}`)
+		var out []byte
+		var gerr *gemError
+		run := func() { out, _, gerr = translateGemini(in, nil, opts) }
+		var got uint64
+		if raceEnabled {
+			run()
+		} else {
+			got = allocOf(1, run)
+		}
+		if gerr == nil || !strings.HasPrefix(gerr.msg, "tool and response schemas are too large") {
+			t.Fatalf("%s: got %v and %d bytes, want the schema work error", c.name, gerr, len(out))
+		}
+		t.Logf("%s, %d-byte body: %d bytes allocated", c.name, len(in), got)
+		if limit := 5 * uint64(len(in)+gemSchemaOutBase); got > limit {
+			t.Errorf("%s: a %d-byte body allocated %d bytes, more than %d", c.name, len(in), got, limit)
+		}
+	}
+}
+
+// realisticTools is a tools array of n function declarations in the
+// shapes large MCP tool sets have: GitHub-style parameters (owner and
+// repo, enums, paging, label arrays, nested objects) and union-heavy ones
+// (nullable types, type lists, anyOf and oneOf, allOf with $defs,
+// additionalProperties, defaults and examples), many of them shapes the
+// Gemini rules rewrite (type lists with array or object, properties or
+// items without a type, items beside anyOf, nested unions, tuple items,
+// enums on arrays or with "", a union at the root).
+func realisticTools(r *rand.Rand, n int) string {
+	words := []string{"repository", "issue", "pull request", "branch", "commit", "label", "the", "of", "to", "list",
+		"returns", "optional", "filter", "by", "state", "owner", "name", "page", "results", "sort", "direction"}
+	desc := func(lo, hi int) string {
+		var b strings.Builder
+		for n := lo + r.Intn(hi-lo+1); b.Len() < n; {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(words[r.Intn(len(words))])
+		}
+		return strconv.Quote(b.String())
+	}
+	props := []func() string{
+		func() string { return `{"type":"string","description":` + desc(20, 120) + `}` },
+		func() string {
+			return `{"type":"string","enum":["open","closed","all"],"default":"open","description":` + desc(20, 80) + `}`
+		},
+		func() string { return `{"type":"array","items":{"type":"string"},"description":` + desc(20, 80) + `}` },
+		func() string {
+			return `{"type":"number","minimum":1,"maximum":100,"default":30,"description":` + desc(10, 60) + `}`
+		},
+		func() string { return `{"type":"boolean","default":false}` },
+		func() string {
+			return `{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"description":` + desc(20, 80) + `}`
+		},
+		func() string { return `{"type":["string","null"],"description":` + desc(20, 80) + `}` },
+		func() string { return `{"type":"string","nullable":true,"format":"date-time"}` },
+		func() string {
+			return `{"oneOf":[{"type":"object","properties":{"sha":{"type":"string"}},"required":["sha"]},` +
+				`{"type":"object","properties":{"branch":{"type":"string"},"depth":{"type":"integer"}},"required":["branch"]}]}`
+		},
+		func() string {
+			return `{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string","format":"email"}},` +
+				`"required":["name"],"additionalProperties":false,"description":` + desc(10, 60) + `}`
+		},
+		func() string {
+			return `{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"object","properties":{"path":{"type":"string"},` +
+				`"line":{"type":"integer"},"side":{"type":"string","enum":["LEFT","RIGHT"]}},"required":["path"]}]}}`
+		},
+		func() string { return `{"allOf":[{"$ref":"#/$defs/page"}],"description":` + desc(10, 40) + `}` },
+		func() string {
+			return `{"type":"object","additionalProperties":{"type":"string"},"examples":[{"key":"value"}]}`
+		},
+		func() string { return `{"type":["number","string"],"description":` + desc(10, 40) + `}` },
+		func() string {
+			return `{"type":["string","array"],"items":{"type":"string"},"enum":["a","b"],"description":` + desc(10, 60) + `}`
+		},
+		func() string {
+			return `{"properties":{"key":{"type":"string"},"value":{"type":"string"}},"required":["key"]}`
+		},
+		func() string { return `{"items":{"type":"string"},"description":` + desc(10, 60) + `}` },
+		func() string {
+			return `{"anyOf":[{"type":"array"},{"type":"null"}],"items":{"type":"object","properties":{"id":{"type":"integer"},` +
+				`"title":{"type":"string","description":` + desc(10, 60) + `}}}}`
+		},
+		func() string {
+			return `{"anyOf":[{"anyOf":[{"type":"string"},{"type":"number"}]},{"type":"null"}],"description":` + desc(10, 40) + `}`
+		},
+		func() string {
+			return `{"type":"array","items":[{"type":"string"},{"type":"integer"},{"type":"string"}]}`
+		},
+		func() string { return `{"type":"array","enum":["x","y"]}` },
+		func() string { return `{"type":"string","enum":["","open","closed"]}` },
+	}
+	var b strings.Builder
+	b.WriteString(`[{"functionDeclarations":[`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if r.Intn(10) == 0 { // a union of two parameter objects
+			b.WriteString(`{"name":"github_find_` + strconv.Itoa(i) + `","description":` + desc(80, 400) + `,"parameters":{"anyOf":[` +
+				`{"type":"object","properties":{"owner":{"type":"string"},"repo":{"type":"string"}},"required":["owner","repo"]},` +
+				`{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"]}]}}`)
+			continue
+		}
+		b.WriteString(`{"name":"github_` + []string{"list", "get", "create", "update", "search"}[r.Intn(5)] + `_` + strconv.Itoa(i) +
+			`","description":` + desc(80, 400) + `,"parameters":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{` +
+			`"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"}`)
+		for k, nk := 0, 3+r.Intn(13); k < nk; k++ {
+			b.WriteString(`,"p` + strconv.Itoa(k) + `":` + props[r.Intn(len(props))]())
+		}
+		b.WriteString(`},"required":["owner","repo"],"additionalProperties":false,` +
+			`"$defs":{"page":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"perPage":{"type":"integer","maximum":100}}}}}}`)
+	}
+	b.WriteString(`]}]`)
+	return b.String()
+}
+
+// schemaSpend cleans and writes the schemas of a request as the translator
+// does (gemini: with the Gemini rules), with no limit, and returns the
+// units taken and the bytes written.
+func schemaSpend(t *testing.T, body []byte, gemini bool) (units, written int) {
+	t.Helper()
+	g, gerr := readGemini(body)
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	w := schemaWork{left: 1 << 40, out: 1 << 40}
+	forEachElem(body, g.m[gkTools].value, func(tool span) bool {
+		forEachElem(body, normMembers(body, tool)["functiondeclarations"], func(d span) bool {
+			dm := normMembers(body, d)
+			ps, ok := dm["parametersjsonschema"]
+			if !ok {
+				ps = dm["parameters"]
+			}
+			if n, ok := parseONode(body, ps, 0); ok && n.kind == 'o' {
+				cleanSchemaIn(n, gemini, &w)
+				n.bytesIn(&w)
+			}
+			return true
+		})
+		return true
+	})
+	return 1<<40 - w.left, 1<<40 - w.out
+}
+
+// Large realistic tool sets pass both schema budgets with room to spare:
+// cleaning writes about their size, and takes a few units per value.
+func TestSchemaBudgetsRealisticTools(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(11))
+	n := rounds(1000)
+	tools := realisticTools(r, n)
+	body := []byte(`{"tools":` + tools + `,"contents":[{"role":"user","parts":[{"text":"x"}]}]}`)
+	g, gerr := readGemini(body)
+	if gerr != nil {
+		t.Fatalf("%d tools: %v", n, gerr)
+	}
+	budget := schemaWorkFor(&g)
+	vc := valueCount{b: body, max: 1 << 40}
+	vc.schemaValues(g.m[gkTools].value, span{}, span{})
+	for _, up := range []string{"gemini-2.5-pro", "gpt-5"} {
+		gemini := up == "gemini-2.5-pro"
+		units, written := schemaSpend(t, body, gemini)
+		t.Logf("%d tools, %d bytes, %d values, %s: %d units (%.2f a value; budget %d), %d bytes written (%.2f of the size; budget %d)",
+			n, len(tools), vc.n, up, units, float64(units)/float64(vc.n), budget.left, written, float64(written)/float64(len(tools)), budget.out)
+		if units > budget.left/2 || written > len(tools) {
+			t.Errorf("%s: %d units of %d, %d bytes written of %d: too close to the limits", up, units, budget.left, written, budget.out)
+		}
+		if _, _, gerr := translateGemini(body, nil, gemOpts{upModel: up, clientModel: "g"}); gerr != nil {
+			t.Fatalf("%d tools to %s: %v", n, up, gerr)
 		}
 	}
 }

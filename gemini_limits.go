@@ -49,11 +49,12 @@ const (
 	// once a round, 2 or 3 rounds in practice, at most 8; each node is
 	// written once); one that a rule turns into a graph, up to 2^depth.
 	gemSchemaWork = 8 * gemMaxSchemaValues
-	// gemSchemaOut, gemSchemaOutBase: the bytes writing the schemas may
-	// take per request: gemSchemaOut times the size of tools and
-	// generationConfig, plus gemSchemaOutBase. Cleaning a tree writes about
-	// its size; a graph writes each path.
-	gemSchemaOut     = 4
+	// gemSchemaOutBase: writing the schemas may take the size of tools and
+	// generationConfig plus this many bytes per request. Cleaning a tree
+	// writes about its size (large tool sets 0.7 to 1.1 times; DESIGN.md
+	// 13.18), a graph each path: a multiple of the size would let a body of
+	// schema write that multiple of the body limit, and a larger base would
+	// let a small body write more.
 	gemSchemaOutBase = 1 << 20
 )
 
@@ -67,18 +68,18 @@ var (
 )
 
 // schemaWorkFor is the budget for the schemas of g (gemSchemaWork,
-// gemSchemaOut).
+// gemSchemaOutBase).
 func schemaWorkFor(g *gemBody) schemaWork {
 	size := spanLen(g.m[gkTools].value) + spanLen(g.pick(gkGen, gkGen2))
-	return schemaWork{left: gemSchemaWork, out: gemSchemaOut*size + gemSchemaOutBase}
+	return schemaWork{left: gemSchemaWork, out: size + gemSchemaOutBase}
 }
 
 // schemaWorkError is the answer when the schemas took all of a budget that
 // allowed out bytes.
 func schemaWorkError(out int) *gemError {
 	return badArg("tool and response schemas are too large: cleaning them would take more than %d units of work "+
-		"or write more than %d bytes (%d times the size of tools and generationConfig plus %d), the limits for this request",
-		gemSchemaWork, out, gemSchemaOut, gemSchemaOutBase)
+		"or write more than %d bytes (the size of tools and generationConfig plus %d), the limits for this request",
+		gemSchemaWork, out, gemSchemaOutBase)
 }
 
 // the top-level members of a Gemini request the translator reads
