@@ -9,11 +9,12 @@ import (
 	"time"
 )
 
-// Version strings Copilot checks. They age, so each can be overridden.
+// Version strings Copilot checks. They age, so each can be overridden; the
+// CLI version in defUserAgent also follows npm unless pinned (clientver.go).
 const (
-	defUserAgent     = "copilot/1.0.75 (client/github/cli linux v24.16.0) term/unknown"
+	defUserAgent     = "copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown"
 	defIntegrationID = "copilot-developer-cli"
-	defAPIVersion    = "2026-07-01"
+	defAPIVersion    = "2026-09-21" // what CLI 1.0.123 sends
 
 	// identity used for the token exchange and copilot_internal/user
 	ghEditorVersion = "vscode/1.104.1"
@@ -21,7 +22,8 @@ const (
 	ghUserAgent     = "GitHubCopilotChat/0.31.2"
 	ghAPIVersion    = "2025-05-01"
 
-	defCopilotAPI = "https://api.githubcopilot.com"
+	defCopilotAPI  = "https://api.githubcopilot.com"
+	defNPMRegistry = "https://registry.npmjs.org"
 )
 
 type Config struct {
@@ -79,11 +81,20 @@ type Config struct {
 	SearchContext string
 	SearchEffort  string
 
-	UserAgent     string
-	IntegrationID string
-	APIVersion    string
-	APIBase       string
-	GitHubAPI     string
+	UserAgent        string
+	UserAgentSet     bool // COMET_USER_AGENT given: pinned, no auto-update
+	ClientAutoUpdate bool // follow the CLI's stable releases (clientver.go)
+	NPMRegistry      string
+	IntegrationID    string
+	APIVersion       string
+	APIBase          string
+	GitHubAPI        string
+
+	// identity for the token exchange and copilot_internal/user
+	EditorVersion       string
+	EditorPluginVersion string
+	GitHubUserAgent     string
+	GitHubAPIVersion    string
 }
 
 func env(k, def string) string {
@@ -209,10 +220,18 @@ func loadConfig(args []string) (*Config, error) {
 		SearchContext:    env("COMET_SEARCH_CONTEXT_SIZE", "low"),
 		SearchEffort:     env("COMET_SEARCH_REASONING_EFFORT", "low"),
 		UserAgent:        env("COMET_USER_AGENT", defUserAgent),
+		UserAgentSet:     env("COMET_USER_AGENT", "") != "",
+		ClientAutoUpdate: envBool("COMET_CLIENT_AUTOUPDATE", true),
+		NPMRegistry:      strings.TrimRight(env("COMET_NPM_REGISTRY", defNPMRegistry), "/"),
 		IntegrationID:    env("COMET_INTEGRATION_ID", defIntegrationID),
 		APIVersion:       env("COMET_API_VERSION", defAPIVersion),
 		APIBase:          strings.TrimRight(env("COMET_API_BASE", ""), "/"),
 		GitHubAPI:        strings.TrimRight(env("COMET_GITHUB_API", "https://api.github.com"), "/"),
+
+		EditorVersion:       env("COMET_EDITOR_VERSION", ghEditorVersion),
+		EditorPluginVersion: env("COMET_EDITOR_PLUGIN_VERSION", ghPluginVersion),
+		GitHubUserAgent:     env("COMET_GITHUB_USER_AGENT", ghUserAgent),
+		GitHubAPIVersion:    env("COMET_GITHUB_API_VERSION", ghAPIVersion),
 	}
 	fs := flag.NewFlagSet("comet", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "listen address (COMET_LISTEN)")

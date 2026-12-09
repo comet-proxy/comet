@@ -82,6 +82,14 @@ func newUUID() string {
 	return string(out[:])
 }
 
+// userAgent is the Copilot CLI UA in use: one atomic load.
+func (s *server) userAgent() string {
+	if s.client != nil {
+		return s.client.userAgent()
+	}
+	return s.cfg.UserAgent
+}
+
 func firstNonEmpty(in http.Header, name, def string) string {
 	if v := in.Get(name); v != "" {
 		return v
@@ -96,7 +104,7 @@ func (s *server) buildHeaders(in http.Header, cr *upstreamCred, ri *reqInfo) htt
 	h := make(http.Header, 16)
 	h["Authorization"] = []string{"Bearer " + cr.bearer}
 	h["Copilot-Integration-Id"] = []string{s.cfg.IntegrationID}
-	h["User-Agent"] = []string{s.cfg.UserAgent}
+	h["User-Agent"] = []string{s.userAgent()}
 	h["X-Github-Api-Version"] = []string{s.cfg.APIVersion}
 	h["Content-Type"] = []string{"application/json"}
 	h["Accept-Encoding"] = []string{"identity"}
@@ -144,7 +152,7 @@ func (s *server) catalogHeaders(cr *upstreamCred) http.Header {
 	return http.Header{
 		"Authorization":          {"Bearer " + cr.bearer},
 		"Copilot-Integration-Id": {s.cfg.IntegrationID},
-		"User-Agent":             {s.cfg.UserAgent},
+		"User-Agent":             {s.userAgent()},
 		"X-Github-Api-Version":   {s.cfg.APIVersion},
 		"Accept":                 {"application/json"},
 		"Openai-Intent":          {"model-access"},

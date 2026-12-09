@@ -178,7 +178,9 @@ address is enough to run. See **[docs/configuration.md](docs/configuration.md)**
 ([中文](docs/configuration.zh-CN.md)) for every variable and for the optional
 features. Of those, context-length error rewriting and Word-to-text are on by
 default. Web search, video frames, SVG rendering, `fileData` URL downloads, the local context
-check and log files are off by default.
+check and log files are off by default. The Copilot CLI version comet presents
+follows the CLI's stable releases on npm (checked daily); `COMET_CLIENT_AUTOUPDATE=0`
+pins it.
 
 ## Deploy
 

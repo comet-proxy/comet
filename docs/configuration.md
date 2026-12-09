@@ -90,9 +90,15 @@ features that are on.
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_USER_AGENT` | Copilot CLI user agent | |
+| `COMET_USER_AGENT` | Copilot CLI user agent (`copilot/1.0.123 ...`) | setting it pins the whole UA and turns off the version auto-update |
+| `COMET_CLIENT_AUTOUPDATE` | `1` | follow the Copilot CLI's stable releases on npm in the UA's version (see below); `0` pins the built-in UA |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org` | registry asked for the CLI version (a mirror) |
 | `COMET_INTEGRATION_ID` | `copilot-developer-cli` | |
-| `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
+| `COMET_API_VERSION` | `2026-09-21` | `X-GitHub-Api-Version` |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1` | `Editor-Version` of the token exchange and `copilot_internal/user` |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` | `Editor-Plugin-Version` of the same |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` | `User-Agent` of the same |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` | `X-GitHub-Api-Version` of the same |
 | `COMET_API_BASE` | – | force the Copilot API base instead of each account's `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token exchange and account info |
 | `COMET_UPDATE_CHECK` | `1` | at startup, look up the latest release and log `update available` if it is newer (see below); `0` turns it off |
@@ -111,6 +117,8 @@ features that are on.
 `comet update` reads `COMET_DOWNLOAD_BASE` too.
 
 At startup comet logs its version and, in the background, looks up the latest release at `COMET_DOWNLOAD_BASE` (through `HTTPS_PROXY` if set). If a newer one exists it logs `update available` with the command to run; the check never delays or affects serving. This means every start sends one request to github.com (or your mirror), which sees the host's IP address; nothing else is sent. Set `COMET_UPDATE_CHECK=0` to turn it off.
+
+The Copilot CLI version in the user agent ages between comet releases, so by default comet follows it: about 30 s after start and then daily it reads the `latest` dist-tag of `@github/copilot` from `COMET_NPM_REGISTRY` (through `HTTPS_PROXY` if set) and moves to it only if it is a plain stable `X.Y.Z` of the same major version and newer than the one in use. Only the version in the UA changes, and only forward; a failed check is logged and changes nothing. With `COMET_SHARED_DIR` the version learned is kept there (`client-version`), so restarted instances and the other instance use it too. A change is logged as `client version` and `/stats` shows the UA in use and where it came from (`default`, `env`, `auto` or `shared`). This means comet presents a CLI version it was not tested with; set `COMET_CLIENT_AUTOUPDATE=0` (or `COMET_USER_AGENT`) to pin it. The GitHub-side identity is never updated automatically.
 
 ## Optional features
 

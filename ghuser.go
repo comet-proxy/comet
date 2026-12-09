@@ -110,7 +110,7 @@ func (s *server) askCopilotUser(ctx context.Context, ca *clientAcct, gh string, 
 	if err != nil {
 		return 500, "", nil, err
 	}
-	setGitHubHeaders(req.Header, gh)
+	setGitHubHeaders(req.Header, gh, s.cfg)
 	resp, err := s.gh.hc.Do(req)
 	if err != nil {
 		return 502, "", nil, err

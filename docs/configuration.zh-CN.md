@@ -61,9 +61,15 @@
 | `COMET_SEARCH_CONTEXT_SIZE` | `low` | `web_search` 的 `search_context_size`：`low`、`medium` 或 `high` |
 | `COMET_SEARCH_REASONING_EFFORT` | `low` | 搜索模型的推理强度 |
 | **上游身份**（内置值过时后覆盖） | | |
-| `COMET_USER_AGENT` | Copilot CLI 的 UA | |
+| `COMET_USER_AGENT` | Copilot CLI 的 UA（`copilot/1.0.123 ...`） | 设置后整个 UA 固定，不再自动更新版本 |
+| `COMET_CLIENT_AUTOUPDATE` | `1` | UA 里的版本跟随 npm 上 Copilot CLI 的稳定版（见下文）；`0` 固定用内置的 UA |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org` | 查询 CLI 版本的 registry（镜像） |
 | `COMET_INTEGRATION_ID` | `copilot-developer-cli` | |
-| `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
+| `COMET_API_VERSION` | `2026-09-21` | `X-GitHub-Api-Version` |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1` | token 交换和 `copilot_internal/user` 的 `Editor-Version` |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` | 同上，`Editor-Plugin-Version` |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` | 同上，`User-Agent` |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` | 同上，`X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | 强制使用指定的 Copilot API 地址，不用各账号自己的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token 交换和账号信息 |
 | `COMET_UPDATE_CHECK` | `1` | 启动时查询最新版本，有更新的版本就输出 `update available`（见下文）；`0` 关闭 |
@@ -78,6 +84,8 @@
 `comet update` 同样读取 `COMET_DOWNLOAD_BASE`。
 
 comet 启动时会在日志里输出当前版本，并在后台到 `COMET_DOWNLOAD_BASE` 查询最新版本（设置了 `HTTPS_PROXY` 时走代理）。有更新的版本时输出一条 `update available`，附带升级命令。这个检查不会延迟启动，也不影响请求处理。这意味着每次启动都会向 github.com（或你的镜像）发一个请求，对方能看到本机 IP，除此之外不发送任何信息。设 `COMET_UPDATE_CHECK=0` 可关闭。
+
+UA 里的 Copilot CLI 版本在两次 comet 发布之间会过时，所以默认自动跟随：启动约 30 秒后和之后每天，comet 到 `COMET_NPM_REGISTRY` 读 `@github/copilot` 的 `latest`（设置了 `HTTPS_PROXY` 时走代理），只有它是纯 `X.Y.Z` 稳定版、主版本相同、比正在用的新时才切换。只改 UA 里的版本号，而且只前进；查询失败只记日志，什么都不变。设置了 `COMET_SHARED_DIR` 时学到的版本存在其中（`client-version`），重启的实例和另一个实例也用它。版本变化时输出一条 `client version`，`/stats` 显示正在用的 UA 及其来源（`default`、`env`、`auto` 或 `shared`）。这意味着 comet 会以一个没有测试过的 CLI 版本出现；要固定，设 `COMET_CLIENT_AUTOUPDATE=0`（或设置 `COMET_USER_AGENT`）。GitHub 一侧的身份不会自动更新。
 
 ## 可选功能
 

@@ -305,8 +305,8 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, body *bod
 |---|---|
 | `Authorization` | `Bearer <账号凭据>` |
 | `Copilot-Integration-Id` | `copilot-developer-cli` |
-| `User-Agent` | `copilot/1.0.75 (client/github/cli linux v24.16.0) term/unknown` |
-| `X-GitHub-Api-Version` | `2026-07-01` |
+| `User-Agent` | `copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown`，版本号自动跟随，见 8.5 |
+| `X-GitHub-Api-Version` | `2026-09-21`（与 CLI 1.0.123 发送的相同） |
 | `X-Request-Id` | 客户端发了就沿用，否则新生成 UUIDv4 |
 | `X-Interaction-Id`、`X-Agent-Task-Id` | 客户端发了就沿用，否则等于 `X-Request-Id` |
 | `OpenAI-Intent`、`X-Interaction-Type` | 客户端发了就沿用，否则 `conversation-agent` |
@@ -828,13 +828,21 @@ COMET_LISTEN=0.0.0.0:8787 comet
 
 | 环境变量 | 默认 |
 |---|---|
-| `COMET_USER_AGENT` | `copilot/1.0.75 (client/github/cli linux v24.16.0) term/unknown` |
+| `COMET_USER_AGENT` | `copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown`，其中版本号自动跟随，见下文；设置后固定，不再自动更新 |
+| `COMET_CLIENT_AUTOUPDATE` | `1`；`0` 固定用内置的 UA |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org`（镜像或测试） |
 | `COMET_INTEGRATION_ID` | `copilot-developer-cli` |
-| `COMET_API_VERSION` | `2026-07-01` |
+| `COMET_API_VERSION` | `2026-09-21`，与 CLI 1.0.123 相同；不自动更新 |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1`（换 token 和 `copilot_internal/user` 的 `Editor-Version`，下同） |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` |
 | `COMET_API_BASE` | 空，使用每个账号的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` |
 | `HTTPS_PROXY`、`NO_PROXY` | 标准库原生支持 |
 | `GOMEMLIMIT`、`GOGC` | Go 运行时原生支持 |
+
+**CLI 版本自动跟随**（clientver.go，2026-12-09 加入）：内置 UA 里的 CLI 版本在两次发布之间会过时，所以默认跟随 npm 上 `@github/copilot` 的 `latest`。启动约 30 秒后查一次 `/-/package/@github/copilot/dist-tags`，之后每 24 小时（带抖动）一次；15 秒超时，走 `HTTPS_PROXY`，响应最多读 64 KiB。只接受纯 `X.Y.Z`、主版本与内置的相同、且比正在用的新的版本：预发布、unstable、其他主版本、更旧的和解析不了的都忽略，版本只会前进。只替换 UA 里的版本号，其余部分不变；正在用的 UA 存在一个原子指针里，请求路径上只是一次 load。失败时每次记一行 `client version check failed`，保持原值，不影响服务。有 `COMET_SHARED_DIR` 时学到的版本写进其中的 `client-version`（在 `.lock` 下读、比较、写临时文件再 rename，只会前进）：重启的实例和另一个实例启动时就用它，各实例每天检查前也先读它；读到的值同样要通过上面的校验，并且要比内置版本新。版本变化时记一行 `client version`（`old`、`new`、`source`），`/stats` 的 `client` 给出当前 UA、版本和来源（`default`、`env`、`auto`、`shared`）。风险是 comet 会以一个没有测试过的 CLI 版本出现在 Copilot 面前；整个 UA 的其他部分和 `Copilot-Integration-Id` 不跟着变，新版 CLI 若改了这些，仍要发布 comet 来更新。要固定版本，设 `COMET_CLIENT_AUTOUPDATE=0`（用内置 UA）或直接设 `COMET_USER_AGENT`。GitHub 一侧的身份（上表后四项）不自动更新。
 
 ---
 
@@ -855,6 +863,7 @@ comet/
   server.go               # 路由、并发与预算限制、错误输出
   proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
   headers.go              # 上游请求头
+  clientver.go            # Copilot CLI 版本自动跟随，见 8.5
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
   inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
