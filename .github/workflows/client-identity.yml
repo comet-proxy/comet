@@ -3,9 +3,11 @@
 #
 # Daily: if npm's latest @github/copilot is the published cli_version, stop
 # (npm versions are immutable, so nothing can have changed); if it is older
-# (a dist-tag moved back), stop with a notice. A new major fails the run: it
-# needs a comet release. Otherwise, and on Mondays or when dispatched with
-# force (a canary), the check job extracts the identity from the release and
+# (a dist-tag moved back), stop with a notice, unless dispatched with force,
+# which then checks the published version. A major other than the built-in
+# one (config.go) fails the run: it needs a comet release. Otherwise, and on
+# Mondays or when dispatched with force (a canary), the check job extracts the
+# identity from the release and
 # smoke-tests it against Copilot through comet built from main; only when that
 # passes does the publish job commit client-identity.json to the orphan branch
 # client-identity. A failed smoke test publishes nothing and fails the run.
@@ -17,7 +19,7 @@
 # (commits to the client-identity branch may not count as activity).
 #
 # Needs the repository secret COPILOT_SMOKE_TOKEN: a GitHub token with Copilot
-# access. The smoke test uses cheap models only.
+# access. The smoke test uses cheap models only. Forks do not run it.
 name: client-identity
 on:
   schedule:
@@ -40,6 +42,7 @@ env:
   FILE: client-identity.json
 jobs:
   check:
+    if: github.repository == 'comet-proxy/comet'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -88,22 +91,26 @@ jobs:
           if [ -z "$builtin" ]; then
             echo "::error::cannot read the built-in CLI version from config.go"; exit 1
           fi
-          for v in "$builtin" ${published:+"$published"}; do
-            if [ "${latest%%.*}" != "${v%%.*}" ]; then
-              echo "::error::npm's latest CLI is $latest, major ${latest%%.*}; comet is built for major ${builtin%%.*} (published: ${published:-none}). A new major needs a comet release: nothing is published."
-              exit 1
-            fi
-          done
-          full=false why=
+          # only the built-in major counts: the published file still holds the
+          # old major after a comet release for a new one
+          if [ "${latest%%.*}" != "${builtin%%.*}" ]; then
+            echo "::error::npm's latest CLI is $latest, major ${latest%%.*}; comet is built for major ${builtin%%.*} (published: ${published:-none}). A new major needs a comet release: nothing is published."
+            exit 1
+          fi
+          full=false why= version=$latest
           order=same
           if [ -n "$published" ]; then order=$(python3 scripts/client_identity.py compare "$latest" "$published"); fi
           if [ -n "$published" ] && [ "$order" = older ]; then
-            echo "::notice::npm's latest CLI $latest is older than the published $published (a dist-tag moved back?): nothing to do"
+            if [ "$FORCE" = true ]; then
+              full=true version=$published why="forced: npm's latest CLI $latest is older than the published $published, so the published one is checked"
+            else
+              echo "::notice::npm's latest CLI $latest is older than the published $published (a dist-tag moved back?): nothing to do (dispatch with force to check the published one)"
+            fi
           elif [ "$latest" != "$published" ]; then full=true why="new CLI version $latest (published: ${published:-none})"
           elif [ "$FORCE" = true ]; then full=true why="forced"
           elif [ "$EVENT" = schedule ] && [ "$(date -u +%u)" = 1 ]; then full=true why="weekly canary"
           fi
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "full=$full" >> "$GITHUB_OUTPUT"
           if [ "$full" = true ]; then
             echo "$why: full run"
@@ -114,9 +121,9 @@ jobs:
       - name: extract
         if: steps.decide.outputs.full == 'true'
         env:
-          LATEST: ${{ steps.decide.outputs.latest }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
-          python3 scripts/client_identity.py extract --version "$LATEST" \
+          python3 scripts/client_identity.py extract --version "$VERSION" \
             --published report/published.json --workdir "$RUNNER_TEMP/extract" \
             > report/candidate.json 2> >(tee report/extract.log >&2)
           rm -rf "$RUNNER_TEMP/extract"
@@ -228,7 +235,7 @@ jobs:
 
   publish:
     needs: check
-    if: needs.check.outputs.publish == 'true' && needs.check.outputs.identity != ''
+    if: github.repository == 'comet-proxy/comet' && needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -250,6 +257,12 @@ jobs:
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
+          # what the check job handed over: three non-empty strings at least
+          if ! printf '%s\n' "$IDENTITY" | jq -e '[.cli_version, .api_version, .integration_id] | all(type == "string" and length > 0)' >/dev/null 2>&1; then
+            echo "invalid=true" >> "$GITHUB_OUTPUT"
+            echo "::error::the identity handed over by the check job is not valid JSON with non-empty cli_version, api_version and integration_id: nothing published"
+            exit 1
+          fi
           printf '%s\n' "$IDENTITY" | jq . > "$RUNNER_TEMP/$FILE"
           # one file on an orphan branch, built without a checkout of it; a
           # commit even when only verified_at changed. The parent is the commit
@@ -263,6 +276,7 @@ jobs:
           tree=$(printf '100644 blob %s\t%s\n' "$blob" "$FILE" | git mktree)
           msg="client identity: CLI $(jq -r .cli_version "$RUNNER_TEMP/$FILE"), API $(jq -r .api_version "$RUNNER_TEMP/$FILE")"
           commit=$(git commit-tree "$tree" "${parent[@]}" -m "$msg")
+          echo "pushing=true" >> "$GITHUB_OUTPUT"
           git push origin "$commit:refs/heads/$BRANCH"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "message=$msg" >> "$GITHUB_OUTPUT"
@@ -273,22 +287,29 @@ jobs:
         env:
           COMMIT: ${{ steps.publish.outputs.commit }}
           MESSAGE: ${{ steps.publish.outputs.message }}
+          PUSHING: ${{ steps.publish.outputs.pushing }}
+          INVALID: ${{ steps.publish.outputs.invalid }}
           IDENTITY: ${{ needs.check.outputs.identity }}
         run: |
           {
             echo "## Client identity: publish"
             if [ -n "$COMMIT" ]; then
               echo "**Published** $COMMIT to \`$BRANCH\`: $MESSAGE"
+            elif [ "$INVALID" = true ]; then
+              echo "**Not published: the identity handed over by the check job is invalid** (see the publish step):"
+            elif [ "$PUSHING" = true ]; then
+              echo "**Not published: the push failed** (\`$BRANCH\` moved since the check job, or no permission; see the publish step); the smoke test had passed for:"
             else
-              echo "**Not published: the push failed** (see the publish step); the smoke test had passed for:"
+              echo "**Not published: publishing failed before the push** (checkout, fetch or commit; see the publish job's log); the smoke test had passed for:"
             fi
-            echo '```json'; printf '%s\n' "$IDENTITY" | jq .; echo '```'
+            echo '```json'; printf '%s\n' "$IDENTITY" | jq . 2>/dev/null || printf '%s\n' "$IDENTITY"; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Scheduled workflows are disabled after 60 days without repository
   # activity, and commits to the client-identity branch may not count.
   # Enabling the workflow through the REST API resets that timer.
   keepalive:
+    if: github.repository == 'comet-proxy/comet'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
