@@ -67,7 +67,41 @@ func parseONode(b []byte, sp span, depth int) (*onode, bool) {
 	}
 }
 
-func appendONode(dst []byte, n *onode) []byte {
+// schemaWork bounds the work of cleaning one request's schemas, in units:
+// a node visited (walkSchema, one per schema object per round) or written
+// (appendONode, commonSchema), a name or a property placed by
+// propertyOrdering. A rule can put one subschema in several places
+// (items_beside_any_of gives each branch the same items node), so a tree
+// of a few hundred nodes can stand for one of millions: each level of
+// {"items":X,"anyOf":[{},{}]} doubles what the walk visits and the output
+// repeats. Past the limit over is set and the walk and the writing stop;
+// the translator answers 400. A nil *schemaWork does not count.
+type schemaWork struct {
+	left int
+	over bool
+}
+
+// take spends n units; false once the budget is gone.
+func (w *schemaWork) take(n int) bool {
+	if w == nil {
+		return true
+	}
+	if w.left < n {
+		w.left, w.over = 0, true
+		return false
+	}
+	w.left -= n
+	return true
+}
+
+func (w *schemaWork) spent() bool { return w != nil && w.over }
+
+// appendONode writes n, one unit of w per node; it stops (output cut short)
+// when w runs out.
+func appendONode(dst []byte, n *onode, w *schemaWork) []byte {
+	if !w.take(1) {
+		return dst
+	}
 	switch n.kind {
 	case 'o':
 		dst = append(dst, '{')
@@ -78,7 +112,9 @@ func appendONode(dst []byte, n *onode) []byte {
 			dst = append(dst, '"')
 			dst = appendQuoted(dst, []byte(k))
 			dst = append(dst, '"', ':')
-			dst = appendONode(dst, n.vals[i])
+			if dst = appendONode(dst, n.vals[i], w); w.spent() {
+				return dst
+			}
 		}
 		return append(dst, '}')
 	case 'a':
@@ -87,7 +123,9 @@ func appendONode(dst []byte, n *onode) []byte {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst = appendONode(dst, v)
+			if dst = appendONode(dst, v, w); w.spent() {
+				return dst
+			}
 		}
 		return append(dst, ']')
 	}
@@ -175,7 +213,16 @@ func (n *onode) str() string {
 func strNode(s string) *onode { return &onode{kind: 's', raw: quoteJSON(s)} }
 func objNode() *onode         { return &onode{kind: 'o'} }
 
-func (n *onode) bytes() []byte { return appendONode(nil, n) }
+func (n *onode) bytes() []byte { return appendONode(nil, n, nil) }
+
+// bytesIn is bytes counted against w; nil when w ran out.
+func (n *onode) bytesIn(w *schemaWork) []byte {
+	b := appendONode(nil, n, w)
+	if w.spent() {
+		return nil
+	}
+	return b
+}
 
 // typeNames returns the type keyword as a list of names.
 func (n *onode) typeNames() []string {
@@ -216,25 +263,33 @@ var (
 // walk visits every schema node; under is true anywhere below an anyOf or
 // oneOf (not only its direct branches: a discriminated union keeps its enums
 // in the branches' properties).
-func walkSchema(n *onode, root, under bool, fn func(n *onode, root, inUnion bool)) {
-	if n == nil || n.kind != 'o' {
+// Each visit takes a unit of w; the walk stops when w runs out (or fn spends
+// the rest).
+func walkSchema(n *onode, root, under bool, w *schemaWork, fn func(n *onode, root, inUnion bool)) {
+	if n == nil || n.kind != 'o' || !w.take(1) {
 		return
 	}
 	fn(n, root, under)
 	for _, k := range schemaMaps {
 		if m := n.get(k); m != nil && m.kind == 'o' {
 			for _, v := range m.vals {
-				walkSchema(v, false, under, fn)
+				if walkSchema(v, false, under, w, fn); w.spent() {
+					return
+				}
 			}
 		}
 	}
 	for _, k := range schemaSingle {
-		walkSchema(n.get(k), false, under, fn)
+		if walkSchema(n.get(k), false, under, w, fn); w.spent() {
+			return
+		}
 	}
 	for _, k := range schemaLists {
 		if l := n.get(k); l != nil && l.kind == 'a' {
 			for _, v := range l.vals {
-				walkSchema(v, false, under || k == "anyOf" || k == "oneOf", fn)
+				if walkSchema(v, false, under || k == "anyOf" || k == "oneOf", w, fn); w.spent() {
+					return
+				}
 			}
 		}
 	}
@@ -247,7 +302,7 @@ var openAPIKeyRenames = [][2]string{
 }
 
 // layerA: format conversion (OpenAPI subset -> JSON Schema), for every model.
-func layerA(n *onode, root, _ bool) bool {
+func layerA(n *onode, root, _ bool, w *schemaWork) bool {
 	changed := false
 	for _, r := range openAPIKeyRenames {
 		if n.rename(r[0], r[1]) {
@@ -292,24 +347,24 @@ func layerA(n *onode, root, _ bool) bool {
 		}
 	}
 	if po := n.get("propertyOrdering"); po != nil {
-		if props := n.get("properties"); props != nil && props.kind == 'o' && po.kind == 'a' {
+		// one unit of w per listed name and per property
+		if props := n.get("properties"); props != nil && props.kind == 'o' && po.kind == 'a' && w.take(len(po.vals)+len(props.keys)) {
+			// the listed properties in the listed order (a name listed twice
+			// comes twice), then the others in their order; placed is the
+			// set of names already in keys (a scan of keys per property was
+			// quadratic)
 			var keys []string
 			var vals []*onode
+			placed := make(map[string]struct{}, min(len(po.vals), len(props.keys)))
 			for _, o := range po.vals {
 				if i := props.idx(o.str()); i >= 0 {
 					keys = append(keys, props.keys[i])
 					vals = append(vals, props.vals[i])
+					placed[props.keys[i]] = struct{}{}
 				}
 			}
 			for i, k := range props.keys {
-				found := false
-				for _, kk := range keys {
-					if kk == k {
-						found = true
-						break
-					}
-				}
-				if !found {
+				if _, found := placed[k]; !found {
 					keys = append(keys, k)
 					vals = append(vals, props.vals[i])
 				}
@@ -335,7 +390,7 @@ func layerA(n *onode, root, _ bool) bool {
 func isObjNode(n *onode) bool { return n != nil && n.kind == 'o' }
 
 // layerB: shapes Copilot's Gemini models reject. Each rule only loosens.
-func layerB(n *onode, root, inUnion bool) bool {
+func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 	changed := false
 	if p := n.get("properties"); p != nil && p.kind != 'o' {
 		n.del("properties")
@@ -429,12 +484,12 @@ func layerB(n *onode, root, inUnion bool) bool {
 	if pi := n.get("prefixItems"); pi != nil {
 		n.del("prefixItems")
 		if n.get("items") == nil || n.get("items").kind == 'a' {
-			n.set("items", commonSchema(pi))
+			n.set("items", commonSchema(pi, w))
 		}
 		tuple = true
 	}
 	if it := n.get("items"); it != nil && it.kind == 'a' {
-		n.set("items", commonSchema(it))
+		n.set("items", commonSchema(it, w))
 		tuple = true
 	}
 	if tuple {
@@ -803,21 +858,20 @@ func allStrNodes(e *onode) bool {
 	return len(e.vals) > 0
 }
 
-// commonSchema merges positional item schemas into one.
-func commonSchema(list *onode) *onode {
+// commonSchema merges positional item schemas into one: the distinct ones
+// (by their bytes, the first of each kept), in order. seen is a set: a scan
+// of the distinct ones per item was quadratic. Writing the items takes units
+// of w; when it runs out the result does not matter (the request fails).
+func commonSchema(list *onode, w *schemaWork) *onode {
 	var distinct []*onode
-	var seen [][]byte
+	seen := make(map[string]struct{}, len(list.vals))
 	for _, v := range list.vals {
-		b := v.bytes()
-		dup := false
-		for _, s := range seen {
-			if bytes.Equal(s, b) {
-				dup = true
-				break
-			}
+		b := appendONode(nil, v, w)
+		if w.spent() {
+			return objNode()
 		}
-		if !dup {
-			seen = append(seen, b)
+		if _, dup := seen[string(b)]; !dup {
+			seen[string(b)] = struct{}{}
 			distinct = append(distinct, v)
 		}
 	}
@@ -835,16 +889,25 @@ func commonSchema(list *onode) *onode {
 // cleanSchema runs the A layer (and the B layer when geminiRules) to a
 // fixpoint, at most 8 rounds. unresolved reports rules still firing.
 func cleanSchema(root *onode, geminiRules bool) (unresolved bool) {
+	return cleanSchemaIn(root, geminiRules, nil)
+}
+
+// cleanSchemaIn is cleanSchema counting its visits against w; when w runs
+// out it stops where it is (w.spent()).
+func cleanSchemaIn(root *onode, geminiRules bool, w *schemaWork) (unresolved bool) {
 	for round := 0; round < 8; round++ {
 		changed := false
-		walkSchema(root, true, false, func(n *onode, isRoot, inUnion bool) {
-			if layerA(n, isRoot, inUnion) {
+		walkSchema(root, true, false, w, func(n *onode, isRoot, inUnion bool) {
+			if layerA(n, isRoot, inUnion, w) {
 				changed = true
 			}
-			if geminiRules && layerB(n, isRoot, inUnion) {
+			if geminiRules && layerB(n, isRoot, inUnion, w) {
 				changed = true
 			}
 		})
+		if w.spent() {
+			return true
+		}
 		if !changed {
 			return false
 		}

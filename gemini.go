@@ -187,6 +187,14 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *client
 		return
 	}
 
+	// the top level and the limits on what translating builds (DESIGN 13.18),
+	// before any work on the body
+	g, gerr := readGemini(bb.b)
+	if gerr != nil {
+		fail(gerr.status, gerr.msg)
+		return
+	}
+
 	if eb := s.precheckContext(&ri.acct.cat, epGemini, ri.upModel, bb.b); eb != nil {
 		le.status, le.err = 400, "context check: prompt over limit"
 		writeJSON(w, 400, eb)
@@ -208,7 +216,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *client
 	}
 	opts.media = s.prepareMedia(ctx, bb.b)
 	dst := getBuf(len(bb.b) + len(bb.b)/8 + 4096)
-	out, res, gerr := translateGemini(bb.b, dst, opts)
+	out, res, gerr := g.translate(dst, opts)
 	if gerr != nil {
 		s.bud.release(extra)
 		extra = 0
