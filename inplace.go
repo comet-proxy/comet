@@ -3,8 +3,9 @@ package main
 import "slices"
 
 // maxInPlacePad bounds the spaces editInPlace may leave in a body. Past it
-// the edits are applied by copying: a large shrink (stripChatParts dropping
-// an audio part) would otherwise send that much whitespace upstream.
+// the edits are compacted instead (compactInPlace, no spaces): a large shrink
+// (stripChatParts dropping an audio part) would otherwise send that much
+// whitespace upstream.
 const maxInPlacePad = 256
 
 // editInPlace applies edits to the body buf[off:] without a second buffer,
@@ -19,7 +20,8 @@ const maxInPlacePad = 256
 //
 // It reports false, with buf untouched (edits may have been sorted), when
 // the growth exceeds off, the spaces would exceed maxInPlacePad, edits
-// overlap or lie outside the body. The result is then for applyEdits.
+// overlap or lie outside the body. The result is then for compactInPlace
+// or applyEdits.
 //
 // The spaces are valid JSON only where whitespace is: every edit must replace
 // whole tokens (a value, a member with its comma, or nothing), never part of
