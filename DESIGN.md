@@ -469,7 +469,8 @@ type streamState struct {
 - 主路径上改写需要拷贝时（5.3 的就地改写做不到时），`bodyBuf.replace` 立即归还原来的缓冲，额度调整为新请求体的长度。此时还没有任何 reader，旧字节也不再被引用。
 - 就地改写让请求体在前面变长时（`extendFront`），多出的字节（最多 64）不等待地记入预算。
 - 重试前生成的新请求体（`stripEncryptedReasoning` 剥离旧 reasoning、`cleanImages` 清洗图片）用 `bodyBuf.swap`：新建一个 `bodyBuf` 持有新字节，不等待地按其长度记入同一预算，并放掉处理函数对旧 `bodyBuf` 的引用。旧的那份连同它的缓冲和额度一直活到之前各次尝试的 reader 都 `Close` 为止，因为 HTTP/2 可能在请求体发完之前就回了响应，Transport 还在读它。以前重试时直接改 `bb.b`，额度仍按原请求体计，新字节的大小不进预算。
-- 搜索循环每一轮的请求体（`search.go` 的 `newBodyBuf`）仍不计入预算。
+- 搜索循环每一轮的请求体（`search.go` 的 `nextRoundBody`）和普通请求体一样计入预算：拷贝之前先按新请求体的长度申请额度，等待最多 5 秒；拿到之后才放掉处理函数对上一轮 `bodyBuf` 的引用。新请求体是从上一轮的字节拷出来的，上一轮的 reader 也可能还没被 Transport 关掉，所以不能把上一轮的额度直接转给新的一轮（只申请差额），等待期间两份额度都占着。申请不到时按普通请求的方式拒绝（见 14.3）。以前每一轮用不计预算的 `newBodyBuf`，又放掉了原请求的额度，从第二轮起几 MB 的请求体在内存里、预算却显示为零。
+- 搜索请求本身（`webSearch`，几百字节加提示词）用 `sideBody`，和 `swap` 一样不等待地记入预算，不给搜索增加新的失败方式。
 
 ```go
 type bodyBuf struct {
@@ -1919,7 +1920,8 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 
 - **Gemini 入口**：请求里有 googleSearch 时，注入函数 `web_search(query)`；如果客户端已经有同名函数，注入的改名为 `comet_web_search`。上游一律走流式。
 - **拦截时机**：在 gemStream 的 `flushCalls` 处判断。一轮只调用了搜索函数时，把这些调用连同本轮正文和 `reasoning_opaque` 存进 `searchRound`，不发给客户端，状态记为 `gsRound`。如果同时有客户端自己的函数调用，就丢弃搜索调用，只把客户端的调用交给客户端。超过轮数上限的搜索调用也丢弃。
-- **下一轮请求**：在译文 `messages` 数组的末尾（`msgsEnd`）插入一条 assistant 消息（正文、`tool_calls`、`reasoning_opaque`）和对应的 tool 结果，用同一个账号（客户端自己的）重发，签名只在这个账号上有效；`X-Initiator` 设为 `agent`。发送走 `sendSide`：只接受 2xx，401 时重换一次 token（OAuth），其它失败不换号。请求体交由搜索循环持有，每一轮换一个新的 bodyBuf。
+- **下一轮请求**：在译文 `messages` 数组的末尾（`msgsEnd`）插入一条 assistant 消息（正文、`tool_calls`、`reasoning_opaque`）和对应的 tool 结果，用同一个账号（客户端自己的）重发，签名只在这个账号上有效；`X-Initiator` 设为 `agent`。发送走 `sendSide`：只接受 2xx，401 时重换一次 token（OAuth），其它失败不换号。请求体交由搜索循环持有，每一轮换一个新的 bodyBuf，计入请求体预算（见 6.2）。
+- **下一轮申请不到预算**：等待 5 秒后仍不够（或新请求体比整个预算还大）时，不再发下一轮。非流式客户端还没收到任何响应，回 503、`Retry-After: 5`，消息与普通请求相同（"server busy, retry later"，Gemini 错误格式）；流式响应已经开始，改不了状态码，和后续轮次上游失败时一样在流里发一个错误事件（code 503）后结束。访问日志的 err 记为 `web search follow-up: request body budget exhausted`。等待期间客户端断开则直接结束。
 - **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
 - **搜索本身**：用客户端自己的账号经 `sendSide` 调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
 - **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。

@@ -54,10 +54,45 @@ type searchRound struct {
 	calls []gemCallAcc
 }
 
-func newBodyBuf(b []byte) *bodyBuf {
-	bb := &bodyBuf{b: b}
+// searchBudgetWait is how long a follow-up round's body waits for budget:
+// the 5 seconds an ordinary request waits (handleGemini, readRequest). A
+// variable only so tests need not wait that long.
+var searchBudgetWait = 5 * time.Second
+
+// sideBody wraps a small body comet made itself (a search request) and
+// charges it to the budget without waiting, as swap does: a few hundred
+// bytes plus the prompt must not add a failure mode to searches.
+func (s *server) sideBody(b []byte) *bodyBuf {
+	bb := &bodyBuf{b: b, bud: s.bud, cost: int64(len(b))}
 	bb.refs.Store(1)
+	if bb.bud != nil {
+		bb.bud.resize(0, bb.cost)
+	}
 	return bb
+}
+
+// nextRoundBody builds the next search round's body, prev with turn inserted
+// at msgsEnd, under a reservation of its full size, waiting for it like an
+// ordinary request body; the reservation is taken before the copy is made.
+// prev and its reservation stay with the caller, which releases them as soon
+// as this returns: the copy is read from prev's bytes, and a reader of an
+// earlier attempt may still be reading them (HTTP/2 can answer before a
+// request body is sent), so prev's charge cannot move to the new body. On
+// error nothing new is held.
+func (s *server) nextRoundBody(ctx context.Context, prev []byte, msgsEnd int, turn []byte) (*bodyBuf, error) {
+	n := int64(len(prev) + len(turn))
+	if s.bud != nil {
+		if err := s.bud.acquire(ctx, n, searchBudgetWait); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]byte, 0, n)
+	out = append(out, prev[:msgsEnd]...)
+	out = append(out, turn...)
+	out = append(out, prev[msgsEnd:]...)
+	bb := &bodyBuf{b: out, bud: s.bud, cost: n}
+	bb.refs.Store(1)
+	return bb, nil
 }
 
 // webSearch runs one search through Copilot's Responses API.
@@ -74,7 +109,7 @@ func (s *server) webSearch(ctx context.Context, a *account, prompt, contextSize 
 	}
 	body, _ := json.Marshal(req)
 	ri := &reqInfo{ep: epResponses, model: s.cfg.SearchModel, upModel: s.cfg.SearchModel, initiator: "agent", sess: sess, requestID: newUUID()}
-	resp, rcancel, err := s.sendSide(ctx, a, ri, newBodyBuf(body), nil, true)
+	resp, rcancel, err := s.sendSide(ctx, a, ri, s.sideBody(body), nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -262,9 +297,10 @@ func (ss *searchSession) grounding() []byte {
 	return append([]byte(`"groundingMetadata":`), g...)
 }
 
-// appendSearchTurn inserts the assistant call turn and the tool results
-// into the translated body at msgsEnd; returns the new body and msgsEnd.
-func appendSearchTurn(body []byte, msgsEnd int, name string, rd *searchRound, res []searchOutcome) ([]byte, int) {
+// searchTurn renders the assistant call turn and the tool results, each
+// preceded by a comma, for insertion into the translated body at msgsEnd
+// (nextRoundBody).
+func searchTurn(name string, rd *searchRound, res []searchOutcome) []byte {
 	var m []byte
 	m = append(m, `,{"role":"assistant","content":`...)
 	if len(rd.text) > 0 {
@@ -300,11 +336,7 @@ func appendSearchTurn(body []byte, msgsEnd int, name string, rd *searchRound, re
 		m = append(m, quoteJSON(r.content)...)
 		m = append(m, '}')
 	}
-	out := make([]byte, 0, len(body)+len(m))
-	out = append(out, body[:msgsEnd]...)
-	out = append(out, m...)
-	out = append(out, body[msgsEnd:]...)
-	return out, msgsEnd + len(m)
+	return m
 }
 
 // --- Codex /v1/alpha/search ---
@@ -494,17 +526,45 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		}
 		le.searches += len(rd.calls)
 		f.grounding = ss.grounding()
-		nb, end := appendSearchTurn(bb.b, g.msgsEnd, g.searchName, rd, results)
-		nbb := newBodyBuf(nb)
-		bb.release()
-		bb = nbb
-		g.msgsEnd = end
-		ri.initiator = "agent"
 		ss.mu.Lock()
 		extra := ss.tokens
 		ss.tokens = 0
 		ss.mu.Unlock()
 		f.nextRound(extra)
+		// The next body is charged like any request body (the wait for it
+		// keeps the stream alive). The previous one is released once the new
+		// reservation is held; its bytes and charge live on until an earlier
+		// reader still open is closed.
+		turn := searchTurn(g.searchName, rd, results)
+		var nbb *bodyBuf
+		var berr error
+		charge := func() { nbb, berr = s.nextRoundBody(ctx, bb.b, g.msgsEnd, turn) }
+		if clientStream {
+			s.withPings(st, charge)
+		} else {
+			charge()
+		}
+		if berr != nil {
+			if !errors.Is(berr, errBudget) { // the client went away while waiting
+				le.err = "client canceled mid-stream"
+				break
+			}
+			// refused as an ordinary request would be; a started stream gets
+			// the error in-stream, like a failed follow-up request
+			le.err = "web search follow-up: " + berr.Error()
+			f.fail(503, "server busy, retry later")
+			if clientStream {
+				_ = st.write(f.out, true)
+			} else {
+				h.Set("Retry-After", "5")
+				collected = append(collected[:0], f.out...)
+			}
+			break
+		}
+		bb.release()
+		bb = nbb
+		g.msgsEnd += len(turn)
+		ri.initiator = "agent"
 		var next *http.Response
 		var ferr error
 		fetch := func() { le.tries++; next, cancel, ferr = s.sendSide(ctx, a, ri, bb, r.Header, false) }
