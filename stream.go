@@ -22,16 +22,17 @@ var forwardRespHeaders = []string{
 }
 
 type streamState struct {
-	mu       sync.Mutex
-	w        http.ResponseWriter
-	rc       *http.ResponseController
-	boundary bool // last written byte ends an SSE event
-	lastData atomic.Int64
-	lastPing int64
-	idle     atomic.Bool
-	tail     tailWindow
-	written  int64
-	ping     []byte // keepalive bytes; nil = ": ping\n\n"
+	mu        sync.Mutex
+	w         http.ResponseWriter
+	rc        *http.ResponseController
+	boundary  bool      // last written byte ends an SSE event
+	lastWrite time.Time // last write to the client, keepalives included (mu)
+	ended     bool      // the client has the stream's last event: no keepalive after it (mu)
+	lastData  atomic.Int64
+	idle      atomic.Bool
+	tail      tailWindow
+	written   int64
+	ping      []byte // keepalive bytes; nil = ": ping\n\n"
 }
 
 // streamFilter transforms a response stream chunk by chunk (Responses id
@@ -40,6 +41,13 @@ type streamState struct {
 type streamFilter interface {
 	feed(chunk []byte) []byte
 	flush(err error) []byte
+}
+
+// filterEnd is a streamFilter that knows when it has written the stream's
+// last event (gemStream: the closing chunk or an error); whatever upstream
+// sends after it is dropped, and relay sends no keepalive after it.
+type filterEnd interface {
+	ended() bool
 }
 
 // tailWindow keeps the last 2 KiB of the stream for usage extraction.
@@ -73,18 +81,55 @@ func (st *streamState) write(p []byte, flush bool) error {
 	return st.writeLocked(p, flush)
 }
 
+// writeChunk writes what the filter made of one upstream read. last: it ends
+// with the stream's last event, after which no keepalive may go out; that is
+// marked under the same lock as the write, so none can come between.
+func (st *streamState) writeChunk(p []byte, flush, last bool) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if last {
+		st.ended = true
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	return st.writeLocked(p, flush)
+}
+
 func (st *streamState) writeLocked(p []byte, flush bool) error {
 	_ = st.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	n, err := st.w.Write(p)
 	st.written += int64(n)
-	if n > 0 {
-		st.boundary = bytes.HasSuffix(p[:n], []byte("\n\n"))
-		st.tail.add(p[:n])
-	}
 	if err == nil && flush {
 		err = st.rc.Flush()
 	}
+	if n > 0 {
+		st.boundary = bytes.HasSuffix(p[:n], []byte("\n\n"))
+		st.tail.add(p[:n])
+		// stamped once the bytes are out: a write that blocked (a slow
+		// client) is not silence, and no keepalive follows it at once
+		st.lastWrite = time.Now()
+	}
 	return err
+}
+
+// sinceLastWrite is how long the client has had nothing, as relay or
+// withPings start. Before relay's first round the last bytes were the
+// response headers, sent just before, unless early commit sent its own long
+// before: those were swallowed, and the client last got that writer's
+// keepalive (earlycommit.go).
+func (st *streamState) sinceLastWrite() time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.lastWrite.IsZero() {
+		st.lastWrite = time.Now()
+		if cw, ok := st.w.(*commitWriter); ok {
+			if t := cw.sentAt(); !t.IsZero() {
+				st.lastWrite = t
+			}
+		}
+	}
+	return time.Since(st.lastWrite)
 }
 
 // copyResponseHeaders copies whitelisted upstream response headers.
@@ -103,19 +148,32 @@ func copyResponseHeaders(dst, src http.Header, sse bool) {
 }
 
 // relay streams the upstream body to the client. For SSE it flushes every
-// read and sends ": ping" comments at event boundaries while upstream is
-// quiet. Any body is cancelled after the idle timeout without data.
+// write and, at an event boundary, sends a keepalive (st.ping) once the
+// client has had nothing for the keepalive period. That is timed from comet's
+// last write, not from upstream's last read: a filter can turn minutes of
+// upstream bytes into nothing (Gemini: reasoning the client did not ask for,
+// a tool call's arguments until they close), and a proxy in front may drop a
+// connection idle for a few minutes. Any body is cancelled once upstream has
+// sent nothing for the idle timeout; keepalives do not count there.
 func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context.CancelFunc, pin streamFilter) error {
 	bp := copyBufs.Get().(*[]byte)
 	defer copyBufs.Put(bp)
 	buf := *bp
 	st.lastData.Store(time.Now().UnixNano())
+	since := st.sinceLastWrite()
 	if sse || s.cfg.IdleTimeout > 0 {
 		period := s.cfg.Keepalive
 		if !sse || period <= 0 || (s.cfg.IdleTimeout > 0 && s.cfg.IdleTimeout < period) {
 			period = s.cfg.IdleTimeout
 		}
 		if period > 0 {
+			first := period
+			if sse && s.cfg.Keepalive > 0 {
+				// due a keepalive period after the client's last byte, which
+				// may be well before relay began (an earlier search round,
+				// early commit)
+				first = min(first, max(s.cfg.Keepalive-since, 0))
+			}
 			// done (guarded by st.mu) ends the timer for good: Stop does not
 			// wait for a callback already running, and a callback must never
 			// write or re-arm after relay returned (the handler may be gone).
@@ -125,10 +183,13 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 				done = true
 				st.mu.Unlock()
 			}()
+			// The timer is made unarmed and armed only once tp holds it:
+			// first may be 0, and a callback that ran before the Store found
+			// no timer to re-arm, leaving the rest of the stream with neither
+			// keepalive nor idle timeout.
 			var tp atomic.Pointer[time.Timer]
-			tp.Store(time.AfterFunc(period, func() {
-				now := time.Now().UnixNano()
-				quiet := time.Duration(now - st.lastData.Load())
+			tm := time.AfterFunc(time.Hour, func() {
+				quiet := time.Duration(time.Now().UnixNano() - st.lastData.Load())
 				st.mu.Lock()
 				defer st.mu.Unlock()
 				if done {
@@ -139,21 +200,31 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 					cancel()
 					return
 				}
-				if sse && s.cfg.Keepalive > 0 && quiet >= s.cfg.Keepalive && st.boundary && time.Duration(now-st.lastPing) >= s.cfg.Keepalive {
-					st.lastPing = now
-					p := st.ping
-					if p == nil {
-						p = pingComment
+				next := period
+				if sse && s.cfg.Keepalive > 0 && !st.ended {
+					silent := time.Since(st.lastWrite)
+					switch {
+					case silent < s.cfg.Keepalive:
+						// due a keepalive period after the last write, not a
+						// whole period after this tick
+						next = min(next, s.cfg.Keepalive-silent)
+					case st.boundary:
+						p := st.ping
+						if p == nil {
+							p = pingComment
+						}
+						_ = st.writeLocked(p, true)
 					}
-					_ = st.writeLocked(p, true)
 				}
-				if t := tp.Load(); t != nil {
-					t.Reset(period)
-				}
-			}))
-			defer tp.Load().Stop()
+				tp.Load().Reset(next)
+			})
+			tp.Store(tm)
+			tm.Reset(first)
+			defer tm.Stop()
 		}
 	}
+	ender, _ := pin.(filterEnd)
+	ended := false
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
@@ -162,10 +233,12 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			if pin != nil {
 				chunk = pin.feed(chunk)
 			}
-			if len(chunk) > 0 {
-				if err := st.write(chunk, sse); err != nil {
+			last := !ended && ender != nil && ender.ended()
+			if len(chunk) > 0 || last {
+				if err := st.writeChunk(chunk, sse, last); err != nil {
 					return err
 				}
+				ended = ended || last
 			}
 		}
 		if rerr != nil {
@@ -179,7 +252,9 @@ func (s *server) relay(st *streamState, body io.Reader, sse bool, cancel context
 			}
 			if pin != nil {
 				if rest := pin.flush(err); len(rest) > 0 {
-					_ = st.write(rest, sse)
+					// the stream's last bytes (gemStream: the closing chunk
+					// or an error), unless a web search round follows
+					_ = st.writeChunk(rest, sse, ender == nil || ender.ended())
 				}
 			}
 			return err

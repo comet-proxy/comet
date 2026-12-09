@@ -679,7 +679,9 @@ func (s *server) withPings(st *streamState, fn func()) {
 		defer close(done)
 		fn()
 	}()
-	t := time.NewTicker(period)
+	// the first one is due a period after the client's last byte, which the
+	// round before may have written well before fn began
+	t := time.NewTimer(max(period-st.sinceLastWrite(), 0))
 	defer t.Stop()
 	for {
 		select {
@@ -687,11 +689,11 @@ func (s *server) withPings(st *streamState, fn func()) {
 			return
 		case <-t.C:
 			st.mu.Lock()
-			ok := st.boundary
-			st.mu.Unlock()
-			if ok {
-				_ = st.write(st.ping, true)
+			if st.boundary {
+				_ = st.writeLocked(st.ping, true)
 			}
+			st.mu.Unlock()
+			t.Reset(period)
 		}
 	}
 }
