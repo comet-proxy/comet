@@ -31,7 +31,7 @@
 #
 # Used by .github/workflows/client-identity.yml; it can be run by hand too.
 # SMOKE_API_BASE and SMOKE_GITHUB_API point comet at a fake, to test this script.
-set -euo pipefail
+set -Eeuo pipefail # -E: the ERR trap fires inside functions too
 # a bug or an unexpected tool failure in this script says nothing about the identity
 trap 'echo "smoke test: script error at line $LINENO" >&2; exit 2' ERR
 
