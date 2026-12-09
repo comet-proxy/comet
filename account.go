@@ -49,6 +49,12 @@ type account struct {
 	cred      atomic.Pointer[upstreamCred]
 	exchanged atomic.Bool // OAuth token Copilot refused as Bearer: exchanged for a short-lived Copilot token
 
+	// owner is the cache entry holding the account (clients.go): credential
+	// asks it whether the token is verified, and tells it what GitHub said.
+	// nil for an account made outside the cache, which has no first-time
+	// checks.
+	owner *clientAcct
+
 	lastUsed atomic.Int64
 	inflight atomic.Int32
 }
@@ -71,6 +77,10 @@ type githubClient struct {
 	apiBase string
 	cfg     *Config
 	now     func() time.Time
+
+	// first-time check slots, the server's (clients.go); nil: no limit
+	checks    checkSlots
+	checkWait time.Duration
 }
 
 var errCredRejected = errors.New("github credential rejected")
@@ -174,11 +184,18 @@ func (c *githubClient) pickAPIBase(a *account, got string) string {
 // cached one is missing, due for refresh, or force is set. Another instance's
 // credential in the shared cache is used when still fresh (not with force:
 // that follows a 401 on it).
+//
+// Asking GitHub for a token that is not verified is a first-time check
+// (firstCheck, clients.go): the slot is taken after exch, so the requests for
+// the same token wait on exch holding none, and it is held only while GitHub
+// answers. The answer is recorded on the owner: a credential verifies the
+// token, a rejection demotes it.
 func (a *account) credential(ctx context.Context, c *githubClient, force bool) (*upstreamCred, error) {
 	now := c.now()
 	if cr := a.cred.Load(); cr != nil && !force && now.Before(cr.refreshAt) {
 		return cr, nil
 	}
+	slotBy := time.Now().Add(c.checkWait) // the wait for exch counts against the wait for a slot
 	old := a.cred.Load()
 	a.exch.Lock()
 	defer a.exch.Unlock()
@@ -196,10 +213,16 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 				a.exchanged.Store(true) // never back to direct from here: reauth decided that
 			}
 			a.cred.Store(cr)
+			a.owner.noteVerdict(nil) // GitHub issued it to another instance
 			return cr, nil
 		}
 	}
-	cr, exchanged, err := a.fetchCredential(ctx, c, now)
+	held, err := c.firstCheck(ctx, a, slotBy)
+	if err != nil {
+		return nil, err // errCheckBusy: GitHub was not asked
+	}
+	cr, exchanged, err := a.fetchHeld(ctx, c, held)
+	a.owner.noteVerdict(err)
 	if err != nil {
 		if errors.Is(err, errCredRejected) {
 			c.shared.remove(a.gh)
@@ -212,6 +235,15 @@ func (a *account) credential(ctx context.Context, c *githubClient, force bool) (
 	})
 	a.cred.Store(cr)
 	return cr, nil
+}
+
+// fetchHeld is fetchCredential, giving back the first-time check slot
+// firstCheck took (held) as soon as GitHub has answered.
+func (a *account) fetchHeld(ctx context.Context, c *githubClient, held bool) (*upstreamCred, bool, error) {
+	if held {
+		defer c.checks.end(a)
+	}
+	return a.fetchCredential(ctx, c, c.now())
 }
 
 // fetchCredential asks GitHub for a credential and reports whether it came
