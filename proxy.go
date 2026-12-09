@@ -371,7 +371,11 @@ func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *fai
 }
 
 // attempt sends the request with one account and waits for response headers.
-// On success the caller owns resp.Body and must call cancel when done.
+// On success the caller owns resp.Body and must call cancel when done. The
+// caller holds a reference on bb for the whole call: the transport may ask
+// for the body again (GetBody) until it returns, so the caller may let go of
+// it only after that (dispatch: at a 2xx). Each copy handed to the transport
+// holds a reference of its own until it is sent or closed.
 func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, force bool) (*http.Response, context.CancelFunc, error) {
 	a.inflight.Add(1)
 	defer a.inflight.Add(-1)
@@ -395,25 +399,24 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	if timeout > 0 {
 		timer = time.AfterFunc(timeout, func() { timedOut.Store(true); cancel() })
 	}
-	rd := bb.reader()
-	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.upPath(), rd)
-	if err != nil {
-		rd.Close() // gives back the body reference reader() took
-		if timer != nil {
-			timer.Stop()
-		}
-		cancel()
-		return nil, nil, err
+	sent := &sends{bb: bb}
+	var resp *http.Response
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, cr.apiBase+ri.upPath(), nil)
+	if err == nil {
+		req.Body, err = sent.next()
 	}
-	req.ContentLength = int64(len(bb.b))
-	req.GetBody = func() (io.ReadCloser, error) { return bb.reader(), nil }
-	req.Header = s.buildHeaders(in, cr, ri)
-	resp, err := s.upstream.Do(req)
+	if err == nil {
+		req.ContentLength, req.GetBody = int64(len(bb.b)), sent.next
+		req.Header = s.buildHeaders(in, cr, ri)
+		resp, err = s.upstream.Do(req)
+	}
 	if timer != nil && !timer.Stop() && err == nil && timedOut.Load() {
 		// headers arrived exactly as the timer fired; treat as timeout
 		resp.Body.Close()
 		err = errors.New("upstream header timeout")
 	}
+	// No replay after this point: readers the transport dropped go now.
+	sent.done(err == nil)
 	if err != nil {
 		cancel()
 		if ctx.Err() == nil && timedOut.Load() {

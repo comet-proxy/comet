@@ -116,8 +116,12 @@ func (b *budget) inUse() int64 {
 }
 
 // bodyBuf is a reference-counted request body. The handler holds one
-// reference until it no longer needs to retry; every upstream attempt's body
-// reader holds one until the transport closes it.
+// reference until it can no longer send the body again (a 2xx answer's
+// headers, or the handler is done); every reader handed to the transport
+// holds one until it has given out the last byte or is closed, whichever
+// comes first. HTTP/2 closes a request body only when the response stream
+// ends, so a body that waited for Close stayed in memory and in the budget
+// for as long as its answer streamed.
 type bodyBuf struct {
 	b     []byte // current bytes sent upstream (may be an edited copy)
 	bufs  [][]byte
@@ -134,14 +138,33 @@ type bodyBuf struct {
 	room  int
 }
 
+// retain adds a reference. The caller must hold one already.
 func (bb *bodyBuf) retain() { bb.refs.Add(1) }
 
+// tryRetain adds a reference unless the last one is gone (the bytes may be
+// back in the pool), for a caller that holds none itself.
+func (bb *bodyBuf) tryRetain() bool {
+	for {
+		n := bb.refs.Load()
+		if n <= 0 {
+			return false
+		}
+		if bb.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// release drops a reference. The last one gives the buffers back to the
+// pool and the reservation back to the budget, and clears the slices: a
+// deferred closure or a request's GetBody may keep bb itself reachable for
+// as long as the answer streams, and must not keep the bytes with it.
 func (bb *bodyBuf) release() {
 	if bb.refs.Add(-1) == 0 && bb.freed.CompareAndSwap(false, true) {
 		for _, b := range bb.bufs {
 			putBuf(b)
 		}
-		bb.bufs = nil
+		bb.bufs, bb.b, bb.whole, bb.room = nil, nil, nil, 0
 		if bb.bud != nil {
 			bb.bud.release(bb.cost)
 		}
@@ -195,8 +218,9 @@ func (bb *bodyBuf) extendFront(start int) {
 // still be read by the transport (HTTP/2 can answer before the request body
 // is sent): it returns a new body holding nb (not pooled), charged to the same
 // budget without waiting, and drops the caller's reference on bb. bb, its
-// buffers and its reservation live on until the last earlier reader closes.
-// The caller must hold a reference on bb and use only the result afterwards.
+// buffers and its reservation live on until the last earlier reader is done
+// (read to the end or closed). The caller must hold a reference on bb and use
+// only the result afterwards.
 func (bb *bodyBuf) swap(nb []byte) *bodyBuf {
 	n := &bodyBuf{b: nb, bud: bb.bud, cost: int64(len(nb))}
 	n.refs.Store(1)
@@ -210,31 +234,116 @@ func (bb *bodyBuf) swap(nb []byte) *bodyBuf {
 // own registers an extra pooled buffer to free together with the body.
 func (bb *bodyBuf) own(b []byte) { bb.bufs = append(bb.bufs, b) }
 
+// bodyReader is one copy of the body handed to the transport. It drops its
+// reference as soon as it has given out the last byte, or when it is closed
+// before that; the transport may close it from another goroutine while it
+// reads (HTTP/2 does), hence the mutex. A read after Close fails rather than
+// touch bytes that may be back in the pool.
 type bodyReader struct {
-	bb   *bodyBuf
-	data []byte
-	off  int
-	once sync.Once
+	mu     sync.Mutex
+	bb     *bodyBuf // nil once the reference is dropped
+	data   []byte
+	off    int
+	closed bool
 }
 
+var (
+	errBodyClosed   = errors.New("request body reader closed")
+	errBodyReleased = errors.New("request body already released")
+)
+
 func (r *bodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, errBodyClosed
+	}
 	if r.off >= len(r.data) {
+		r.drop()
 		return 0, io.EOF
 	}
 	n := copy(p, r.data[r.off:])
 	r.off += n
+	if r.off == len(r.data) {
+		r.drop() // all of it is with the transport now
+	}
 	return n, nil
 }
 
 func (r *bodyReader) Close() error {
-	r.once.Do(r.bb.release)
+	r.mu.Lock()
+	r.closed = true
+	r.drop()
+	r.mu.Unlock()
 	return nil
 }
 
-// reader returns a fresh reader over the current bytes; Close releases it.
-func (bb *bodyBuf) reader() io.ReadCloser {
-	bb.retain()
-	return &bodyReader{bb: bb, data: bb.b}
+// drop gives back the reader's reference, once. r.mu is held.
+func (r *bodyReader) drop() {
+	if r.bb != nil {
+		r.bb.release()
+		r.bb, r.data = nil, nil
+	}
+}
+
+// reader returns a fresh reader over the current bytes, holding a reference
+// of its own until it is read to the end or closed. It fails once the last
+// reference is gone; a caller that holds one never sees that.
+func (bb *bodyBuf) reader() (*bodyReader, error) {
+	if !bb.tryRetain() {
+		return nil, errBodyReleased
+	}
+	return &bodyReader{bb: bb, data: bb.b}, nil
+}
+
+// sends hands out the readers of one upstream attempt: the request's own
+// body and every replay the transport asks for through GetBody (HTTP/2 after
+// GOAWAY or REFUSED_STREAM, a reused connection that died, a 307 or 308).
+// The transport closes every body it sends, but not always one it took from
+// GetBody and then had nowhere to send: HTTP/2 drops such a replay when no
+// connection is left to retry on (net/http then asks for another) and when
+// the request's context ends during its backoff. That reader would hold its
+// reference, and the body's reservation, for good; done closes it.
+type sends struct {
+	bb   *bodyBuf
+	mu   sync.Mutex
+	rs   []*bodyReader
+	over bool
+}
+
+// next is the attempt's GetBody. The attempt's caller holds a reference on
+// the body until done, so it does not fail before.
+func (s *sends) next() (io.ReadCloser, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.over {
+		return nil, errBodyReleased
+	}
+	r, err := s.bb.reader()
+	if err != nil {
+		return nil, err
+	}
+	s.rs = append(s.rs, r)
+	return r, nil
+}
+
+// done ends the attempt once the transport has returned: it asks for no
+// replay after that. With live set (it returned a response) the last reader
+// handed out is the body of the request that was answered, which the
+// transport may still be sending; it is left to the transport. Every other
+// reader belongs to a request that is over and is closed (a no-op for the
+// ones the transport closed or read to the end).
+func (s *sends) done(live bool) {
+	s.mu.Lock()
+	rs := s.rs
+	s.rs, s.over = nil, true
+	s.mu.Unlock()
+	if live && len(rs) > 0 {
+		rs = rs[:len(rs)-1]
+	}
+	for _, r := range rs {
+		r.Close()
+	}
 }
 
 var errTooLarge = errors.New("request body too large")

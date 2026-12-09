@@ -456,7 +456,8 @@ func alphaSearchPrompt(body []byte) string {
 
 // serveGeminiSearch serves a Gemini request whose tools include the emulated
 // search: it relays each round through one gemStream and, while the model
-// only calls web_search, searches and asks again. It owns bb.
+// only calls web_search, searches and asks again. It owns bb, and holds it
+// while a round streams: the next round's body is built from its bytes.
 func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp *http.Response, cancel context.CancelFunc, ri *reqInfo, le *logEntry, start time.Time, a *account, bb *bodyBuf) {
 	ctx := r.Context()
 	defer func() { bb.release() }()
@@ -559,7 +560,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		// The next body is charged like any request body (the wait for it
 		// keeps the stream alive). The previous one is released once the new
 		// reservation is held; its bytes and charge live on until an earlier
-		// reader still open is closed.
+		// reader still open is done (read to the end or closed).
 		turn := searchTurn(g.searchName, rd, results)
 		var nbb *bodyBuf
 		var berr error

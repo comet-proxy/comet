@@ -447,7 +447,7 @@ type streamState struct {
 - 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，任何错误都只能断开连接。
 - 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗，见 4.4），没有跨账号换号。
 - 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连接错误与首字节超时回 502。
-- 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。
+- 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。处理函数的引用留到 `Do` 返回之后，Transport 拿了却没用上的重放在这次尝试结束时关掉，见 6.2。
 
 | 超时 | 默认 | 说明 |
 |---|---|---|
@@ -483,14 +483,29 @@ type streamState struct {
 
 1. **单个上限**：`COMET_MAX_BODY`，默认 16MiB，超过回 413。有 `Content-Length` 时在读之前就拒绝。
 2. **总量预算**：`COMET_BODY_BUDGET`，默认 128MiB。读请求体前按 `Content-Length` 申请额度，申请不到则等待最多 5 秒，然后回 503。没有 `Content-Length` 的请求（分块上传）先申请 16 KiB，缓冲区每次扩容时再补申请增量，读完后归还差额；以前是一次申请单个上限，8 个卡住的分块上传就能占满默认预算。读请求体时有 30 秒无进展超时（每读到数据就顺延），慢但在动的上传不受影响。Gemini 入口要多留一份翻译后的副本：有 `Content-Length` 时在读请求体之前一起申请，避免持有一份额度再等另一份。`fileData` 下载的内容也计入预算。这是防止少量大图请求把小内存机器撑爆的唯一手段。
-3. **尽早释放**：请求体缓冲用引用计数。处理函数持有一个引用，直到确定不再重试（收到 2xx 响应头）；每次尝试的 body reader 持有一个引用，直到 Transport 调它的 `Close`。计数归零就归还缓冲和额度。这样一条持续几分钟的流不会一直占着它的请求体。
+3. **尽早释放**：请求体缓冲用引用计数。处理函数持有一个引用，直到确定不再重发（收到 2xx 响应头，或处理函数结束）；交给 Transport 的每个 body reader（请求自己的，和每次 `GetBody` 重放的）各持一个引用，读出最后一个字节或被 `Close` 时放掉，以先到者为准。计数归零就归还缓冲和额度，并清掉 `b`、`whole`、`bufs`：延迟执行的闭包和请求的 `GetBody` 在整条流期间都还引用着 `bodyBuf`，字节不能跟着它活下去。这样一条持续几分钟的流不会一直占着它的请求体。
+
+   以前 reader 只在 `Close` 时放掉引用，而 Go 的 HTTP/2 Transport 要等响应流结束才关请求体（HTTP/1.1 写完就关）。上游是 HTTP/2（Copilot 就是）时，每条流都把整个请求体和它的额度占到流结束；释放时也不清切片，闭包还拿着 `bodyBuf`，所以 HTTP/1.1 下额度回来了，内存还在。预算被已经在回答的流占满之后，新请求等 5 秒，然后拿到 503。12 条打开着、还在回答的流（`h2body_test.go`）：
+
+   | 情形 | 每条流占的堆 | 占用的预算 |
+   |---|---|---|
+   | 3 MiB 请求体，HTTP/2，修复前 | 3.2 MiB（Gemini 入口 3.6 MiB） | 36 MiB |
+   | 3 MiB 请求体，HTTP/1.1，修复前 | 3.1 MiB | 0 |
+   | 512 KiB 请求体，HTTP/2，修复前 | 1.2 MiB（整块 1 MiB 的池缓冲） | 6 MiB |
+   | 修复后，以上各种 | 0.09–0.19 MiB | 0 |
+
+   例外是有意的：开着 `COMET_WEB_SEARCH` 时，带搜索工具的 Gemini 请求在每一轮的流期间都留着它的请求体，因为下一轮的请求体要从这些字节拼出来（`nextRoundBody`，14.3）。
+
+   重发要求字节在可能重发的整段时间里都在。Transport 只在 `Do` 返回之前用 `GetBody` 要新的 reader（HTTP/2 收到 GOAWAY 或 REFUSED_STREAM、复用的连接已经断了、307/308）；同账号重试（重换 token、剥离 reasoning、清洗图片，4.4）也都在 `Do` 返回之后、处理函数放掉引用之前。所以某个 reader 读完放掉自己的引用时，处理函数的引用还在，重放拿到的是同样的字节。`reader()` 在计数已经归零时返回错误而不是把它加回 1，最后一个引用没了就再也拿不到 reader。Transport 可能在另一个 goroutine 里关掉正在读的 reader（HTTP/2 会），读和关用一把锁串起来；关掉之后再读返回错误，不会读到已经还给池的缓冲。
+
+   被丢下的重放：HTTP/2 Transport 从 `GetBody` 拿到 reader 之后，如果没有连接可用（GOAWAY 让唯一的连接作废，net/http 会再要一个 reader 去拨新连接），或者在退避等待时请求的 context 结束，就把这个 reader 扔掉，既不读也不 `Close`。以前它的引用永远不放，那份请求体的额度从此丢掉，每次 GOAWAY 撞上在途请求都会漏一份。现在一次尝试交出去的 reader 都记在 `sends` 里，`Do` 返回后，除了被应答的那个请求的 reader（最后交出去的那个，Transport 可能还在发它），其余全部关掉；`Do` 出错时全部关掉。
 
 额度始终跟着实际要发出的那份请求体走：
 
 - 主路径上改写需要拷贝时（5.3 的就地改写做不到时），`bodyBuf.replace` 立即归还原来的缓冲，额度调整为新请求体的长度。此时还没有任何 reader，旧字节也不再被引用。
 - 就地改写让请求体在前面变长时（`extendFront`），多出的字节（最多 64）不等待地记入预算。
 - 就地压实（`bodyBuf.compact`，5.3）后请求体仍在原来的缓冲里，只是变短：`b`、`whole`、`room` 指向新的位置（没有空位的请求体只截短 `b`），`bufs` 仍是整块缓冲，按容量归还到它的分级；额度按新旧长度之差调整，变短就立即归还差额，在前面变长的部分（最多 64 字节）不等待地记入。
-- 重试前生成的新请求体（`stripEncryptedReasoning` 剥离旧 reasoning、`cleanImages` 清洗图片）用 `bodyBuf.swap`：新建一个 `bodyBuf` 持有新字节，不等待地按其长度记入同一预算，并放掉处理函数对旧 `bodyBuf` 的引用。旧的那份连同它的缓冲和额度一直活到之前各次尝试的 reader 都 `Close` 为止，因为 HTTP/2 可能在请求体发完之前就回了响应，Transport 还在读它。以前重试时直接改 `bb.b`，额度仍按原请求体计，新字节的大小不进预算。
+- 重试前生成的新请求体（`stripEncryptedReasoning` 剥离旧 reasoning、`cleanImages` 清洗图片）用 `bodyBuf.swap`：新建一个 `bodyBuf` 持有新字节，不等待地按其长度记入同一预算，并放掉处理函数对旧 `bodyBuf` 的引用。旧的那份连同它的缓冲和额度一直活到之前各次尝试的 reader 都读完或被 `Close` 为止，因为 HTTP/2 可能在请求体发完之前就回了响应，Transport 还在读它。以前重试时直接改 `bb.b`，额度仍按原请求体计，新字节的大小不进预算。
 - 搜索循环每一轮的请求体（`search.go` 的 `nextRoundBody`）和普通请求体一样计入预算：拷贝之前先按新请求体的长度申请额度，等待最多 5 秒；拿到之后才放掉处理函数对上一轮 `bodyBuf` 的引用。新请求体是从上一轮的字节拷出来的，上一轮的 reader 也可能还没被 Transport 关掉，所以不能把上一轮的额度直接转给新的一轮（只申请差额），等待期间两份额度都占着。申请不到时按普通请求的方式拒绝（见 14.3）。以前每一轮用不计预算的 `newBodyBuf`，又放掉了原请求的额度，从第二轮起几 MB 的请求体在内存里、预算却显示为零。
 - 搜索请求本身（`webSearch`，几百字节加提示词）用 `sideBody`，和 `swap` 一样不等待地记入预算，不给搜索增加新的失败方式。
 
@@ -504,12 +519,15 @@ type bodyBuf struct {
     cost  int64 // 占用的预算额度
 }
 func (s *server) readBody(r *http.Request) (*bodyBuf, error)
-func (b *bodyBuf) retain()
-func (b *bodyBuf) release()                 // 归零时归还池与预算
-func (b *bodyBuf) reader() io.ReadCloser    // Close 时 release
+func (b *bodyBuf) retain()                  // 调用者自己已经持有一个引用
+func (b *bodyBuf) tryRetain() bool          // 计数已归零时不加，返回 false
+func (b *bodyBuf) release()                 // 归零时归还池与预算，清掉切片
+func (b *bodyBuf) reader() (*bodyReader, error) // 读出最后一个字节或 Close 时 release；计数已归零时返回错误
+func (s *sends) next() (io.ReadCloser, error)   // 一次尝试的 Body 与 GetBody
+func (s *sends) done(live bool)             // Do 返回后关掉被丢下的 reader
 func (b *bodyBuf) replace(out []byte)       // 换成 out，立即归还原缓冲，额度改为 len(out)
 func (b *bodyBuf) apply(edits []edit, pad bool) // 就地改写（补空格、压实），做不到时拷贝后 replace
-func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb，旧的等 reader 关完再释放
+func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb，旧的等 reader 读完或关掉再释放
 ```
 
 `readBody` 把请求体读到缓冲的第 64 字节处（`bodyHeadroom`），前面留给就地改写（5.3）。预算只按请求体本身的字节计，不计这 64 字节。
@@ -875,6 +893,8 @@ comet/
   gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
   *_test.go
   fakeupstream_test.go    # 假 GitHub 与假 Copilot
+  h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
+  bodyreader_test.go      # body reader 读完即放、提前关、并发关；sends 关掉被丢下的重放
   firstcheck_gaps_test.go # 首次检查（4.1）：检查失败后 30 秒内的洪水、/copilot_internal/user 的单飞与验证、降级；ghSim 是可设状态码、可扣住调用的假 GitHub
   firstcheck_demote_test.go # 首次检查（4.1）：被拒的 token 不因 GitHub 5xx 的刷新重新算作已验证
   firstcheck_cred_test.go # credential 自己的首次检查名额、noteVerdict 的状态转换
@@ -917,7 +937,8 @@ comet/
 `fakeupstream_test.go` 提供一个可编排的假上游，同时扮演 GitHub 和 Copilot：
 - `/copilot_internal/v2/token`、`/copilot_internal/user`。
 - `/models`（带 `supported_endpoints`）、`/chat/completions`、`/responses`、`/v1/messages`、`/embeddings`。
-- 每个 token 可设置一个响应脚本：状态码序列、`Retry-After`、响应头延迟、SSE 分块与块间延迟、中途断流。
+- 每个 token 可设置一个响应脚本：状态码序列、`Retry-After`、响应头延迟、SSE 分块与块间延迟、中途断流、扣住流直到测试放行、流中途重置。
+- 也能走 TLS 加 HTTP/2（`h2body_test.go` 的 `newH2Harness`），和 Copilot 一样。只走 HTTP/1.1 时，HTTP/2 才有的请求体生命周期问题测不出来（6.2）。
 - 记录收到的每个请求的头和体，供断言。
 
 必须覆盖的用例：
@@ -935,6 +956,7 @@ comet/
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404；淘汰先挑未验证的账号，有空闲的未验证账号时不动已验证的（`clients_evict_test.go`） |
 | 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等，用不带请求体的 GET 测，因为 net/http 要等请求体读完才察觉客户端断开（`firstcheck_test.go`）。第一次检查因 5xx、断连、超时失败后，30 秒内大量未验证 token 的请求：同时到达 GitHub 的不超过 4 个，其余等待后回 503（各协议形状、日志、计数），不用凭据的请求不问 GitHub，已验证的 token 始终照常；同一 token 的并发请求一次只问一次 GitHub；`/copilot_internal/user` 对同一新 token 的并发调用一次只有一个到达 GitHub，200 之后不再占名额、淘汰时与已验证的一组，401 照旧拒绝并退避；经它验证、后来被换 token 拒绝的账号降级；拉成功过目录、后来在处理函数里换 token 被拒的账号立即降级（`firstcheck_gaps_test.go`）。被拒的账号遇到 GitHub 502 的后台刷新仍是被拒、未验证，GitHub 重新接受后才恢复（`firstcheck_demote_test.go`）。`credential` 在名额全满时对未验证账号回 `errCheckBusy` 而不问 GitHub，后台刷新与已验证账号不占名额，名额在 GitHub 回答后归还；`noteVerdict` 的状态转换（`firstcheck_cred_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
+| 请求体生命周期 | 上游走 HTTP/2 时，12 条打开着、还在回答的流不占预算，每条流占的堆不超过 512 KiB（HTTP/1.1 同样）；GOAWAY 后 Transport 用 `GetBody` 的重放、重换 token 后的重发与原请求逐字节相同，剥离 reasoning、清洗图片的重发是改过的字节，应答期间预算都为 0；上游先回 2xx、请求体还卡在流控上时，被应答的那个 reader 留着字节和额度，上游后来收到的字节与原请求相同；正常结束、客户端中途断开、上游中途重置、上游报错之后预算归零；被丢下的重放不占预算；reader 读完即放、`Close` 幂等、与读并发时不读已归还的缓冲（`h2body_test.go`、`bodyreader_test.go`） |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
 | 泄漏检查 | 测试期间捕获全部日志输出与 `/stats`，断言不含任何测试 token 的子串 |
