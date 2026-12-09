@@ -188,11 +188,11 @@ type clientAccounts struct {
     buf []evictEnt   // 淘汰用的暂存，复用
 }
 func (c *clientAccounts) get(token string) *clientAcct   // 不是 GitHub token 时返回 nil
-func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*http.Request, bool)
+func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*clientAcct, bool) // 失败时已写好 401，返回 nil
 ```
 
 - 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
-- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号放进请求的 context。之后的 `handleGenerate`、`handleGemini`、`/v1/models`、搜索都从 context 取账号（`client(ctx)`），`reqInfo.acct` 指向它。
+- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号返回给路由，由路由作为参数交给处理函数（见下面「账号不再经 context 传递」），`reqInfo.acct` 指向它。
 - `get` 的顺序：先用 `classifyToken` 查前缀，再不加锁地查 `sync.Map`，只有没命中时才拿 `mu`、在锁内再查一次（同时到来的几个请求只建一个账号），然后 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次无锁查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
 - 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
 - 上限 1024 个账号。满了再来新 token 时，淘汰最久没用的四分之一空闲账号（`inflight` 为 0 的，按 `lastUsed` 排序）；在途的账号不淘汰。
