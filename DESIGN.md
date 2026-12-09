@@ -1018,7 +1018,7 @@ comet/
 ### 9.4 CI（`.github/workflows/ci.yml`）
 
 - 触发：push 与 pull request。
-- 步骤：`gofmt -l` 无输出；`shellcheck`；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x`（只确认基准能跑）；`python3 -m unittest`（`scripts/test_client_identity.py`）。
+- 步骤：`gofmt -l` 无输出；`shellcheck`；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x ./...`（只确认基准能跑）；`python3 -m unittest`（`scripts/test_client_identity.py`）。
 - 构建矩阵：`linux` 与 `darwin`，各 `amd64` 与 `arm64`，`CGO_ENABLED=0 go build`。
 - 静态链接守卫：linux 构建后用 `file` 断言产物是 statically linked。
 - 只用 `actions/checkout` 与 `actions/setup-go`。

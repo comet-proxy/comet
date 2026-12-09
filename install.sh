@@ -49,12 +49,12 @@ done
 case "$(uname -s)" in
 Linux) OS=linux ;;
 Darwin) OS=darwin ;;
-*) die "unsupported OS: $(uname -s) (build from source: go install github.com/$REPO/cmd/comet@latest)" ;;
+*) die "unsupported OS: $(uname -s) (build from source: go install github.com/$REPO/cmd/comet@latest; v0.8.0 and earlier: github.com/$REPO@<version>)" ;;
 esac
 case "$(uname -m)" in
 x86_64|amd64) ARCH=amd64 ;;
 aarch64|arm64) ARCH=arm64 ;;
-*) die "unsupported architecture: $(uname -m) (build from source: go install github.com/$REPO/cmd/comet@latest)" ;;
+*) die "unsupported architecture: $(uname -m) (build from source: go install github.com/$REPO/cmd/comet@latest; v0.8.0 and earlier: github.com/$REPO@<version>)" ;;
 esac
 
 # --- tools ---

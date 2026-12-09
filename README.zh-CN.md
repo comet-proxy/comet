@@ -42,6 +42,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把 Copilot 以 OpenAI�
 curl -fsSL https://raw.githubusercontent.com/comet-proxy/comet/main/install.sh | sh
 # 可选参数：sh -s -- --version v0.7.3 --dir ~/.local/bin --systemd [--single]
 # 也可以从源码装：go install github.com/comet-proxy/comet/cmd/comet@latest
+#   （v0.8.0 及更早的版本：go install github.com/comet-proxy/comet@v0.8.0）
 
 comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8787）
 ```

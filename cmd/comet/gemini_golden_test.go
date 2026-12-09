@@ -11,7 +11,7 @@ package main
 //
 // Regenerate (only when the output is meant to change):
 //
-//	COMET_UPDATE_GEMINI_GOLDEN=1 go test -run TestGeminiGolden .
+//	COMET_UPDATE_GEMINI_GOLDEN=1 go test -run TestGeminiGolden ./cmd/comet
 
 import (
 	"bytes"
