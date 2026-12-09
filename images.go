@@ -402,8 +402,10 @@ func (s *server) upstreamLimit(ep endpoint) int64 {
 }
 
 // fitImages makes the images of an upstream body acceptable to Copilot
-// (shrink, then trim). ep is the upstream endpoint. nil: nothing changed.
-func (s *server) fitImages(ctx context.Context, ep endpoint, b []byte) []byte {
+// (shrink, then trim). ep is the upstream endpoint. It returns the edits that
+// do so, for bodyBuf.apply (or applyEdits); nil: nothing to change. The reps
+// are new bytes, never pointing into b.
+func (s *server) fitImages(ctx context.Context, ep endpoint, b []byte) []edit {
 	if !s.cfg.ImageShrink && !s.cfg.ImageTrim {
 		return nil
 	}
@@ -413,7 +415,7 @@ func (s *server) fitImages(ctx context.Context, ep endpoint, b []byte) []byte {
 
 // fitImagesIf is fitImages for a caller that already knows whether b has the
 // image marker of ep (the proxy path: the request's marker pass).
-func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImage bool) []byte {
+func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImage bool) []edit {
 	if !mayImage || (!s.cfg.ImageShrink && !s.cfg.ImageTrim) {
 		return nil
 	}
@@ -538,7 +540,7 @@ func (s *server) fitImagesIf(ctx context.Context, ep endpoint, b []byte, mayImag
 	if over && int64(total) > limit {
 		logEvent("request still over Copilot's body limit after image fitting", "bytes", itoa(total), "limit", itoa(int(limit)))
 	}
-	return applyEdits(b, all, make([]byte, 0, total+64))
+	return all
 }
 
 // side returns the longer side of the image, 0 if unknown. PNG and GIF keep

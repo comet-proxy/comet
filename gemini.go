@@ -238,8 +238,21 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, model stri
 	if h := r.Header.Get("X-Session-Id"); h != "" {
 		ri.sess = hashStr(h)
 	}
-	if nb := s.fitImages(ctx, epChat, bb.b); nb != nil {
-		bb.replace(nb)
+	if es := s.fitImages(ctx, epChat, bb.b); es != nil {
+		// The translated body has no reader yet; the only offset into it kept
+		// past here is msgsEnd (search rounds append there), and the images
+		// lie in front of it: it moves by what the edits before it changed
+		// (their spans are offsets into the body before the edits, so they
+		// are compared with the old msgsEnd). Without headroom, compaction
+		// works when no edit grows the body before others have cut as much;
+		// otherwise apply copies.
+		bb.apply(es, false)
+		end := res.g.msgsEnd
+		for _, e := range es {
+			if e.end <= end {
+				res.g.msgsEnd += len(e.rep) - (e.end - e.start)
+			}
+		}
 	}
 	// the limit the translator wrote: no second scan of the translated body for it
 	le.init, le.upIn, le.maxOut = ri.initiator, int64(len(bb.b)), res.maxOut

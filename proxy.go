@@ -181,10 +181,14 @@ func (s *server) handleGenerate(w http.ResponseWriter, r *http.Request, ep endpo
 		}
 	}
 
-	if nb := s.fitImagesIf(r.Context(), ep, bb.b, mayImage); nb != nil {
-		bb.replace(nb) // still the sole holder
+	if es := s.fitImagesIf(r.Context(), ep, bb.b, mayImage); es != nil {
+		// Still the sole holder, no reader yet; findImages' spans die with
+		// fitImagesIf. A trimmed or shrunk image makes the body shorter:
+		// compacted in place (no padding: the bytes are applyEdits'), copied
+		// only when growth in front of the first cut exceeds the headroom.
+		bb.apply(es, false)
 		ri.marked = false
-		le.upIn = int64(len(nb))
+		le.upIn = int64(len(bb.b))
 	}
 
 	held = false // dispatch takes over the body reference
