@@ -10,7 +10,8 @@ import (
 )
 
 // Version strings Copilot checks. They age, so each can be overridden; the
-// CLI version in defUserAgent also follows npm unless pinned (clientver.go).
+// CLI version in defUserAgent and defAPIVersion also follow the published
+// client identity unless pinned (clientver.go), never going below these.
 const (
 	defUserAgent     = "copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown"
 	defIntegrationID = "copilot-developer-cli"

@@ -91,10 +91,10 @@ func captureLogs(t *testing.T) func() string {
 }
 
 func autoCfg(reg, dir string) *Config {
-	return &Config{UserAgent: defUserAgent, ClientAutoUpdate: true, NPMRegistry: reg, SharedDir: dir}
+	return &Config{UserAgent: defUserAgent, IntegrationID: defIntegrationID, ClientAutoUpdate: true, NPMRegistry: reg, SharedDir: dir}
 }
 
-// identCfg reads the identity file first, npm second.
+// identCfg follows the identity file; npm only after clientNPMAfter failures.
 func identCfg(reg *fakeRegistry, dir string) *Config {
 	return &Config{UserAgent: defUserAgent, APIVersion: defAPIVersion, IntegrationID: defIntegrationID, ClientAutoUpdate: true,
 		NPMRegistry: reg.srv.URL, IdentityURL: reg.srv.URL + "/identity", SharedDir: dir}
@@ -134,6 +134,10 @@ func TestAcceptClientVersion(t *testing.T) {
 		{"", "1.0.123", false},
 		{"latest", "1.0.123", false},
 		{"1.0. 124", "1.0.123", false},
+		{"1.0.0130", "1.0.123", false}, // leading zeros: not a version npm publishes
+		{"1.00.124", "1.0.123", false},
+		{"01.0.124", "1.0.123", false},
+		{"1.0.124", "1.0.0123", false},
 		{"1.0.124", "garbage", false},
 	} {
 		if got := acceptClientVersion(c.v, c.cur); got != c.ok {
@@ -245,40 +249,71 @@ func TestClientVersionShared(t *testing.T) {
 		t.Fatalf("b starts with %+v", *cur)
 	}
 
-	// b learns a later one; a takes it up at its next tick even while the
-	// file it reads still says less
+	// b learns a later one; a, which cannot reach the file, takes it up
 	reg.ident("1.0.126", "2026-11-02", defIntegrationID)
 	b.tick(ctx)
-	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
+	reg.identReply(500, "down")
 	a.tick(ctx)
 	if cur := a.cur.Load(); cur.version != "1.0.126" || cur.source != clientSrcShared || cur.apiVer != "2026-11-02" || cur.apiSource != clientSrcShared {
 		t.Fatalf("a after b's update: %+v", *cur)
 	}
 
-	// an npm-learned version is stored without touching the API version
-	reg.identReply(500, "down")
-	reg.latest("1.0.127")
+	// the file rolls back: whoever reads it follows, the shared file holds the
+	// file's values as they are, and a restart starts with them
+	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
+	b.tick(ctx)
+	if cur := b.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcIdentity || cur.apiVer != "2026-10-01" || cur.apiSource != clientSrcIdentity {
+		t.Fatalf("b after the rollback: %+v", *cur)
+	}
+	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
+		t.Fatalf("rollback stored %+v", got)
+	}
 	a.tick(ctx)
-	if got := readShared(file); got != (sharedIdent{"1.0.127", "2026-11-02"}) {
-		t.Fatalf("after npm fallback stored %+v", got)
+	if cur := a.cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
+		t.Fatalf("a after the rollback: %+v", *cur)
+	}
+	if cur := newClientIdent(identCfg(reg, dir)).cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
+		t.Fatalf("restart after the rollback: %+v", *cur)
 	}
 
-	// each field never goes back
-	a.storeShared(sharedIdent{"1.0.125", "2026-12-01"})
+	// npm only after clientNPMAfter failed checks in a row; its version is
+	// stored without touching the API version
+	reg.identReply(500, "down")
+	reg.latest("1.0.127")
+	reg.hits.Store(0)
+	for i := 1; i < clientNPMAfter; i++ {
+		a.tick(ctx)
+	}
+	if n := reg.hits.Load(); n != 0 {
+		t.Fatalf("npm asked after %d failures", clientNPMAfter-1)
+	}
+	a.tick(ctx)
+	if got := readShared(file); reg.hits.Load() != 1 || got != (sharedIdent{"1.0.127", "2026-10-01"}) {
+		t.Fatalf("after npm fallback (%d asks) stored %+v", reg.hits.Load(), got)
+	}
+
+	// what npm gives is merged: each field never goes back
+	a.storeShared(sharedIdent{"1.0.125", "2026-12-01"}, false)
 	if got := readShared(file); got != (sharedIdent{"1.0.127", "2026-12-01"}) {
 		t.Fatalf("merge: %+v", got)
 	}
-	a.storeShared(sharedIdent{"1.0.128", "2026-01-01"})
+	a.storeShared(sharedIdent{"1.0.128", "2026-01-01"}, false)
 	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
 		t.Fatalf("merge: %+v", got)
 	}
 	// invalid values never win; a garbled file is replaced
-	a.storeShared(sharedIdent{"v9.9.9", "2026-12-32"})
+	a.storeShared(sharedIdent{"v9.9.9", "2026-12-32"}, false)
+	a.storeShared(sharedIdent{CLIVersion: "1.0.0129"}, false)
 	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
 		t.Fatalf("invalid stored: %+v", got)
 	}
+	// the identity file's values replace, lower ones included
+	a.storeShared(sharedIdent{"1.0.124", "2026-10-01"}, true)
+	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
+		t.Fatalf("replace: %+v", got)
+	}
 	os.WriteFile(file, []byte("garbage"), 0o600)
-	a.storeShared(sharedIdent{CLIVersion: "1.0.126"})
+	a.storeShared(sharedIdent{CLIVersion: "1.0.126"}, false)
 	if got := readShared(file); got != (sharedIdent{CLIVersion: "1.0.126"}) {
 		t.Fatalf("garbled file kept: %+v", got)
 	}
@@ -348,11 +383,28 @@ func TestClientVersionPinned(t *testing.T) {
 		}
 	}
 
+	// a custom integration id is another client: no auto-update at all
 	t.Setenv("COMET_USER_AGENT", "")
 	t.Setenv("COMET_API_VERSION", "")
 	t.Setenv("COMET_CLIENT_AUTOUPDATE", "")
-	os.Unsetenv("COMET_CLIENT_IDENTITY_URL")
+	t.Setenv("COMET_CLIENT_IDENTITY_URL", reg.srv.URL+"/identity")
+	t.Setenv("COMET_INTEGRATION_ID", "my-integration")
+	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10"}`), 0o600)
+	reg.hits.Store(0)
+	reg.identHits.Store(0)
+	logs := captureLogs(t)
 	cfg, _ := loadConfig(nil)
+	ci := newClientIdent(cfg)
+	ci.tick(context.Background())
+	if cur := ci.cur.Load(); ci.auto || cur.ua != defUserAgent || cur.source != clientSrcDefault || cur.apiVer != defAPIVersion ||
+		cur.apiSource != clientSrcDefault || reg.hits.Load()+reg.identHits.Load() != 0 || logs() != "" {
+		t.Fatalf("custom integration id: auto=%v %+v, %d+%d asks", ci.auto, *cur, reg.identHits.Load(), reg.hits.Load())
+	}
+	t.Setenv("COMET_INTEGRATION_ID", "")
+	os.Remove(filepath.Join(dir, clientIdentFile))
+
+	os.Unsetenv("COMET_CLIENT_IDENTITY_URL")
+	cfg, _ = loadConfig(nil)
 	if !cfg.ClientAutoUpdate || cfg.UserAgentSet || cfg.APIVersionSet || cfg.NPMRegistry != reg.srv.URL || cfg.IdentityURL != defIdentityURL {
 		t.Fatalf("defaults: %+v", cfg)
 	}
@@ -432,11 +484,12 @@ func TestIdentityHeaders(t *testing.T) {
 		}
 	}
 
-	// a learned version reaches the next request
+	// a custom integration id turns the auto-update off (learned values
+	// reaching requests: TestIdentityHeadersAtomic)
 	reg.latest("1.0.130")
 	h.s.client.tick(context.Background())
-	if got := chat().Get("User-Agent"); got != "copilot/1.0.130 (client/github/cli linux v24.16.0) term/unknown" {
-		t.Errorf("after update, User-Agent = %q", got)
+	if got := chat().Get("User-Agent"); got != defUserAgent || reg.hits.Load() != 0 {
+		t.Errorf("custom integration id: User-Agent = %q, npm asked %d times", got, reg.hits.Load())
 	}
 
 	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/copilot_internal/user", nil)
@@ -474,8 +527,8 @@ func TestIdentityHeaders(t *testing.T) {
 	}
 	json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
-	if st.Client["version"] != "1.0.130" || st.Client["source"] != "auto" || st.Client["auto_update"] != true ||
-		!strings.HasPrefix(fmt.Sprint(st.Client["user_agent"]), "copilot/1.0.130 ") ||
+	if st.Client["version"] != "1.0.123" || st.Client["source"] != "default" || st.Client["auto_update"] != false ||
+		st.Client["user_agent"] != defUserAgent ||
 		st.Client["api_version"] != "2099-02-02" || st.Client["api_source"] != "env" {
 		t.Fatalf("/stats client: %v", st.Client)
 	}
@@ -536,13 +589,14 @@ func TestClientIdentityFile(t *testing.T) {
 	logs := captureLogs(t)
 	ctx := context.Background()
 	reg.latest("1.0.140")
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	fresh := func() *clientIdent {
 		c := newClientIdent(identCfg(reg, ""))
-		c.now = func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) }
+		c.now = func() time.Time { return now }
 		return c
 	}
 	id := func(ver, api, integ string) string {
-		return fmt.Sprintf(`{"cli_version":%q,"api_version":%q,"integration_id":%q}`, ver, api, integ)
+		return fmt.Sprintf(`{"cli_version":%q,"api_version":%q,"integration_id":%q,"verified_at":"2026-12-09T03:00:00Z"}`, ver, api, integ)
 	}
 	const integ = defIntegrationID
 	for _, c := range []struct {
@@ -551,23 +605,25 @@ func TestClientIdentityFile(t *testing.T) {
 		body      string
 		ver, api  string // after the tick
 		src, aSrc string
-		npm       bool   // the npm check ran
 		log       string // in the log
+		failed    bool   // logged as a failed check
 	}{
-		{"both newer", 200, id("1.0.130", "2026-11-01", integ), "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, false, `event="api version" old=2026-09-21 new=2026-11-01 source=identity`},
-		{"version newer only", 200, id("1.0.130", "2026-09-21", integ), "1.0.130", defAPIVersion, clientSrcIdentity, clientSrcDefault, false, `event="client version" old=1.0.123 new=1.0.130 source=identity`},
-		{"API version newer only", 200, id("1.0.123", "2026-11-01", integ), "1.0.123", "2026-11-01", clientSrcDefault, clientSrcIdentity, false, ""},
-		{"older: nothing, and no npm", 200, id("1.0.100", "2026-01-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, false, ""},
-		{"extra fields are ignored", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","package_sha512":"x","verified_at":"2026-12-09T03:00:00Z"}`, "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, false, ""},
-		{"changed integration id: nothing, no npm", 200, id("1.0.130", "2026-11-01", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, false, `integration_id=copilot-next in_use=copilot-developer-cli`},
-		{"bad date", 200, id("1.0.130", "2026-02-30", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "bad api_version"},
-		{"future date", 200, id("1.0.130", "2026-12-25", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "in the future"},
-		{"other major", 200, id("2.0.0", "2026-11-01", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "another major"},
-		{"pre-release", 200, id("1.0.130-1", "2026-11-01", integ), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "bad cli_version"},
-		{"no integration id", 200, id("1.0.130", "2026-11-01", ""), "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "no integration_id"},
-		{"bad JSON", 200, `{"cli_version":`, "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "not JSON"},
-		{"oversized", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","pad":"` + strings.Repeat("x", clientCheckMax) + `"}`, "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "too large"},
-		{"not found", 404, "", "1.0.140", defAPIVersion, clientSrcAuto, clientSrcDefault, true, "HTTP 404"},
+		{"both newer", 200, id("1.0.130", "2026-11-01", integ), "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, `event="api version" old=2026-09-21 new=2026-11-01 source=identity`, false},
+		{"version newer only", 200, id("1.0.130", "2026-09-21", integ), "1.0.130", defAPIVersion, clientSrcIdentity, clientSrcIdentity, `event="client version" old=1.0.123 new=1.0.130 source=identity`, false},
+		{"API version newer only", 200, id("1.0.123", "2026-11-01", integ), "1.0.123", "2026-11-01", clientSrcIdentity, clientSrcIdentity, "", false},
+		{"below the built-in: the built-in", 200, id("1.0.100", "2026-01-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "", false},
+		{"extra fields are ignored", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","package_sha512":"x","verified_at":"2026-12-09T03:00:00Z"}`, "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, "", false},
+		{"changed integration id", 200, id("1.0.130", "2026-11-01", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, `integration_id=copilot-next cli_version=1.0.130 api_version=2026-11-01 built_in=copilot-developer-cli`, false},
+		{"changed integration id, bad values", 200, id("x", "y", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, `integration_id=copilot-next cli_version=x`, false},
+		{"bad date", 200, id("1.0.130", "2026-02-30", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "bad api_version", true},
+		{"future date", 200, id("1.0.130", "2026-12-25", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "in the future", true},
+		{"other major", 200, id("2.0.0", "2026-11-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "another major", true},
+		{"pre-release", 200, id("1.0.130-1", "2026-11-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "bad cli_version", true},
+		{"leading zero", 200, id("1.0.0130", "2026-11-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "bad cli_version", true},
+		{"no integration id", 200, id("1.0.130", "2026-11-01", ""), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "no integration_id", true},
+		{"bad JSON", 200, `{"cli_version":`, "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "not JSON", true},
+		{"oversized", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","pad":"` + strings.Repeat("x", clientCheckMax) + `"}`, "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "too large", true},
+		{"not found", 404, "", "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "HTTP 404", true},
 	} {
 		reg.identReply(c.status, c.body)
 		reg.hits.Store(0)
@@ -579,37 +635,105 @@ func TestClientIdentityFile(t *testing.T) {
 			cur.ua != "copilot/"+c.ver+" (client/github/cli linux v24.16.0) term/unknown" {
 			t.Errorf("%s: %+v", c.name, *cur)
 		}
-		if npm := reg.hits.Load() > 0; npm != c.npm {
-			t.Errorf("%s: npm asked: %v", c.name, npm)
+		if n := reg.hits.Load(); n != 0 {
+			t.Errorf("%s: npm asked after one failure", c.name)
 		}
 		l := logs()
 		if !strings.Contains(l, c.log) {
 			t.Errorf("%s: log %q lacks %q", c.name, l, c.log)
 		}
-		if c.npm && !strings.Contains(l, `event="client identity check failed"`) {
-			t.Errorf("%s: failure not logged: %q", c.name, l)
+		if failed := strings.Contains(l, `event="client identity check failed"`); failed != c.failed {
+			t.Errorf("%s: logged as failed: %v: %q", c.name, failed, l)
 		}
 	}
 
-	// identity file and npm both down: nothing changes, both logged
-	reg.identReply(500, "x")
-	reg.reply(502, "x")
+	// the file is authoritative: an older one rolls back, also over npm's
 	ci := fresh()
-	ci.tick(ctx)
-	if cur := ci.cur.Load(); cur.version != "1.0.123" || cur.apiVer != defAPIVersion {
-		t.Fatalf("both down: %+v", *cur)
-	}
-	if l := logs(); !strings.Contains(l, "client identity check failed") || !strings.Contains(l, "client version check failed") {
-		t.Fatalf("both down logged as %q", l)
-	}
-
-	// an older file does not move the identity back after a newer one
 	reg.ident("1.0.131", "2026-11-02", integ)
 	ci.tick(ctx)
 	reg.ident("1.0.130", "2026-11-01", integ)
 	ci.tick(ctx)
-	if cur := ci.cur.Load(); cur.version != "1.0.131" || cur.apiVer != "2026-11-02" {
-		t.Fatalf("went back: %+v", *cur)
+	if cur := ci.cur.Load(); cur.version != "1.0.130" || cur.apiVer != "2026-11-01" || cur.source != clientSrcIdentity {
+		t.Fatalf("no rollback: %+v", *cur)
+	}
+	reg.ident("1.0.100", "2026-01-01", integ)
+	ci.tick(ctx)
+	if cur := ci.cur.Load(); cur.ua != defUserAgent || cur.source != clientSrcDefault || cur.apiVer != defAPIVersion || cur.apiSource != clientSrcDefault {
+		t.Fatalf("rolled back below the built-in: %+v", *cur)
+	}
+
+	// npm only after clientNPMAfter failed checks in a row; a success in
+	// between starts the count again
+	reg.identReply(500, "x")
+	reg.reply(502, "x")
+	reg.hits.Store(0)
+	ci = fresh()
+	failN := func(n int) {
+		for i := 0; i < n; i++ {
+			ci.tick(ctx)
+		}
+	}
+	failN(clientNPMAfter - 1)
+	reg.ident("1.0.124", "2026-10-01", integ)
+	ci.tick(ctx)
+	reg.identReply(500, "x")
+	failN(clientNPMAfter - 1)
+	if n := reg.hits.Load(); n != 0 {
+		t.Fatalf("npm asked %d times before %d failures in a row", n, clientNPMAfter)
+	}
+	logs()
+	ci.tick(ctx) // both down: nothing changes, both logged
+	if cur := ci.cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" || reg.hits.Load() != 1 {
+		t.Fatalf("both down: %+v, npm asked %d", *cur, reg.hits.Load())
+	}
+	l := logs()
+	if !strings.Contains(l, fmt.Sprintf(`event="client identity check failed" error="%s/identity: HTTP 500" failures=%d fallback=npm`, reg.srv.URL, clientNPMAfter)) ||
+		!strings.Contains(l, "client version check failed") {
+		t.Fatalf("both down logged as %q", l)
+	}
+	reg.latest("1.0.140")
+	ci.tick(ctx)
+	if cur := ci.cur.Load(); cur.version != "1.0.140" || cur.source != clientSrcAuto || cur.apiVer != "2026-10-01" {
+		t.Fatalf("npm fallback: %+v", *cur)
+	}
+	reg.ident("1.0.131", "2026-11-02", integ) // back: the file wins over npm
+	ci.tick(ctx)
+	if cur := ci.cur.Load(); cur.version != "1.0.131" || cur.source != clientSrcIdentity || ci.identFails != 0 {
+		t.Fatalf("file back: %+v, %d failures", *cur, ci.identFails)
+	}
+
+	// the other-integration warning: once per process, remote values clipped
+	ci = fresh()
+	long := strings.Repeat("z", 500)
+	reg.ident(long, "2026-11-01", "copilot-"+long)
+	logs()
+	ci.tick(ctx)
+	ci.tick(ctx)
+	l = logs()
+	if strings.Count(l, "integration id needs a comet release") != 1 || strings.Contains(l, strings.Repeat("z", 100)) {
+		t.Fatalf("other integration logged as %q", l)
+	}
+
+	// a stale file is followed and logged once, until a fresh one comes
+	stale := func(at string) {
+		reg.identReply(200, fmt.Sprintf(`{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":%q,"verified_at":%q}`, integ, at))
+	}
+	ci = fresh()
+	logs()
+	stale("2026-11-17T00:00:00Z") // 22 days
+	ci.tick(ctx)
+	ci.tick(ctx)
+	if l := logs(); strings.Count(l, `event="client identity is stale`) != 1 || !strings.Contains(l, "verified_at=2026-11-17T00:00:00Z") ||
+		ci.cur.Load().version != "1.0.130" {
+		t.Fatalf("stale: %q %+v", l, *ci.cur.Load())
+	}
+	stale("2026-11-19T00:00:00Z") // 20 days
+	ci.tick(ctx)
+	stale("")
+	ci.tick(ctx)
+	ci.tick(ctx)
+	if l := logs(); strings.Count(l, `event="client identity is stale`) != 1 || !strings.Contains(l, `verified_at=""`) {
+		t.Fatalf("fresh, then no verified_at: %q", l)
 	}
 }
 

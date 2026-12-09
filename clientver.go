@@ -9,13 +9,18 @@ package main
 // A scheduled workflow in comet's repository (.github/workflows/
 // client-identity.yml) extracts it from each stable CLI release, smoke-tests
 // the pair against Copilot and publishes it as client-identity.json; comet
-// reads that file daily. When the file cannot be had, the npm dist-tag
-// "latest" of @github/copilot still moves the UA's version (never the API
-// version, which npm cannot tell). Only forward, only within the built-in
-// major, and only the version token of the UA changes.
+// reads that file daily. The file is authoritative: its values are taken even
+// when lower than the ones in use (a rollback), never below the built-in
+// ones. Only when the file has failed on clientNPMAfter consecutive checks
+// does the npm dist-tag "latest" of @github/copilot move the UA's version
+// (never the API version, which npm cannot tell); what npm gives only moves
+// forward, within the built-in major. Only the version token of the UA
+// changes.
 //
 // COMET_USER_AGENT pins the UA and COMET_API_VERSION the API version, each on
-// its own; COMET_CLIENT_AUTOUPDATE=0 pins both to the built-in ones.
+// its own; COMET_CLIENT_AUTOUPDATE=0 pins both to the built-in ones, and so
+// does a custom COMET_INTEGRATION_ID (the published identity is the default
+// integration's).
 //
 // What is learned is kept in COMET_SHARED_DIR, so a restarted instance and its
 // sibling start with it, and each daily check reads it first, so values
@@ -46,6 +51,11 @@ const (
 	// an API version dated further ahead than this is a bad file, not a
 	// release (the margin covers time zones and the workflow's clock)
 	apiVerAhead = 48 * time.Hour
+	// the identity file's failed checks in a row (daily) before npm is asked:
+	// npm's version has not been smoke-tested, so it is a last resort
+	clientNPMAfter = 7
+	// a file verified longer ago than this means the workflow has stopped
+	identStaleAfter = 21 * 24 * time.Hour
 )
 
 // Sources of the client identity, as /stats shows them.
@@ -71,21 +81,24 @@ type clientIdent struct {
 
 	prefix, suffix string // the UA around its version token
 	base           string // built-in version: the floor and the major
-	integration    string // Copilot-Integration-Id in use
+	baseAPI        string // built-in API version: the floor
 	registry       string
 	identURL       string // "" = no identity file
 	dir            string // shared dir; "" = none
 	hc             *http.Client
 	now            func() time.Time
 
-	mu sync.Mutex // one check at a time (tests call tick directly)
+	mu          sync.Mutex // one check at a time (tests call tick directly); guards the fields below
+	identFails  int        // failed identity file checks in a row
+	warnedInteg bool       // the other-integration warning was logged
+	warnedStale bool       // the stale-file line was logged (until a fresh file)
 }
 
 // newClientIdent sets up the identity from cfg and takes up what an instance
 // stored before, so serving starts with it.
 func newClientIdent(cfg *Config) *clientIdent {
 	c := &clientIdent{registry: strings.TrimRight(cfg.NPMRegistry, "/"), identURL: cfg.IdentityURL,
-		dir: cfg.SharedDir, integration: cfg.IntegrationID, now: time.Now}
+		dir: cfg.SharedDir, baseAPI: cfg.APIVersion, now: time.Now}
 	if c.registry == "" {
 		c.registry = defNPMRegistry
 	}
@@ -99,7 +112,9 @@ func newClientIdent(cfg *Config) *clientIdent {
 		cur.apiSource = clientSrcEnv
 	}
 	c.cur.Store(cur)
-	if !cfg.ClientAutoUpdate {
+	// a custom integration id is another client: the published identity
+	// (the CLI's, tested with the default id) is not for it
+	if !cfg.ClientAutoUpdate || cfg.IntegrationID != defIntegrationID {
 		return c
 	}
 	_, apiOK := parseAPIVersion(cfg.APIVersion)
@@ -132,9 +147,18 @@ func splitUA(ua string) (prefix, ver, suffix string, ok bool) {
 	return p, ver, suffix, true
 }
 
+// plainVersion: X.Y.Z, decimal, no "v", no leading zeros (1.0.0130 is not a
+// version npm would publish; parseVersion, for comet's own tags, is laxer).
 func plainVersion(v string) bool {
-	_, ok := parseVersion(v)
-	return ok && !strings.HasPrefix(v, "v")
+	if _, ok := parseVersion(v); !ok || strings.HasPrefix(v, "v") {
+		return false
+	}
+	for _, f := range strings.Split(v, ".") {
+		if len(f) > 1 && f[0] == '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // acceptClientVersion: a plain stable X.Y.Z of the same major as cur, newer
@@ -142,12 +166,12 @@ func plainVersion(v string) bool {
 // older are refused: a mirror or a bad registry answer can never take the
 // version back or somewhere unknown.
 func acceptClientVersion(v, cur string) bool {
-	if !plainVersion(v) {
+	if !plainVersion(v) || !plainVersion(cur) {
 		return false
 	}
 	pv, _ := parseVersion(v)
-	pc, okc := parseVersion(cur)
-	return okc && pv[0] == pc[0] && newerVersion(v, cur)
+	pc, _ := parseVersion(cur)
+	return pv[0] == pc[0] && newerVersion(v, cur)
 }
 
 // parseAPIVersion takes exactly YYYY-MM-DD, a real date.
@@ -174,9 +198,9 @@ func acceptAPIVersion(v, cur string, now time.Time) bool {
 
 func (c *clientIdent) userAgent() string { return c.cur.Load().ua }
 
-// apply moves to ver and api where each is acceptable and not pinned ("" =
-// none offered); it reports whether anything changed. Both change in one
-// store.
+// apply moves forward to ver and api where each is acceptable and not
+// pinned ("" = none offered); it reports whether anything changed. Both
+// change in one store. For the shared file and npm.
 func (c *clientIdent) apply(ver, api, source string) bool {
 	old := c.cur.Load()
 	nu := *old
@@ -186,6 +210,34 @@ func (c *clientIdent) apply(ver, api, source string) bool {
 	if c.autoAPI && acceptAPIVersion(api, old.apiVer, c.now()) {
 		nu.apiVer, nu.apiSource = api, source
 	}
+	return c.swap(old, nu, source)
+}
+
+// follow takes the identity file's values (checked by identity) whatever the
+// ones in use, older included: the file can roll an identity back. Never
+// below the built-in values, and never over a pin.
+func (c *clientIdent) follow(d identityDoc) bool {
+	old := c.cur.Load()
+	nu := *old
+	if c.autoUA {
+		v, src := d.CLIVersion, clientSrcIdentity
+		if newerVersion(c.base, v) {
+			v, src = c.base, clientSrcDefault
+		}
+		nu.ua, nu.version, nu.source = c.prefix+v+c.suffix, v, src
+	}
+	if c.autoAPI {
+		a, src := d.APIVersion, clientSrcIdentity
+		if a < c.baseAPI {
+			a, src = c.baseAPI, clientSrcDefault
+		}
+		nu.apiVer, nu.apiSource = a, src
+	}
+	return c.swap(old, nu, clientSrcIdentity)
+}
+
+// swap stores nu in place of old and logs what changed.
+func (c *clientIdent) swap(old *clientUA, nu clientUA, source string) bool {
 	if nu == *old {
 		return false
 	}
@@ -199,8 +251,8 @@ func (c *clientIdent) apply(ver, api, source string) bool {
 	return true
 }
 
-// sharedIdent is the file in COMET_SHARED_DIR. Each field moves forward on
-// its own.
+// sharedIdent is the file in COMET_SHARED_DIR: the identity file's values as
+// they were, or, while it cannot be had, the version npm gave (forward only).
 type sharedIdent struct {
 	CLIVersion string `json:"cli_version,omitempty"`
 	APIVersion string `json:"api_version,omitempty"`
@@ -231,23 +283,11 @@ func (c *clientIdent) loadShared() {
 	}
 }
 
-// storeLearned stores what this instance learned itself (not pins, not what
-// it read from the shared file).
-func (c *clientIdent) storeLearned() {
-	cur := c.cur.Load()
-	var s sharedIdent
-	if cur.source == clientSrcIdentity || cur.source == clientSrcAuto {
-		s.CLIVersion = cur.version
-	}
-	if cur.apiSource == clientSrcIdentity {
-		s.APIVersion = cur.apiVer
-	}
-	c.storeShared(s)
-}
-
-// storeShared merges s into the file under the shared cache's lock: each
-// field only ever moves forward, and an invalid one (on either side) loses.
-func (c *clientIdent) storeShared(s sharedIdent) {
+// storeShared writes s to the file under the shared cache's lock. With
+// replace (the identity file's values, already checked) s is written as it
+// is, so siblings follow a rollback; otherwise (npm) s is merged in: each
+// field only moves forward, and an invalid one (on either side) loses.
+func (c *clientIdent) storeShared(s sharedIdent, replace bool) {
 	f := c.sharedFile()
 	if f == "" {
 		return
@@ -258,12 +298,16 @@ func (c *clientIdent) storeShared(s sharedIdent) {
 	defer lockFile(filepath.Join(c.dir, ".lock"))()
 	have := readShared(f)
 	out := have
-	if plainVersion(s.CLIVersion) && (!plainVersion(have.CLIVersion) || newerVersion(s.CLIVersion, have.CLIVersion)) {
-		out.CLIVersion = s.CLIVersion
-	}
-	_, okHave := parseAPIVersion(have.APIVersion)
-	if _, ok := parseAPIVersion(s.APIVersion); ok && (!okHave || s.APIVersion > have.APIVersion) {
-		out.APIVersion = s.APIVersion
+	if replace {
+		out = s
+	} else {
+		if plainVersion(s.CLIVersion) && (!plainVersion(have.CLIVersion) || newerVersion(s.CLIVersion, have.CLIVersion)) {
+			out.CLIVersion = s.CLIVersion
+		}
+		_, okHave := parseAPIVersion(have.APIVersion)
+		if _, ok := parseAPIVersion(s.APIVersion); ok && (!okHave || s.APIVersion > have.APIVersion) {
+			out.APIVersion = s.APIVersion
+		}
 	}
 	if out == have {
 		return
@@ -285,14 +329,16 @@ func (c *clientIdent) storeShared(s sharedIdent) {
 	}
 }
 
-// errOtherIntegration: the published identity is for another integration id.
-// The id is not learned (a new one means the CLI changed how it identifies,
-// which needs a comet release), and nothing else from that file is applied.
+// errOtherIntegration: the published identity is for another integration id
+// than comet's built-in one. The id is not learned (a new one means the CLI
+// changed how it identifies, which needs a comet release), and nothing else
+// from that file is applied.
 var errOtherIntegration = errors.New("integration id differs")
 
-// tick takes up what another instance stored, then reads the identity file,
-// and the npm dist-tags only when the file cannot be had. Failures are logged
-// and change nothing.
+// tick takes up what another instance stored, then follows the identity
+// file. npm is asked only when the identity file is off, or has failed on
+// clientNPMAfter checks in a row: what npm gives has not been smoke-tested.
+// Failures are logged and change nothing.
 func (c *clientIdent) tick(ctx context.Context) {
 	if !c.auto {
 		return
@@ -300,27 +346,38 @@ func (c *clientIdent) tick(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.loadShared()
-	fail := func(what string, err error) {
+	fail := func(what string, err error, kv ...string) {
 		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			logEvent(what, "error", err.Error())
+			logEvent(what, append([]string{"error", err.Error()}, kv...)...)
 		}
 	}
 	if c.identURL != "" {
 		d, err := c.identity(ctx)
 		switch {
 		case err == nil:
-			if c.apply(d.CLIVersion, d.APIVersion, clientSrcIdentity) {
-				c.storeLearned()
-			}
+			c.identFails = 0
+			c.checkFresh(d.VerifiedAt)
+			c.follow(d)
+			c.storeShared(sharedIdent{d.CLIVersion, d.APIVersion}, true)
 			return
 		case errors.Is(err, errOtherIntegration):
-			logEvent("client identity not applied: its integration id needs a comet release",
-				"integration_id", d.IntegrationID, "in_use", c.integration)
+			c.identFails = 0 // the file is there; it is comet that is behind
+			if !c.warnedInteg {
+				c.warnedInteg = true
+				logEvent("client identity not applied: its integration id needs a comet release",
+					"integration_id", clip([]byte(d.IntegrationID), 60), "cli_version", clip([]byte(d.CLIVersion), 40),
+					"api_version", clip([]byte(d.APIVersion), 40), "built_in", defIntegrationID)
+			}
 			return
 		case errors.Is(ctx.Err(), context.Canceled):
 			return
 		}
-		fail("client identity check failed", err)
+		c.identFails++
+		if c.identFails < clientNPMAfter || !c.autoUA {
+			fail("client identity check failed", err, "failures", fmt.Sprint(c.identFails))
+			return
+		}
+		fail("client identity check failed", err, "failures", fmt.Sprint(c.identFails), "fallback", "npm")
 	}
 	if !c.autoUA {
 		return
@@ -331,7 +388,23 @@ func (c *clientIdent) tick(ctx context.Context) {
 		return
 	}
 	if c.apply(v, "", clientSrcAuto) {
-		c.storeLearned()
+		c.storeShared(sharedIdent{CLIVersion: v}, false)
+	}
+}
+
+// checkFresh logs, once until a fresh file comes, that the identity file was
+// verified long ago: the publishing workflow has likely stopped. The file is
+// still followed.
+func (c *clientIdent) checkFresh(verifiedAt string) {
+	t, err := time.Parse(time.RFC3339, verifiedAt)
+	if err == nil && c.now().Sub(t) <= identStaleAfter {
+		c.warnedStale = false
+		return
+	}
+	if !c.warnedStale {
+		c.warnedStale = true
+		logEvent("client identity is stale: its publishing workflow may have stopped",
+			"verified_at", clip([]byte(verifiedAt), 40), "url", c.identURL)
 	}
 }
 
@@ -339,15 +412,22 @@ type identityDoc struct {
 	CLIVersion    string `json:"cli_version"`
 	APIVersion    string `json:"api_version"`
 	IntegrationID string `json:"integration_id"`
+	VerifiedAt    string `json:"verified_at"`
 }
 
-// identity fetches and checks the published identity file. A file that is
-// malformed, dated ahead, or for another major is an error (the npm check
-// takes over); one that is merely not newer is not.
+// identity fetches and checks the published identity file. A file for
+// another integration id gives errOtherIntegration, whatever else it holds;
+// one that is malformed, dated ahead, or for another major is an error.
 func (c *clientIdent) identity(ctx context.Context) (identityDoc, error) {
 	var d identityDoc
 	if err := c.getJSON(ctx, c.identURL, &d); err != nil {
 		return d, err
+	}
+	if d.IntegrationID == "" {
+		return d, fmt.Errorf("%s: no integration_id", c.identURL)
+	}
+	if d.IntegrationID != defIntegrationID {
+		return d, errOtherIntegration
 	}
 	if !plainVersion(d.CLIVersion) {
 		return d, fmt.Errorf("%s: bad cli_version %q", c.identURL, clip([]byte(d.CLIVersion), 40))
@@ -361,12 +441,6 @@ func (c *clientIdent) identity(ctx context.Context) (identityDoc, error) {
 	}
 	if t.After(c.now().Add(apiVerAhead)) {
 		return d, fmt.Errorf("%s: api_version %s is in the future", c.identURL, d.APIVersion)
-	}
-	if d.IntegrationID == "" {
-		return d, fmt.Errorf("%s: no integration_id", c.identURL)
-	}
-	if d.IntegrationID != c.integration {
-		return d, errOtherIntegration
 	}
 	return d, nil
 }
