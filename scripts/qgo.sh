@@ -7,13 +7,15 @@
 # Builds, tests and benchmarks from several checkouts, worktrees or sessions
 # on one machine wait for each other instead of running at once: one lock for
 # every checkout, low priority, limited parallelism. Temp files (GOTMPDIR,
-# TMPDIR, so t.TempDir too) go to the queue directory on disk, not to /tmp
-# (often a RAM disk shared with other services); what a killed run left there
-# is removed by a later run after half a day.
+# TMPDIR, so t.TempDir too) go to qgo-tmp in the queue directory on disk, not
+# to /tmp (often a RAM disk shared with other services); what a killed run
+# left there is removed by a later run after half a day. A qgo.sh started
+# under a qgo.sh run (go generate, a test helper) runs at once: its parent
+# holds the lock.
 #
 # COMET_QUEUE_DIR  lock and temp files (default ~/.cache/comet-queue)
 # GOMAXPROCS       default 4
-# GOFLAGS          -p=2 is put in front; a later -p wins
+# GOFLAGS          -p=2 is put in front of it (and of go env -w); a later -p wins
 #
 # The wait counts against the caller's own timeout. `lslocks` shows who holds
 # the lock; a process go started that outlives it keeps holding it.
@@ -21,16 +23,22 @@
 set -eu
 
 dir=${COMET_QUEUE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/comet-queue}
-mkdir -p "$dir/tmp"
-dir=$(cd "$dir" && pwd)
+mkdir -p "$dir/qgo-tmp"
+dir=$(CDPATH='' cd -- "$dir" && pwd)
 if ! command -v go >/dev/null 2>&1 && [ -x /usr/local/go/bin/go ]; then
   PATH="/usr/local/go/bin:$PATH"
   export PATH
 fi
-GOTMPDIR="$dir/tmp" TMPDIR="$dir/tmp"
+GOTMPDIR="$dir/qgo-tmp" TMPDIR="$dir/qgo-tmp"
 GOMAXPROCS=${GOMAXPROCS:-4}
-GOFLAGS="-p=2${GOFLAGS:+ $GOFLAGS}"
+if [ -z "${COMET_QGO_HELD:-}" ]; then
+  flags=$(go env GOFLAGS)
+  GOFLAGS="-p=2${flags:+ $flags}"
+fi
 export GOTMPDIR TMPDIR GOMAXPROCS GOFLAGS
+if [ -n "${COMET_QGO_HELD:-}" ]; then
+  exec nice -n 10 go "$@"
+fi
 
 if ! command -v flock >/dev/null 2>&1; then
   echo "qgo: no flock(1), running without the queue" >&2
@@ -43,5 +51,7 @@ if ! flock -n 9; then
   flock 9
 fi
 # the lock is held: no run of ours is using the temp dir
-find "$dir/tmp" -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+find "$dir/qgo-tmp" -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+COMET_QGO_HELD=1
+export COMET_QGO_HELD
 exec nice -n 10 go "$@"
