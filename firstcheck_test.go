@@ -416,9 +416,13 @@ func TestFirstCheckWaitEndsWithClient(t *testing.T) {
 	for range firstCheckMax {
 		h.s.checks <- struct{}{}
 	}
+	// A GET: net/http notices a client that leaves only once the request
+	// body has been read, and a handler waiting for a slot has not read it,
+	// so a POST would be ended by catalogWaitMax instead, not by the client.
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/v1/chat/completions", strings.NewReader(chatReq))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, h.srv.URL+"/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer gho_gone")
 	if resp, err := http.DefaultClient.Do(req); err == nil {
 		resp.Body.Close()
@@ -427,4 +431,7 @@ func TestFirstCheckWaitEndsWithClient(t *testing.T) {
 	eventually(t, "the handler to stop waiting", func() bool {
 		return strings.Contains(h.logs.String(), `err="first-time token checks busy"`)
 	})
+	if d := time.Since(start); d >= catalogWaitMax/2 {
+		t.Fatalf("the wait ended after %v: not when the client left", d)
+	}
 }

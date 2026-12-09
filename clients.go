@@ -46,7 +46,7 @@ type clientAcct struct {
 	catMu   sync.Mutex   // one fetch at a time
 	catAt   atomic.Int64 // unix nanos of the last fetch attempt, or of the last rejection
 	catGood atomic.Int64 // unix nanos of the last successful fetch
-	reject  atomic.Bool  // GitHub refused the token (401, 403, 404) when last asked; a catalog fetch failing otherwise clears it
+	reject  atomic.Bool  // GitHub refused the token (401, 403, 404) when it last gave a verdict; only an acceptance clears it
 	vouched atomic.Bool  // GitHub has answered 200 for the token: a credential came, or copilot_internal/user
 	userMu  sync.Mutex   // serveCopilotUser: one call at a time while the token is not verified
 }
@@ -455,9 +455,11 @@ func (s *server) loadCatalog(ctx context.Context, ca *clientAcct) error {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errCredRejected) {
 			logEvent("model catalog fetch failed", "acct", ca.a.id, "err", err.Error())
 		}
-		rejected := errors.Is(err, errCredRejected)
-		ca.reject.Store(rejected)
-		if rejected {
+		// a failure that is not a refusal tells nothing about the token: a
+		// token refused before stays refused (and not verified) until GitHub
+		// accepts it again
+		if errors.Is(err, errCredRejected) {
+			ca.reject.Store(true)
 			ca.a.dropCred()
 		}
 		return err
