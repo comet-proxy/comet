@@ -64,7 +64,7 @@ var scanExempt = map[string]string{
 // so adding one means changing this table and saying why in DESIGN.md 6.8.
 // A marker to look for does not need a new pass: add it to scanMarks.
 var hotScanBudget = map[string]int{
-	"body.go:reqInfo.markers":            1, // the request's one marker pass: image, unsupported parts, attachments
+	"body.go:reqInfo.markers":            1, // the request's one marker pass: image, unsupported parts, attachments; folded into scanRequest's scan (scanTopMarks) unless the attachment gate asks first
 	"body.go:initiator":                  1, // messages: content of the last message
 	"images.go:server.fitImages":         1, // the translated body of a Gemini request
 	"gemini_req.go:extractDataURLImages": 2, // per tool result text
