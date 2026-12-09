@@ -7,10 +7,10 @@
 # which then checks the published version. A major other than the built-in
 # one (config.go) fails the run: it needs a comet release. Otherwise, and on
 # Mondays or when dispatched with force (a canary), the check job extracts the
-# identity from the release and
-# smoke-tests it against Copilot through comet built from main; only when that
-# passes does the publish job commit client-identity.json to the orphan branch
-# client-identity. A failed smoke test publishes nothing and fails the run.
+# identity from the release and smoke-tests it against Copilot through comet
+# built from main; only when that passes does the publish job commit
+# client-identity.json to the orphan branch client-identity. A failed smoke
+# test publishes nothing and fails the run.
 #
 # Jobs: check reads the repository and holds the smoke-test secret; publish
 # can write to the repository and never sees the secret; keepalive re-enables
