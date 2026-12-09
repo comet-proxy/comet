@@ -246,6 +246,8 @@ Both download the release, check its SHA-256 and replace the binary, then run
 swap is refused while the previous old pair is still draining. Outside systemd,
 `comet update` only replaces the binary and tells you to restart.
 
+What each release changed, with upgrade notes: [CHANGELOG.md](CHANGELOG.md).
+
 comet does not terminate TLS. Put Caddy, nginx or a CDN in front of it. comet
 accepts h2c from such a proxy.
 
