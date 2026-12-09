@@ -803,7 +803,7 @@ comet/
   headers.go              # 上游请求头
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
-  inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位），见 5.3
+  inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
   markers.go              # 标记扫描：图片、不支持的内容块、附件三个预筛合成一遍，见 6.8
   modelid.go              # 模型名规范化与别名表
   stream.go               # relay、保活、空闲超时、尾窗口、item id 固定
@@ -859,7 +859,7 @@ comet/
 |---|---|
 | 凭据 | OAuth 走交换；PAT 不走交换且用 `userInfo` 的 `endpoints.api`；交换 404 回客户端 401；并发请求只交换一次；到期前刷新；纯文本错误体不被当成 JSON 错误 |
 | 请求头 | 两种凭据都带 CLI 身份；三个 id 同值；客户端发的值优先；客户端凭据头不转发；白名单之外的头不转发 |
-| 请求体 | 模型改名后其余字节逐字不变（就地改名时新值后面补空格，补足原片段长度，见 5.3）；就地改写的结果等于把短于片段的 `rep` 补空格后再 `applyEdits` 的结果，拒绝时缓冲不变（`inplace_test.go`）；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
+| 请求体 | 模型改名后其余字节逐字不变（就地改名时新值后面补空格，补足原片段长度，见 5.3）；就地改写的结果等于把短于片段的 `rep` 补空格后再 `applyEdits` 的结果，拒绝时缓冲不变（`inplace_test.go`）；就地压缩的结果与 `applyEdits` 逐字节相同，裁图、剔除大块内容后发往上游的字节与拷贝时一样（`compact_test.go`、`compact_e2e_test.go`）；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
 | 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
 | 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404 |
