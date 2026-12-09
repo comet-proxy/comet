@@ -61,15 +61,16 @@ var errBadJSON = errors.New("request body is not a JSON object")
 // once, by the top-level scan itself (ends holds what arrayEnds would return
 // for messages and input). On a generation request whose marker pass has not
 // run yet, the same pass also finds what ri.markers would (scanTopMarks), so
-// the body is read once. Not when the attachment group is wanted: three of
-// its words are not anchored at a quote and take a pass of their own; in the
-// proxy, the attachment gate has already run the marker pass by then.
+// the body is read once; when the attachment group is wanted and .docx" is
+// not in the body, its three words without a quote take a pass of their own
+// (attachWords), as in scanMarks. The proxy runs it on a fresh ri: once, and
+// once more on the new bytes when attachment conversion replaces them.
 func scanRequest(b []byte, ri *reqInfo, sessHeader string) error {
 	var m [kCount]member
 	var ends [kCount]arrEnds
 	const walk = 1<<kMessages | 1<<kInput
 	want := ri.want | imageMark(ri.ep)
-	if !ri.marked && want != 0 && want&mkAttach == 0 && ri.ep != epCount && ri.ep != epEmbeddings {
+	if !ri.marked && want != 0 && ri.ep != epCount && ri.ep != epEmbeddings {
 		marks, ok := scanTopMarks(b, m[:], ends[:], walk, want, topKeys[:]...)
 		if !ok {
 			return errBadJSON
@@ -248,12 +249,13 @@ func initiator(b []byte, ep endpoint, m *[kCount]member, ends *[kCount]arrEnds) 
 	return "user"
 }
 
-// markers runs the request's one marker pass (markers.go) and remembers the
-// result: the image marker of the endpoint, plus what the pipeline put in
-// ri.want. Whoever replaces or rewrites the body clears ri.marked, so that a
-// later call scans the new bytes. scanRequest usually leaves the result here
-// from its own top-level scan (scanTopMarks); the pass below then does not run.
-// bodyscan: hot: the marker pass of chat and messages requests while attachment conversion is on (its gate asks before scanRequest; scanRequest's own scan answers the others); image, unsupported-part and attachment gates share it
+// markers returns the result of the request's one marker pass (markers.go):
+// the image marker of the endpoint, plus what the pipeline put in ri.want.
+// scanRequest leaves it here from its own top-level scan (scanTopMarks) for
+// every chat, responses and messages request; the image, unsupported-part
+// and attachment gates all read it. Whoever replaces or rewrites the body
+// clears ri.marked, so that a later call scans the new bytes.
+// bodyscan: gated: a pass only while ri.marked is false and a group is wanted: scanRequest marks every chat, responses and messages request, embeddings want nothing, and the proxy asks nothing once it clears the mark
 func (ri *reqInfo) markers(b []byte) markSet {
 	if !ri.marked {
 		ri.marks, ri.marked = scanMarks(b, ri.want|imageMark(ri.ep)), true
