@@ -553,8 +553,9 @@ func (b *stallBody) Read([]byte) (int, error) {
 // first run must still find the timer and re-arm it, so a silent upstream is
 // cut by the idle timeout: armed before relay held it, a run that came first
 // left the stream with neither keepalive nor idle timeout.
+// Serial on purpose: 600 relays ticking every 2 ms starve the timing-sensitive
+// parallel keepalive tests if they overlap.
 func TestOverdueRelaysStillIdleCut(t *testing.T) {
-	t.Parallel()
 	s := &server{cfg: &Config{Keepalive: 2 * time.Millisecond, IdleTimeout: 8 * time.Millisecond}}
 	n := rounds(20000)
 	var missed atomic.Int32
@@ -567,7 +568,9 @@ func TestOverdueRelaysStillIdleCut(t *testing.T) {
 			defer func() { <-sem; wg.Done() }()
 			w := &flushDiscard{hdr: http.Header{}}
 			st := &streamState{w: w, rc: http.NewResponseController(w), boundary: true, lastWrite: time.Now().Add(-time.Second)}
-			body := &stallBody{stop: make(chan struct{}), d: 60 * time.Millisecond}
+			// Long enough that only a relay the idle timeout never cut runs into it,
+			// even when the host is loaded and callbacks run late.
+			body := &stallBody{stop: make(chan struct{}), d: 5 * time.Second}
 			var once sync.Once
 			if err := s.relay(st, body, true, func() { once.Do(func() { close(body.stop) }) }, nil); !errors.Is(err, errIdle) {
 				missed.Add(1)
