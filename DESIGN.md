@@ -820,11 +820,36 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 ### 7.2 `/stats`
 不需要 token，JSON。内容：
-- 进程：启动时间、版本、goroutine 数、堆内存、在途请求数、请求体预算占用。
+- 进程：启动时间、版本、goroutine 数、堆内存（`heap_alloc`、`sys`，取自下面 `runtime` 的同一份采样）、在途请求数、请求体预算占用。
 - 计数：按端点分的请求数、上游尝试结果、重试次数、各状态码次数、token 刷新结果、各可选功能的计数。
 - `accounts`：当前缓存的客户端账号数（一个数字）。
 - `stream_cuts`：没有以协议的最后一个事件结束、补了错误的透传流，按 `端点 原因` 计（5.8）。
+- `runtime`：运行时的状态，见下。
 - 不含任何单个账号的数据，永远不出现 token 或其任何片段。
+
+**`runtime`**（2026-12-09 加入，`runtimestats.go`）。数字取自 `runtime/metrics`，读的时候不停世界。原来每次 `/stats` 都调 `runtime.ReadMemStats`，它要停世界，轮询得越勤停得越多。一份采样保留 1 秒（`runtimeSampleEvery`），其间的轮询拿同一份，所以频繁轮询只花一次加锁和拷贝，数文件描述符（随描述符数线性）每秒最多一次。`sample_age_seconds` 是这份采样的年龄；顶层的 `heap_alloc`、`sys` 也来自它，含义与原来的 `MemStats.HeapAlloc`、`Sys` 相同，最多晚 1 秒。
+
+| 字段 | 含义 |
+|---|---|
+| `go_version`、`uptime_seconds` | Go 版本；进程运行的秒数 |
+| `gomaxprocs`、`gomemlimit_bytes`、`gogc_percent` | 生效中的设置。`gomemlimit_bytes` 为 9223372036854775807 表示没有限制；`gogc_percent` 为 -1 表示关闭 |
+| `goroutines` | `runtime.NumGoroutine()`，不含运行时自己的（go1.27 的 `/sched/goroutines:goroutines` 含） |
+| `heap_objects_bytes` | 堆上的对象，活的和还没清扫的死对象，同 `MemStats.HeapAlloc` |
+| `heap_inuse_bytes` | 在用的 span，同 `HeapInuse` |
+| `heap_objects` | 堆上的对象数 |
+| `heap_live_bytes`、`heap_goal_bytes` | 上一轮 GC 标记为活的字节；下一轮 GC 开始时的堆大小（GOGC 与 GOMEMLIMIT 一起决定） |
+| `memory_total_bytes` | 运行时映射的全部内存，同 `Sys` |
+| `alloc_bytes_total`、`alloc_objects_total` | 启动以来的累计分配；对象数含 tiny 对象，同 `TotalAlloc`、`Mallocs` |
+| `alloc_bytes_per_second`、`alloc_rate_seconds` | 与上一份采样之间的分配速率和这段间隔（第一份从进程启动算起）。轮询者共用采样，所以间隔是相邻两次采样之间，至少 1 秒 |
+| `gc_cycles` | 完成的 GC 轮数 |
+| `gc_pause_seconds` | 启动以来 GC 停世界暂停（每轮两次）的 `p50`、`p90`、`p99`、`max`，取运行时直方图里所在桶的上界 |
+| `gc_cpu_fraction`、`gc_cpu_fraction_busy` | 启动以来 GC 用的 CPU 占可用 CPU（GOMAXPROCS 乘时长，同 `MemStats.GCCPUFraction`）和占实际用掉的 CPU（去掉空闲）的比例。运行时在每轮 GC 结束时更新这几个数 |
+| `open_fds`、`fd_limit` | 只在 Linux 上有：打开的文件描述符数（`/proc/self/fd` 的项数，用 `getdents64` 数，不建名字；读不了时为 -1）；`RLIMIT_NOFILE` 的软上限 |
+| `sample_age_seconds` | 这份采样的年龄 |
+
+实测（arm64，GOMAXPROCS=4，`BenchmarkServeStats`，空闲的进程）：原来每次 `/stats` 40 µs、109 次分配、8.5 KB，停世界 1 次；现在用保留的采样 37 µs，取新采样 49 µs，约 123 次分配、12 KB（多出来的是 `runtime` 一节），都不停世界。轮询者自己的耗时差不多，省掉的是停世界：每次都要等所有在跑的 goroutine 停下，处理请求的也在内。`TestStatsDoNotStopTheWorld` 用 `/sched/pauses/total/other:seconds` 检查 `/stats` 不停世界（同一个计数里 `ReadMemStats` 每次加 1）。
+
+没有做：在 unix socket 上另开 pprof（默认关）。它要一个新的配置项、第二个监听器，以及对 socket 所在目录的属主与权限检查（同一台机器上的两个实例还要各用各的路径）；`net/http/pprof` 一被导入就把处理函数注册到 `http.DefaultServeMux`。这些风险超出了这次改动的范围。
 
 ### 7.3 `/metrics`
 不需要 token。手写 Prometheus 文本格式，十几个指标，一个函数拼字符串即可，不引入客户端库。
@@ -966,6 +991,8 @@ comet/
     models.go               # 单个账号的模型目录与 /v1/models；相同的列表在账号间共用一份，见 4.2
     count.go                # count_tokens 本地估算
     stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
+    runtimestats.go         # /stats 的 runtime 一节（runtime/metrics，采样保留 1 秒），见 7.2
+    fds_linux.go fds_other.go  # 打开的文件描述符数，只在 Linux 上数
     bufpool.go              # 分级缓冲池、bodyBuf、预算
     gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
     gemini_limits.go        # Gemini 请求翻译前的计数与上限，见 13.18
@@ -980,6 +1007,7 @@ comet/
     bench_test.go
     gemini_limits_test.go   # 13.18 的计数、上限、工作量与线性循环
     gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
+    runtimestats_test.go    # 7.2 的 runtime 一节：与 MemStats 一致、不停世界、采样保留；BenchmarkServeStats
     markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
     topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
     topmarks_ref_test.go    # 标记扫描并入之前的 scanRequest，作参照

@@ -7,8 +7,16 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+### 新增
+
+- `/stats` 增加 `runtime` 一节：goroutine 数、堆、累计分配与分配速率、GC 轮数、暂停分位数与
+  GC 占用的 CPU 比例、生效中的 GOMAXPROCS、GOMEMLIMIT 与 GOGC、运行时长，以及（Linux 上）
+  打开的文件描述符数。
+
 ### 变更
 
+- `/stats` 不再在每次轮询时停世界：数字改从 `runtime/metrics` 读，一份采样供之后一秒内的
+  轮询使用。`heap_alloc` 和 `sys` 含义不变，取自同一份采样。
 - Go 源码从仓库根目录移到 `cmd/comet/`，根目录只留文档、部署文件和脚本。从源码安装改用
   `go install github.com/comet-proxy/comet/cmd/comet@latest`。从下一个版本起，原来的根路径
   `github.com/comet-proxy/comet@latest` 不再能构建出 comet。

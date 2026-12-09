@@ -7,8 +7,17 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `/stats` has a `runtime` section: goroutines, heap, allocation totals and rate,
+  GC cycles, pause quantiles and CPU fraction, the GOMAXPROCS, GOMEMLIMIT and GOGC
+  in effect, uptime and, on Linux, open file descriptors.
+
 ### Changed
 
+- `/stats` no longer stops the world on every poll: its figures come from
+  `runtime/metrics`, and a sample serves the polls of the next second.
+  `heap_alloc` and `sys` keep their meaning and come from the same sample.
 - The Go sources moved from the repository root to `cmd/comet/`; the root keeps
   docs, deploy files and scripts. From source, install with
   `go install github.com/comet-proxy/comet/cmd/comet@latest`. From the next

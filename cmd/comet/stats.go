@@ -95,15 +95,17 @@ func (st *stats) observe(ep endpoint, le *logEntry) {
 	}
 }
 
+// serveStats answers /stats. Nothing in it stops the world: the memory
+// figures come from runtime/metrics (runtimeSnapshot, at most a second
+// old), heap_alloc and sys as MemStats.HeapAlloc and Sys had them.
 func (s *server) serveStats(w http.ResponseWriter) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	rt := runtimeSnapshot(time.Now())
 	doc := map[string]any{
 		"version":         version,
 		"uptime_seconds":  int(time.Since(s.started).Seconds()),
 		"goroutines":      runtime.NumGoroutine(),
-		"heap_alloc":      ms.HeapAlloc,
-		"sys":             ms.Sys,
+		"heap_alloc":      rt.HeapObjectsBytes,
+		"sys":             rt.MemoryTotalBytes,
 		"inflight":        s.stats.inflight.Load(),
 		"body_budget_use": s.bud.inUse(),
 		"retries":         s.stats.retries.Load(),
@@ -114,6 +116,8 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"stream_cuts":     s.stats.streamCuts.snapshot(),
 		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
+
+		"runtime": rt,
 	}
 	if s.client != nil {
 		doc["client"] = s.client.stats()

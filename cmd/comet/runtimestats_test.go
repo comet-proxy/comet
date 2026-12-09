@@ -1,0 +1,260 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"sync"
+	"testing"
+	"time"
+)
+
+// resample makes the next runtimeSnapshot take a sample (rtSampler is
+// global: tests that call it are not parallel).
+func resample() {
+	rtSampler.mu.Lock()
+	rtSampler.reads = 0
+	rtSampler.mu.Unlock()
+}
+
+// Every metric the runtime section reads is one this Go has, of the kind
+// it is read as: a renamed one would read as zero.
+func TestRuntimeMetricNames(t *testing.T) {
+	t.Parallel()
+	kinds := map[string]metrics.ValueKind{}
+	for _, d := range metrics.All() {
+		kinds[d.Name] = d.Kind
+	}
+	for i, name := range runtimeMetricNames {
+		want := metrics.KindUint64
+		switch i {
+		case rmGCPauses:
+			want = metrics.KindFloat64Histogram
+		case rmCPUGC, rmCPUIdle, rmCPUTotal:
+			want = metrics.KindFloat64
+		}
+		if k, ok := kinds[name]; !ok || k != want {
+			t.Errorf("%s: kind %v (known %v), want %v", name, k, ok, want)
+		}
+	}
+}
+
+// The figures are the ones runtime.ReadMemStats gives (taken right after
+// it, with the collector off: they move only by what sampling allocates),
+// and the settings are the ones in effect.
+func TestRuntimeSnapshotMatchesMemStats(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	// tiny objects (Mallocs counts them, /gc/heap/allocs:objects does not):
+	// 8 to a 16-byte block, so about 3500 counted only as tiny
+	tinySink = make([]*uint16, 4096)
+	for i := range tinySink {
+		tinySink[i] = new(uint16)
+	}
+	defer func() { tinySink = nil }()
+	runtime.GC()
+	runtime.GC() // a cycle that ended after the first: pauses and CPU classes are up to date
+	resample()
+	runtimeSnapshot(time.Now()) // the samples slice
+	resample()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	s := runtimeSnapshot(time.Now())
+	near := func(name string, got, want, slack uint64) {
+		t.Helper()
+		if got+slack < want || got > want+slack {
+			t.Errorf("%s = %d, MemStats %d", name, got, want)
+		}
+	}
+	near("heap_objects_bytes", s.HeapObjectsBytes, ms.HeapAlloc, 64<<10)
+	near("heap_inuse_bytes", s.HeapInuseBytes, ms.HeapInuse, 256<<10)
+	near("heap_objects", s.HeapObjects, ms.HeapObjects, 1000)
+	near("memory_total_bytes", s.MemoryTotalBytes, ms.Sys, 1<<20)
+	near("alloc_bytes_total", s.AllocBytesTotal, ms.TotalAlloc, 64<<10)
+	near("alloc_objects_total", s.AllocObjectsTotal, ms.Mallocs, 1000)
+	near("gc_cycles", s.GCCycles, uint64(ms.NumGC), 0)
+	if s.GCCPUFraction <= 0 || s.GCCPUFraction > s.GCCPUOfBusyTime || s.GCCPUOfBusyTime > 1 {
+		t.Errorf("gc_cpu_fraction %v, of busy time %v", s.GCCPUFraction, s.GCCPUOfBusyTime)
+	}
+	if p := s.GCPauseSeconds; p.P50 <= 0 || p.P50 > p.P90 || p.P90 > p.P99 || p.P99 > p.Max {
+		t.Errorf("gc_pause_seconds %+v", p)
+	}
+	if s.Goroutines == 0 || s.HeapLiveBytes == 0 || s.HeapGoalBytes < s.HeapLiveBytes || s.UptimeSeconds < 0 {
+		t.Errorf("goroutines %d, heap live %d, goal %d, uptime %d", s.Goroutines, s.HeapLiveBytes, s.HeapGoalBytes, s.UptimeSeconds)
+	}
+	gogc := debug.SetGCPercent(-1) // off here (-1): as the runtime has it
+	if s.GoVersion != runtime.Version() || s.GOMAXPROCS != uint64(runtime.GOMAXPROCS(0)) ||
+		s.GOMEMLIMIT != debug.SetMemoryLimit(-1) || s.GOGC != int64(gogc) {
+		t.Errorf("settings: %s %d %d %d, want %s %d %d %d", s.GoVersion, s.GOMAXPROCS, s.GOMEMLIMIT, s.GOGC,
+			runtime.Version(), runtime.GOMAXPROCS(0), debug.SetMemoryLimit(-1), gogc)
+	}
+}
+
+var tinySink []*uint16
+
+// otherPauses counts the stops of the world for anything but the collector
+// (runtime.ReadMemStats is one) since the start.
+func otherPauses() uint64 {
+	s := []metrics.Sample{{Name: "/sched/pauses/total/other:seconds"}}
+	metrics.Read(s)
+	var n uint64
+	for _, c := range s[0].Value.Float64Histogram().Counts {
+		n += c
+	}
+	return n
+}
+
+// Serving /stats, a new sample each time, does not stop the world (it
+// called runtime.ReadMemStats, which does, on every poll).
+func TestStatsDoNotStopTheWorld(t *testing.T) {
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	before := otherPauses()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if otherPauses() == before {
+		t.Fatal("ReadMemStats was not counted: no test")
+	}
+	const polls = 20
+	before = otherPauses()
+	for range polls {
+		resample()
+		rec := httptest.NewRecorder()
+		h.s.serveStats(rec)
+		if rec.Code != 200 {
+			t.Fatalf("/stats: %d", rec.Code)
+		}
+	}
+	if got := otherPauses() - before; got >= polls/2 {
+		t.Fatalf("%d polls of /stats stopped the world %d times", polls, got)
+	}
+}
+
+// A sample serves the polls within runtimeSampleEvery; the next one after
+// that is new, and its alloc rate is over the time since the one before.
+func TestRuntimeSnapshotCached(t *testing.T) {
+	resample()
+	t0 := time.Now()
+	s1 := runtimeSnapshot(t0)
+	_ = make([]byte, 1<<20)
+	s2 := runtimeSnapshot(t0.Add(runtimeSampleEvery / 2))
+	if rtSampler.reads != 1 || s2.AllocBytesTotal != s1.AllocBytesTotal || s2.SampleAgeSeconds != runtimeSampleEvery.Seconds()/2 {
+		t.Fatalf("within %v: %d samples taken, alloc %d then %d, age %v", runtimeSampleEvery, rtSampler.reads,
+			s1.AllocBytesTotal, s2.AllocBytesTotal, s2.SampleAgeSeconds)
+	}
+	s3 := runtimeSnapshot(t0.Add(3 * runtimeSampleEvery / 2))
+	if rtSampler.reads != 2 || s3.AllocBytesTotal < s1.AllocBytesTotal+1<<20 || s3.SampleAgeSeconds != 0 ||
+		s3.AllocRateSeconds != 1.5*runtimeSampleEvery.Seconds() ||
+		math.Abs(s3.AllocBytesPerSecond-float64(s3.AllocBytesTotal-s1.AllocBytesTotal)/s3.AllocRateSeconds) > 1 {
+		t.Fatalf("after %v: %d samples taken, alloc %d then %d, rate %v over %v s", runtimeSampleEvery, rtSampler.reads,
+			s1.AllocBytesTotal, s3.AllocBytesTotal, s3.AllocBytesPerSecond, s3.AllocRateSeconds)
+	}
+
+	// pollers at once (run with -race), through /stats
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range rounds(50) {
+				resp, err := http.Get(h.srv.URL + "/stats")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var st struct {
+					HeapAlloc uint64       `json:"heap_alloc"`
+					Sys       uint64       `json:"sys"`
+					Runtime   runtimeStats `json:"runtime"`
+				}
+				err = json.NewDecoder(resp.Body).Decode(&st)
+				resp.Body.Close()
+				if err != nil || st.Runtime.GoVersion == "" || st.HeapAlloc != st.Runtime.HeapObjectsBytes || st.Sys != st.Runtime.MemoryTotalBytes {
+					t.Errorf("/stats: %v %+v", err, st)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestPauseQuantiles(t *testing.T) {
+	t.Parallel()
+	inf := math.Inf(1)
+	for _, c := range []struct {
+		buckets []float64
+		counts  []uint64
+		want    gcPauseQts
+	}{
+		{[]float64{0, 1, 2, 3, inf}, []uint64{50, 40, 9, 1}, gcPauseQts{1, 2, 3, 3}},
+		{[]float64{0, 1, 2, 3, inf}, []uint64{0, 10, 0, 0}, gcPauseQts{2, 2, 2, 2}},
+		{[]float64{0, 1, 2, 3}, []uint64{5, 0, 5}, gcPauseQts{1, 3, 3, 3}},
+		{[]float64{0, 1, 2}, []uint64{0, 0}, gcPauseQts{}},
+	} {
+		if got := pauseQuantiles(&metrics.Float64Histogram{Counts: c.counts, Buckets: c.buckets}); got != c.want {
+			t.Errorf("%v %v: %+v, want %+v", c.buckets, c.counts, got, c.want)
+		}
+	}
+}
+
+// The count of open descriptors is the number of entries os.ReadDir finds
+// in /proc/self/fd, less the one it reads them with (read before and
+// after: other goroutines may open or close one meanwhile).
+func TestOpenFDs(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("counted on Linux only")
+	}
+	listed := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ents) - 1
+	}
+	var files []*os.File
+	for range 50 {
+		f, err := os.Open(os.Args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	before := listed()
+	n, limit := openFDs()
+	after := listed()
+	for _, f := range files {
+		f.Close()
+	}
+	closed, _ := openFDs()
+	if n < min(before, after) || n > max(before, after) || closed > n-48 || limit == 0 {
+		t.Fatalf("openFDs %d (%d after closing 50), /proc/self/fd lists %d, then %d; limit %d", n, closed, before, after, limit)
+	}
+}
+
+// BenchmarkServeStats: a poll of /stats, from the sample kept for
+// runtimeSampleEvery (cached) and taking a new one each time (sample).
+func BenchmarkServeStats(b *testing.B) {
+	h := newHarnessB(b)
+	for _, fresh := range []bool{false, true} {
+		name := "cached"
+		if fresh {
+			name = "sample"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			stw := otherPauses()
+			for i := 0; i < b.N; i++ {
+				if fresh {
+					resample()
+				}
+				h.s.serveStats(httptest.NewRecorder())
+			}
+			b.ReportMetric(float64(otherPauses()-stw)/float64(b.N), "stw/op")
+		})
+	}
+}
