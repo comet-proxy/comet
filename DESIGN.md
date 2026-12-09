@@ -63,7 +63,7 @@
 | `POST /v1/messages/count_tokens` | 无 | 本地估算，因为 Copilot 没有这个接口 |
 | `POST /v1/embeddings` | `/embeddings` | 透传 |
 | `GET /v1/models` | `/models` | 返回该客户端账号缓存的目录（见 4.2） |
-| `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | 用请求里的 GitHub token 透传，状态码和响应体原样返回；也接受 `Authorization: token …` |
+| `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | 用请求里的 GitHub token 透传，状态码和响应体原样返回；也接受 `Authorization: token …`；还没验证过的 token 受首次检查上限约束（见 4.1） |
 | `GET /healthz` | 无 | 不需要 token |
 | `GET /stats`、`GET /metrics` | 无 | 不需要 token，内容不含任何凭据或单个账号的数据 |
 
@@ -87,6 +87,7 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 - 请求里出现的所有值按顺序检查（Gemini 路径的 `x-goog-api-key`、`x-api-key`、`api-key`、`Authorization`、Gemini 路径的 `?key=`），取第一个带 GitHub token 前缀的。前缀之外的值（例如客户端默认填的 `sk-...`）直接忽略。
 - 没有任何 GitHub token：回 401，消息 `send your GitHub token (gho_, ghu_ or github_pat_) as the API key`。
 - GitHub 拒绝这个 token（换 token 或 `copilot_internal/user` 回 401、403、404，即 `errCredRejected`）：回 401，消息 `GitHub rejected the token, or the account has no Copilot access`。新 token 的第一个请求会先拉目录（顺带换 token，见 4.2），所以坏 token 通常在这一步就被发现。
+- 新 token 的这次检查（首次检查）全进程同时最多 4 个（见 4.1）。5 秒内等不到名额：回 503，带 `Retry-After: 5`，消息 `server busy, retry later`，OpenAI、Anthropic 形状的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`。已经验证过的 token 不受影响。
 - 401 按入口协议的错误形状输出（OpenAI、Anthropic 为 `authentication_error`，Gemini 为 `UNAUTHENTICATED`）。
 - 监听地址不再影响鉴权：回环与公网地址的行为相同，没有「无 key 拒绝启动」。没有有效 GitHub token 的请求拿不到任何上游资源。
 - 客户端的凭据头永远不原样转发给上游：OAuth token 只用于换 Copilot token；PAT 由 comet 按 3.1 放进上游请求的 `Authorization`。
@@ -192,19 +193,23 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 ```
 
 - 缓存的意义：换来的 Copilot token（单飞交换、按 3.3 刷新）和模型目录在同一 token 的请求之间复用，而不是每个请求都去 GitHub 换一次。
-- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2），然后把账号返回给路由，由路由作为参数交给处理函数（见下面「账号不再经 context 传递」），`reqInfo.acct` 指向它。
+- `admit` 在路由之后、并发检查之前执行：按 2.4 找出 GitHub token，`get` 取出或新建它的 `clientAcct`，更新 `lastUsed`，确保目录已加载（4.2；新 token 的这一步受下面的首次检查上限约束），然后把账号返回给路由，由路由作为参数交给处理函数（见下面「账号不再经 context 传递」），`reqInfo.acct` 指向它。
+- 首次检查的并发上限（2026-12-09 加入）：首次检查指请求为一个从没拉成功过目录的账号（`catGood == 0`）同步做的 GitHub 工作，即 `ensureCatalog` 里的第一次拉目录（顺带换 token），以及 `serveCopilotUser` 为这种账号调的 `copilot_internal/user`。全进程同时最多 4 个（`firstCheckMax`；`server.checks` 是容量为 4 的 channel，每个进程只有一个 `server`）。拿不到名额的请求最多等 5 秒（`firstCheckWait`），客户端断开就不再等；仍拿不到就回 503、`Retry-After: 5`，消息 `server busy, retry later`，按入口协议的形状（`writeError`：OpenAI、Anthropic 的 type 为 `overloaded_error`，Gemini 为 `UNAVAILABLE`；`/copilot_internal/user` 用 OpenAI 形状）。这次请求没有问 GitHub，所以不记 `catAt`，同一 token 的下一个请求重新排队。拒绝时写一行访问日志（`status=503`、`err="first-time token checks busy"`、账号 id）；POST 请求还按端点计入 `requests`（`<端点> 503`），和处理函数自己的拒绝一样。理由：以前没有上限，客户端带着大量编造的 `gho_…`、`ghu_…`、`github_pat_…` 就能让 comet 同时向 GitHub 发同样多的请求，可能让本机被 GitHub 限流，连累真实用户换 token。
+- 拉成功过目录的账号完全不受影响：`ensureCatalog` 的快路径不碰名额，后台刷新（`ensureCatalog` 里 `TryLock` 起的 goroutine、`maintain`）也不拿名额。
+- 锁的顺序是先 `catMu` 后名额。同一个新 token 的并发请求在 `catMu` 上排队，不占名额；排到时检查已经结束，直接用它的结果（成功；被拒则回 401；30 秒内因别的原因失败过则放行），所以仍然只问 GitHub 一次，检查比 5 秒还慢也不会被拒。只有拿着 `catMu` 的请求没等到名额而放弃时，下一个排到的请求才自己去等名额，最多等到它自己进来后的第 5 秒，不会叠加。持有名额的请求只等 GitHub，不等别的锁，所以不会死锁。`catalogWaitMax`（10 秒）从请求进入 `ensureCatalog` 起算，包含等名额的时间；名额最多等 5 秒，所以拉目录至少还剩 5 秒。
+- 持有名额期间账号的 `inflight` 加一，检查中的账号不会被淘汰；否则结果留在一个已经离开缓存的账号上，同一 token 的下一个请求还要再查一次。等名额的请求不加：等的请求可能很多，都算在途的话缓存就没有上限了。
 - `get` 的顺序：先用 `classifyToken` 查前缀，再不加锁地查 `sync.Map`，只有没命中时才拿 `mu`、在锁内再查一次（同时到来的几个请求只建一个账号），然后 `newAccount` 建账号（含 sha256 派生的短 id）。已缓存的 token 只付一次无锁查找，不分配。`presentedKeys` 小到能内联，候选凭据放在调用方栈帧里的定长数组上（`appendPresentedKeys`，最多 5 个）。`BenchmarkClientLookup` 从 635 ns / 104 B / 3 allocs 降到 198 ns / 0 B / 0 allocs（测量条件见 6.7）。
 - 前缀不对的值不进缓存，所以随便填的 key 不会占位置。
-- 上限 1024 个账号。满了再来新 token 时，淘汰最久没用的四分之一空闲账号（`inflight` 为 0 的，按 `lastUsed` 排序）；在途的账号不淘汰。
+- 上限 1024 个账号。满了再来新 token 时，淘汰最多四分之一的空闲账号（`inflight` 为 0 的），按 `lastUsed` 从旧到新；在途的账号不淘汰。2026-12-09 起只在一组里挑：有空闲的未验证账号（从没拉成功过目录，或之后被拒，即 `clientAcct.verified` 为假）时只淘汰它们，不够四分之一也不动已验证的；没有空闲的未验证账号时，才按原来的规则淘汰已验证的。这样大量新 token 只会互相挤掉，不会挤掉真实用户空闲的账号。没有采用「两组排在一起取前四分之一」：检查中的未验证账号在途，每轮空闲的未验证账号会比四分之一少几个，差额每轮都从已验证账号里补，持续的洪水会把真实用户一点点挤光。可淘汰的未验证账号只剩几个时，每次淘汰得少，下一次未命中很快又要扫一遍表；这时要淘汰的不到四分之一，不排序，只多一次 `Range`。
 - `maintain` 每 30 秒运行一次：丢弃空闲超过 1 小时的账号；对最近 30 分钟用过、2 分钟内到期的 OAuth 账号提前换 Copilot token（见 3.3），同一账号同时只有一个刷新在跑。
 - 被淘汰或丢弃的账号再来请求时重新建立，代价是一次换 token 和一次目录拉取。
-- 并发（2026-12-09 加入）：命中不再拿锁。`m` 是 `sync.Map`（Go 1.24 起是并发哈希前缀树，`Load` 无锁）；对 `m` 的每次改动（新建、淘汰、`sweep`）都在 `mu` 内，所以 `n` 精确，`list`、`sweep`、淘汰在 `mu` 内 `Range` 看到的是固定的一组条目，`count` 直接读 `n`。淘汰只挡住同时发生的其它未命中，不挡命中；它把空闲账号的 `lastUsed` 读一遍放进复用的暂存切片，用 `slices.SortFunc` 排序后删掉最旧的 n 个，与原来选中的账号相同（`clients_ref_test.go` 保留旧实现作对照），不再分配。`clients_bench_test.go` 实测（并发 4）：1024 个已缓存 token 的并发命中 `BenchmarkClientGetParallel` 76–122 → 10.2–10.9 ns；每 256 次查找来一个新 token、缓存已满的 `BenchmarkClientGetParallelChurn` 233–264 → 61–100 ns；单线程 `BenchmarkClientLookup` 不变（196–206 ns）。`sync.RWMutex` 只到 92–110 ns（读者计数所在的缓存行在核间来回），分 16 片的互斥锁 62–69 ns；写时复制的 `atomic.Pointer[map]` 命中最快（8 ns），但每个新 token 都要复制整张表，新 token 占 1/16 时每次查找 3.5–4.2 µs，所以没选。
+- 并发（2026-12-09 加入）：命中不再拿锁。`m` 是 `sync.Map`（Go 1.24 起是并发哈希前缀树，`Load` 无锁）；对 `m` 的每次改动（新建、淘汰、`sweep`）都在 `mu` 内，所以 `n` 精确，`list`、`sweep`、淘汰在 `mu` 内 `Range` 看到的是固定的一组条目，`count` 直接读 `n`。淘汰只挡住同时发生的其它未命中，不挡命中；它把空闲账号的 `lastUsed` 读一遍放进复用的暂存切片，用 `slices.SortFunc` 排序后删掉最旧的 n 个，与原来选中的账号相同（`clients_ref_test.go` 保留旧实现作对照；分组以后，在被选中的那一组里仍与旧实现相同，`clients_evict_test.go` 按组对照），不再分配。`clients_bench_test.go` 实测（并发 4）：1024 个已缓存 token 的并发命中 `BenchmarkClientGetParallel` 76–122 → 10.2–10.9 ns；每 256 次查找来一个新 token、缓存已满的 `BenchmarkClientGetParallelChurn` 233–264 → 61–100 ns；单线程 `BenchmarkClientLookup` 不变（196–206 ns）。`sync.RWMutex` 只到 92–110 ns（读者计数所在的缓存行在核间来回），分 16 片的互斥锁 62–69 ns；写时复制的 `atomic.Pointer[map]` 命中最快（8 ns），但每个新 token 都要复制整张表，新 token 占 1/16 时每次查找 3.5–4.2 µs，所以没选。
 - 账号不再经 context 传递（2026-12-09 改）：`admit` 返回 `(*clientAcct, bool)`，调用处把账号作为参数交给处理函数（`handleGenerate`、`handleGemini`、`serveModels`、`serveModel`、`serveGeminiModels`、`serveAlphaSearch`；两个 count_tokens 只做估算，不用账号）。原来每个请求的两次分配（`context.WithValue` 与 `r.WithContext` 复制整个 `http.Request`）因此省掉：`TestBodyAllocBudget` 里每种请求都少分配 368 B。
 
 ### 4.2 每个账号的模型目录（`models.go`）
 
 - 每个账号有自己的 `catalog`：不同账号（个人、Business、Enterprise）能用的模型不同，不再合并。
-- 新 token 的第一个请求同步等待 `GET {api}/models`（带 `OpenAI-Intent: model-access`），最多 10 秒。拉目录要先取凭据，所以 token 交换也在这一步完成；GitHub 拒绝 token 时这里回 401（见 2.4），并丢掉缓存的凭据。
+- 新 token 的第一个请求同步等待 `GET {api}/models`（带 `OpenAI-Intent: model-access`），最多 10 秒，等首次检查名额的时间也算在内（见 4.1）。拉目录要先取凭据，所以 token 交换也在这一步完成；GitHub 拒绝 token 时这里回 401（见 2.4），并丢掉缓存的凭据。
 - 拉取因网络等原因失败或超时时请求照常往下走，交给上游判断；30 秒内不再同步重试。
 - 拉成功后每 10 分钟在后台刷新一次（失败后 30 秒再试），请求不等待，继续用旧目录。
 - 这里用 `encoding/json` 完整解码：它不在热路径上，响应也小。
@@ -248,7 +253,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 
 ```
 客户端请求
-  1. 路由、方法检查；admit：取 GitHub token，找到或建立它的账号，新 token 先等目录（见 4.1、4.2）
+  1. 路由、方法检查；admit：取 GitHub token，找到或建立它的账号，新 token 先等目录（首次检查同时最多 4 个，见 4.1、4.2）
   2. 并发与请求体预算检查；把请求体读进池化缓冲
   3. scanRequest：一遍顶层扫描，得到 model、stream、会话键、initiator、vision 和待改写的片段
   4. 模型名解析（用该账号的目录）；按端点位掩码校验协议
@@ -534,7 +539,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 - `net/http` 自带的 `http.Server`，`MaxHeaderBytes` 64KB，`IdleTimeout` 120 秒，不设 `WriteTimeout`（流式响应由每次写的期限控制）。
 - 同时支持 HTTP/1.1 和明文 HTTP/2（`Server.Protocols` 打开 `UnencryptedHTTP2`），前置代理用 h2c 回源时一条连接即可承载全部流。
-- 并发上限 `COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现；超过立即回 503。
+- 并发上限 `COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现（`s.sem`）；超过立即回 503，带 `Retry-After: 1`，消息 `too many concurrent requests`。覆盖全部 POST 端点：chat、responses（含 compact）、messages、两个 count_tokens、embeddings、Gemini 的 `generateContent`、`streamGenerateContent`、`countTokens`，以及 `/v1/alpha/search`；拿到名额的请求计入 `stats.inflight`。GET 端点（模型列表、`/copilot_internal/user`、`/healthz`、`/stats`、`/metrics`）不占名额。名额在 `admit` 之后才拿，新 token 的首次检查另有上限（见 4.1）。`/v1/alpha/search` 以前在拿名额之前就返回，不受上限约束，也不计入 `inflight` 和 `requests`（2026-12-09 改，见 14.3）。
 - 路由用一个 `switch` 匹配路径，不用 `ServeMux` 的模式匹配，热路径上少一次分配。
 
 ### 6.6 热路径上不分配的地方
@@ -862,7 +867,8 @@ comet/
 | 请求体 | 模型改名后其余字节逐字不变（就地改名时新值后面补空格，补足原片段长度，见 5.3）；就地改写的结果等于把短于片段的 `rep` 补空格后再 `applyEdits` 的结果，拒绝时缓冲不变（`inplace_test.go`）；就地压缩的结果与 `applyEdits` 逐字节相同，裁图、剔除大块内容后发往上游的字节与拷贝时一样（`compact_test.go`、`compact_e2e_test.go`）；`stop` 字符串变列表；无 `tools` 时删 `tool_choice`；不支持的块被剔除；三种协议的 initiator 判定；vision 标记；无改写时发出的就是原字节 |
 | 扫描器 | 转义引号、嵌套、重复键、截断输入、超深嵌套；`FuzzScanTop` 与 `encoding/json` 的结果比对 |
 | 热路径守卫 | 整遍扫描与解码的调用都带 `// bodyscan:` 注释且 `hot` 的数量等于预算；各类请求的分配量不超过请求体的给定比例（见 6.8） |
-| 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404 |
+| 客户端账号 | 每个客户端的请求带的是它自己的 token；同一 token 共用一个账号、不同 token 不共用；非 GitHub 前缀的值不建账号；缓存不超过上限；`sweep` 丢弃空闲账号但不动在途的；目录里没有的模型回 404；淘汰先挑未验证的账号，有空闲的未验证账号时不动已验证的（`clients_evict_test.go`） |
+| 首次检查 | 同时最多 4 个到达 GitHub，其余等待后回 503 和 `Retry-After: 5`，各协议形状正确；名额空出后等待的请求继续；已验证的 token 在名额全满时照常通过；同一新 token 的并发请求只查一次且不被拒；检查中的账号不被淘汰；`/copilot_internal/user` 对未验证账号占名额、对已验证账号不占；客户端断开后不再等（`firstcheck_test.go`） |
 | 重试 | 402、429、5xx 原样返回不重试；400 不重试且原样返回；响应头写出后断流不重试；OAuth 的 401 同账号重换一次；旧 reasoning 的 401 剥离后重发一次 |
 | 流 | 字节级逐字透传；保活只出现在事件边界；空闲超时断开；客户端断开后上游请求被取消；慢客户端不造成无界积压 |
 | 凭据提取 | 三种写法都能取到 GitHub token；没有 GitHub token 回 401；GitHub 拒绝 token 回 401 |
@@ -1934,7 +1940,7 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - **下一轮申请不到预算**：等待 5 秒后仍不够（或新请求体比整个预算还大）时，不再发下一轮。非流式客户端还没收到任何响应，回 503、`Retry-After: 5`，消息与普通请求相同（"server busy, retry later"，Gemini 错误格式）；流式响应已经开始，改不了状态码，和后续轮次上游失败时一样在流里发一个错误事件（code 503）后结束。访问日志的 err 记为 `web search follow-up: request body budget exhausted`。等待期间客户端断开则直接结束。
 - **对客户端的输出**：流式时同一个 gemStream 跨轮继续输出，搜索和等待期间发保活。非流式时用 collect 模式，最后合并成一个 GenerateContentResponse。最终块带 `groundingMetadata`（`webSearchQueries` 和 `groundingChunks`），usage 是各轮之和再加上搜索模型的 token。
 - **搜索本身**：用客户端自己的账号经 `sendSide` 调用 `/responses`，模型是 `COMET_SEARCH_MODEL`，带 `web_search` 工具、`store:false`；摘要取输出文本，来源取 `url_citation` 标注。
-- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。请求体上限仍是 1 MiB（不跟 `COMET_MAX_BODY`），读取方式与其它入口相同（`readBody`：池化缓冲、读取停滞超时），读取期间计入请求体预算（见 6.2）；解析出搜索要用的字段、拼好提示词后立即归还，搜索期间只占搜索请求本身的预算。读不到时：超过 1 MiB 回 413，5 秒内申请不到预算（或请求体比整个预算还大）回 503、`Retry-After: 5`，其它读取失败回 400；错误格式不变（`{"error":{"message","type":"invalid_request_error"}}`）。
+- **Codex**：`POST /v1/alpha/search` 也用同样的方式搜索，响应格式为 `{output, results[{type:text_result, ref_id, url, title}]}`。请求体上限仍是 1 MiB（不跟 `COMET_MAX_BODY`），读取方式与其它入口相同（`readBody`：池化缓冲、读取停滞超时），读取期间计入请求体预算（见 6.2）；解析出搜索要用的字段、拼好提示词后立即归还，搜索期间只占搜索请求本身的预算。读不到时：超过 1 MiB 回 413，5 秒内申请不到预算（或请求体比整个预算还大）回 503、`Retry-After: 5`，其它读取失败回 400；错误格式不变（`{"error":{"message","type":"invalid_request_error"}}`）。和其它 POST 端点一样受并发上限约束（见 6.5，2026-12-09 起）：`admit` 之后拿 `s.sem` 的名额，满了立即回 503、`Retry-After: 1`，消息 `too many concurrent requests`，格式同上；运行期间计入 `stats.inflight`，结束后按状态码计入 `requests`（`alpha_search <状态码>`，`/metrics` 里是 `endpoint="alpha_search"`）。处理函数自己的日志不变，状态码由一个只记状态的 `statusWriter` 取得（它实现 `Unwrap`，读取停滞超时照常生效）。
 - **实测**（gemini-3.8-flash，搜索模型 gpt-6-luna）：问最近一场 F1 大奖赛，模型搜了两次，答出 2026-11-29 卡塔尔站的结果。每次搜索约 6 秒、0.9 万到 1.5 万 token。用 gpt-5.4-nano 做搜索模型时答出的是 2024 年的旧结果，所以默认改成 gpt-6-luna。流式和非流式都验证过，客户端看不到隐藏的函数调用。
 
 ### 14.4 媒体

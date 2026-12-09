@@ -25,6 +25,19 @@ const (
 	catalogWaitMax = 10 * time.Second // first request of a new token waits this long for the list
 )
 
+// A first-time check is the GitHub work a request does for an account that
+// has never fetched its model list (catGood == 0): the first fetch in
+// ensureCatalog (which also exchanges the token) and serveCopilotUser's call.
+// Without a bound, a client sending many made-up tokens makes one GitHub call
+// per token at once, which can get this host rate-limited by GitHub. Package
+// variables so tests can shorten them; newServer reads them.
+var (
+	firstCheckMax  = 4               // first-time checks at once, across the process
+	firstCheckWait = 5 * time.Second // a request waits this long for one to end, then gets 503
+)
+
+var errCheckBusy = errors.New("first-time token checks busy")
+
 // clientAcct is one client token's account and model list.
 type clientAcct struct {
 	a       *account
@@ -52,9 +65,15 @@ type clientAccounts struct {
 }
 
 type evictEnt struct {
-	k    string
-	used int64
+	k        string
+	verified bool // has fetched its model list and was not rejected since
+	used     int64
 }
+
+// verified reports whether the account has had a successful catalog fetch
+// and has not been found rejected since. Eviction drops the others first, so
+// tokens nobody has vouched for cannot push out the accounts of real users.
+func (ca *clientAcct) verified() bool { return ca.catGood.Load() != 0 && !ca.reject.Load() }
 
 // get returns the token's account, creating it on first sight; nil if the
 // value is not a GitHub token. A cached token costs one lock-free lookup: the
@@ -84,25 +103,41 @@ func (c *clientAccounts) get(token string) *clientAcct {
 	return ca
 }
 
-// evictLocked drops up to n of the least recently used idle accounts. It
+// evictLocked drops up to n idle accounts, the least recently used first as
+// before, but from one group: the accounts not verified while any of them is
+// idle, the verified ones only when none is. So new tokens evict each other
+// and leave real users' accounts alone, even when fewer than n of them are
+// idle (some are being checked). Accounts in flight are never dropped. It
 // runs under mu, which only other misses wait for; lookups of cached tokens
-// go on meanwhile. Each account's inflight and lastUsed are read once, as
-// before; ties in lastUsed at the cut are broken arbitrarily, as before.
+// go on meanwhile. Each account's inflight, state and lastUsed are read
+// once; ties in lastUsed at the cut are broken arbitrarily, as before.
 func (c *clientAccounts) evictLocked(n int) {
-	es := c.buf[:0]
+	all, unverified := c.buf[:0], 0
 	c.m.Range(func(k, v any) bool {
-		if a := v.(*clientAcct).a; a.inflight.Load() == 0 {
-			es = append(es, evictEnt{k.(string), a.lastUsed.Load()})
+		ca := v.(*clientAcct)
+		if a := ca.a; a.inflight.Load() == 0 {
+			e := evictEnt{k.(string), ca.verified(), a.lastUsed.Load()}
+			if !e.verified {
+				unverified++
+			}
+			all = append(all, e)
 		}
 		return true
 	})
-	slices.SortFunc(es, func(x, y evictEnt) int { return cmp.Compare(x.used, y.used) })
-	for _, e := range es[:min(len(es), n)] {
+	es := all
+	if unverified > 0 && unverified < len(es) {
+		es = slices.DeleteFunc(es, func(e evictEnt) bool { return e.verified })
+	}
+	if len(es) > n {
+		slices.SortFunc(es, func(x, y evictEnt) int { return cmp.Compare(x.used, y.used) })
+		es = es[:n]
+	}
+	for _, e := range es {
 		c.m.Delete(e.k)
 		c.n.Add(-1)
 	}
-	clear(es) // keep no tokens alive in the scratch
-	c.buf = es[:0]
+	clear(all) // keep no tokens alive in the scratch
+	c.buf = all[:0]
 }
 
 func (c *clientAccounts) list() []*clientAcct {
@@ -171,8 +206,9 @@ func hasGeminiCreds(r *http.Request) bool {
 // caller hands to the handler as an argument: putting it in the request's
 // context would cost a context node and a copy of the request on every
 // request. comet checks nothing itself; it only answers 401 when there is no
-// GitHub token to send, or when GitHub refuses the one sent. On false the
-// error has been written and the account is nil.
+// GitHub token to send, or when GitHub refuses the one sent, and 503 when a
+// new token's first check found no free slot (see ensureCatalog). On false
+// the error has been written and the account is nil.
 func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*clientAcct, bool) {
 	gemini := ep == epGemini || ep == epGeminiCount
 	typ := "authentication_error"
@@ -189,17 +225,78 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 		s.writeError(w, ep, 401, typ, "send your GitHub token (gho_, ghu_ or github_pat_) as the API key")
 		return nil, false
 	}
-	ca.a.lastUsed.Store(time.Now().UnixNano())
-	if err := s.ensureCatalog(r.Context(), ca); errors.Is(err, errCredRejected) {
+	start := time.Now()
+	ca.a.lastUsed.Store(start.UnixNano())
+	switch err := s.ensureCatalog(r.Context(), ca); {
+	case errors.Is(err, errCredRejected):
 		s.writeError(w, ep, 401, typ, "GitHub rejected the token, or the account has no Copilot access")
+		return nil, false
+	case errors.Is(err, errCheckBusy):
+		le := logEntry{ep: ep.String(), acct: ca.a.id}
+		s.writeCheckBusy(w, r, ep, &le, start)
+		if r.Method == http.MethodPost {
+			s.stats.observe(ep, &le) // as the POST handlers count their refusals
+		}
 		return nil, false
 	}
 	return ca, true
 }
 
+// writeCheckBusy answers a request whose first-time check found no free slot
+// within checkWait: 503 with Retry-After: 5 in the entry protocol's shape,
+// logged as the handlers log a request they refuse.
+func (s *server) writeCheckBusy(w http.ResponseWriter, r *http.Request, ep endpoint, le *logEntry, start time.Time) {
+	if le.id = r.Header.Get("X-Request-Id"); le.id == "" {
+		le.id = newUUID()
+	}
+	w.Header().Set("Retry-After", "5")
+	s.writeError(w, ep, 503, "overloaded_error", "server busy, retry later")
+	le.status, le.err, le.dur = 503, errCheckBusy.Error(), time.Since(start)
+	s.logAccess(le)
+}
+
+// beginCheck takes a first-time check slot for a, waiting up to wait and no
+// longer than ctx; false when none came free. While it holds the slot the
+// account counts as in flight, so eviction does not drop it mid-check (which
+// would lose the result and let the next request for the token check again).
+func (s *server) beginCheck(ctx context.Context, a *account, wait time.Duration) bool {
+	select {
+	case s.checks <- struct{}{}:
+	default:
+		if wait <= 0 {
+			return false
+		}
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case s.checks <- struct{}{}:
+		case <-t.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+	a.inflight.Add(1)
+	return true
+}
+
+func (s *server) endCheck(a *account) {
+	a.inflight.Add(-1)
+	<-s.checks
+}
+
 // ensureCatalog loads the account's model list. The first request of a new
 // token waits for it (which also exchanges the token, so a bad one is found
 // here); later refreshes run in the background.
+//
+// The first fetch is a first-time check: it runs only with one of the
+// checks slots, waited for up to checkWait (errCheckBusy if none comes
+// free). catMu is taken before the slot, so the requests for a token whose
+// check is in progress wait on catMu holding no slot, and find the result
+// when they get it; only when the holder gave up without a slot does the
+// next one wait for a slot itself, until its own deadline. Accounts that
+// have fetched once never touch the slots, nor do background refreshes.
+// The catalogWaitMax budget covers the wait for a slot and the fetch.
 func (s *server) ensureCatalog(ctx context.Context, ca *clientAcct) error {
 	now := time.Now().UnixNano()
 	if good := ca.catGood.Load(); good != 0 {
@@ -213,6 +310,7 @@ func (s *server) ensureCatalog(ctx context.Context, ca *clientAcct) error {
 		}
 		return nil
 	}
+	slotBy := time.Now().Add(s.checkWait)
 	ctx, cancel := context.WithTimeout(ctx, catalogWaitMax)
 	defer cancel()
 	ca.catMu.Lock()
@@ -226,6 +324,10 @@ func (s *server) ensureCatalog(ctx context.Context, ca *clientAcct) error {
 		}
 		return nil // failed a moment ago for another reason: let the request go on
 	}
+	if !s.beginCheck(ctx, ca.a, time.Until(slotBy)) {
+		return errCheckBusy // nothing was asked: the next request for the token tries again
+	}
+	defer s.endCheck(ca.a)
 	return s.loadCatalog(ctx, ca)
 }
 
