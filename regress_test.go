@@ -190,6 +190,7 @@ func TestPublicIPEmbeddedV4(t *testing.T) {
 }
 
 func TestOpenAIModelRetrieve(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	get := func(path string, hdr map[string]string) (int, map[string]any) {
 		req, _ := http.NewRequest("GET", h.srv.URL+path, nil)

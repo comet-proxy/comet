@@ -565,6 +565,7 @@ func TestMultipartModelMatchesMime(t *testing.T) {
 }
 
 func TestEmptyModelStillNotFound(t *testing.T) {
+	t.Parallel()
 	h := newImgHarness(t, nil)
 	for _, c := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"[1m]","messages":[{"role":"user","content":"hi"}]}`},

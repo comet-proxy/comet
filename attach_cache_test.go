@@ -172,6 +172,9 @@ func TestAttachmentTextCacheMatchesReference(t *testing.T) {
 }
 
 func TestConvertAttachmentsCacheMatchesReference(t *testing.T) {
+	// parallel: it runs after every serial test, and no other parallel test
+	// converts attachments or touches convCache
+	t.Parallel()
 	forgetConversions()
 	s := docxServer()
 	files := attachFiles(t)

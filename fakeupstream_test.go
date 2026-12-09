@@ -227,10 +227,7 @@ func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *ha
 		mod(cfg)
 	}
 	lc := &logCapture{}
-	logHookMu.Lock()
-	logHook = func(b []byte) { lc.mu.Lock(); lc.buf.Write(b); lc.mu.Unlock() }
-	logHookMu.Unlock()
-	t.Cleanup(func() { logHookMu.Lock(); logHook = nil; logHookMu.Unlock() })
+	addLogSink(t, lc)
 
 	s := newServer(cfg)
 	srv := httptest.NewServer(s)

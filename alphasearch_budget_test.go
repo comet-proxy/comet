@@ -73,6 +73,7 @@ func checkAlphaError(t *testing.T, rec *httptest.ResponseRecorder, status int, m
 // back before the search: while the search runs only the search's own
 // request is held, and afterwards nothing.
 func TestAlphaSearchBodyCharged(t *testing.T) {
+	t.Parallel()
 	for _, known := range []bool{true, false} {
 		t.Run(map[bool]string{true: "length", false: "chunked"}[known], func(t *testing.T) {
 			h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
@@ -165,6 +166,7 @@ func TestAlphaSearchBodyWaitsForBudget(t *testing.T) {
 // The limit stays 1 MiB; a larger body is 413, a body that cannot be read
 // 400, and neither searches or keeps budget.
 func TestAlphaSearchBodyErrors(t *testing.T) {
+	t.Parallel()
 	const limit = 1 << 20
 	for _, c := range []struct {
 		name   string

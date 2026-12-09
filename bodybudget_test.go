@@ -73,6 +73,7 @@ func waitBudgetZero(t *testing.T, bud *budget) { t.Helper(); waitBudget(t, bud, 
 // The reservation of an edited body is the edited body's size, not the
 // original's, and nothing else is held: the original went back at once.
 func TestEditBudgetFollowsBody(t *testing.T) {
+	t.Parallel()
 	pad := strings.Repeat("x", 100<<10)
 	for _, c := range []struct{ name, path, body string }{
 		{"rename", "/v1/messages", `{"model":"claude-sonnet-4-5-20250929","max_tokens":10,"messages":[{"role":"user","content":"` + pad + `"}]}`},
@@ -177,6 +178,7 @@ func checkHeld(t *testing.T, h *harness, held *heldBody, seen []spySeen) {
 }
 
 func TestStaleReasoningRetryBudget(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	sp := spyOn(h)
 	var held heldBody
@@ -213,6 +215,7 @@ func TestImageCleanRetryBudget(t *testing.T) {
 // When the transport has closed the first attempt's body before the retry,
 // the first body is freed at the retry: only the new one stays charged.
 func TestRetryFreesClosedBody(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	sp := spyOn(h)
 	body := `{"model":"gpt-x","prompt_cache_key":"k","input":[{"role":"user","content":"` + strings.Repeat("y", 100<<10) +

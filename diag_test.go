@@ -118,6 +118,7 @@ func TestCapture(t *testing.T) {
 }
 
 func TestCaptureOff(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []string{"gho_aaa"}, nil)
 	if h.s.capture != nil {
 		t.Fatal("capture on by default")
