@@ -488,6 +488,82 @@ func TestMultipartModelPlaces(t *testing.T) {
 	}
 }
 
+// goModel is what mime/multipart reads as the model field; ok is false when
+// it fails before finding one.
+func goModel(body []byte, boundary string) (model string, ok bool) {
+	mr := multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		p, err := mr.NextRawPart()
+		if err == io.EOF {
+			return "", true
+		}
+		if err != nil {
+			return "", false
+		}
+		if p.FormName() == "model" && p.FileName() == "" {
+			b, err := io.ReadAll(p)
+			if err != nil {
+				return "", false
+			}
+			return strings.TrimSpace(string(b)), true
+		}
+	}
+}
+
+func TestMultipartModelMatchesMime(t *testing.T) {
+	t.Parallel()
+	const md = "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
+	const pd = "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n"
+	for name, body := range map[string]string{
+		"not a delimiter": "--B\r\n" + pd + "x\r\n--Bx\r\n" + md + "fake\r\n--B\r\n" + md + "m1\r\n--B--",
+		"padding":         "--B \t\r\n" + md + "m1\r\n--B\t\r\n" + pd + "x\r\n--B--",
+		"empty content":   "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--B\r\n" + md + "m1\r\n--B--",
+		"empty no header": "--B\r\n\r\n--B\r\n" + md + "m1\r\n--B--",
+		"dash content":    "--B\r\n" + pd + "--B-x\r\n--Bz\r\n--B\r\n" + md + "m1\r\n--B--\r\n",
+		"preamble fake":   "--Bq\r\npre\r\n--B\r\n" + md + "m1\r\n--B--",
+	} {
+		want, ok := goModel([]byte(body), "B")
+		if !ok || want != "m1" {
+			t.Fatalf("%s: mime/multipart reads %q, %v", name, want, ok)
+		}
+		if got := multipartModel([]byte(body), "B"); got != want {
+			t.Errorf("%s: model %q, mime/multipart %q", name, got, want)
+		}
+	}
+	// where mime/multipart fails, no model either
+	for name, body := range map[string]string{
+		"junk after boundary": "--B\r\n" + pd + "x\r\n--B junk\r\n" + md + "m1\r\n--B--",
+		"delimiter in header": "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n--B\r\n" + md + "m1\r\n--B--",
+	} {
+		if m, ok := goModel([]byte(body), "B"); ok && m != "" {
+			t.Fatalf("%s: mime/multipart reads %q", name, m)
+		}
+		if got := multipartModel([]byte(body), "B"); got != "" {
+			t.Errorf("%s: model %q", name, got)
+		}
+	}
+	// random bodies from pieces that sit near the edges: never a model that
+	// mime/multipart does not read
+	pieces := []string{"--B", "\r\n", "--B\r\n", "\r\n--B", "\r\n--B--", "--Bx", " ", "\t", "\n", "-", "x", "\r\n\r\n",
+		"Content-Disposition: form-data; name=\"model\"\r\n", "Content-Disposition: form-data; name=\"p\"\r\n", "m1", "fake"}
+	var seed [1]byte
+	for n := 0; n < 20000; n++ {
+		var b []byte
+		_, _ = rand.Read(seed[:])
+		for k := 0; k < 4+int(seed[0]%16); k++ {
+			_, _ = rand.Read(seed[:])
+			b = append(b, pieces[int(seed[0])%len(pieces)]...)
+		}
+		got := multipartModel(b, "B")
+		if got == "" {
+			continue
+		}
+		if want, ok := goModel(b, "B"); !ok || want != got {
+			t.Fatalf("%q: model %q, mime/multipart %q (ok %v)", b, got, want, ok)
+		}
+	}
+}
+
 func TestEmptyModelStillNotFound(t *testing.T) {
 	h := newImgHarness(t, nil)
 	for _, c := range []struct{ path, body string }{

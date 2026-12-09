@@ -116,83 +116,160 @@ var (
 // 7578), "" when there is none or the body is not one it can read within its
 // limits. It walks the bytes in place: the body is in memory and goes
 // upstream unchanged, so nothing but the model's value is copied, and a body
-// of many tiny parts or a huge header costs a bounded amount.
-//
-// bodyscan: hot: images/edits only: one pass over the body to the model
-// field, each delimiter search resuming where the previous part ended
+// of many tiny parts or a huge header costs a bounded amount. Delimiters are
+// recognised as mime/multipart does; where it would fail, this gives up.
 func multipartModel(body []byte, boundary string) string {
 	delim := []byte("\r\n--" + boundary)
-	var i int
-	if bytes.HasPrefix(body, delim[2:]) {
-		i = len(delim) - 2
-	} else { // a preamble before the first delimiter
-		j := bytes.Index(body, delim)
-		if j < 0 {
+	i, closed := -1, false
+	if bytes.HasPrefix(body, delim[2:]) { // no preamble
+		switch n, c, k := mpDelimLine(body, len(delim)-2); k {
+		case mpIsDelim:
+			i, closed = n, c
+		case mpBad:
 			return ""
 		}
-		i = j + len(delim)
+	}
+	if i < 0 {
+		_, n, c, ok := mpDelim(body, delim, 0)
+		if !ok {
+			return ""
+		}
+		i, closed = n, c
 	}
 	for range mpMaxParts {
-		if bytes.HasPrefix(body[i:], []byte("--")) {
+		if closed {
 			return "" // the close delimiter: no model
 		}
-		// bodyscan: bounded: transport padding, at most mpMaxPad bytes
-		eol := bytes.Index(body[i:min(len(body), i+mpMaxPad)], crlf)
-		if eol < 0 {
-			return ""
-		}
-		i += eol + 2
 		var hdr []byte
+		c := i + 2                            // where the content starts: after the empty line
 		if !bytes.HasPrefix(body[i:], crlf) { // a part with headers
 			// bodyscan: bounded: one part's header block, at most mpMaxHeader bytes
 			end := bytes.Index(body[i:min(len(body), i+mpMaxHeader)], crlfCRLF)
 			if end < 0 {
 				return ""
 			}
-			hdr, i = body[i:i+end], i+end+2
-		}
-		i += 2 // the empty line
-		next := bytes.Index(body[i:], delim)
-		if next < 0 {
-			return ""
-		}
-		if isModelPart(hdr) {
-			if next > mpMaxModel {
+			// a delimiter inside the header block: mime/multipart fails on it
+			// bodyscan: bounded: the header block just found
+			if bytes.Contains(body[i-2:i+end+2], delim) {
 				return ""
 			}
-			return strings.TrimSpace(string(body[i : i+next]))
+			hdr, c = body[i:i+end], i+end+4
 		}
-		i += next + len(delim)
+		// from c-2: the empty line's CRLF may start the next delimiter (empty content)
+		start, n, cl, ok := mpDelim(body, delim, c-2)
+		if !ok {
+			return ""
+		}
+		model, hok := isModelPart(hdr)
+		if !hok {
+			return ""
+		}
+		if model {
+			if start < c || start-c > mpMaxModel {
+				return ""
+			}
+			return strings.TrimSpace(string(body[c:start]))
+		}
+		i, closed = n, cl
 	}
 	return ""
 }
 
+// what follows "--boundary"
+const (
+	mpBad     = -1 // ends content as a delimiter would, but is not a valid line: mime/multipart fails
+	mpNot     = 0  // "--boundaryX": content, not a delimiter
+	mpIsDelim = 1
+)
+
+// mpDelimLine looks at the bytes after "--boundary" at p, as mime/multipart
+// does: "--" closes; space, tab, CR or LF make a delimiter, whose line must
+// then be transport padding (space, tab) and CRLF; anything else is content.
+// next is the index after the line (after "--" when closed).
+func mpDelimLine(body []byte, p int) (next int, closed bool, kind int) {
+	if p >= len(body) {
+		return 0, false, mpBad
+	}
+	switch c := body[p]; {
+	case c == '-' && p+1 < len(body) && body[p+1] == '-':
+		return p + 2, true, mpIsDelim
+	case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+		k := p
+		for k < len(body) && k-p < mpMaxPad && (body[k] == ' ' || body[k] == '\t') {
+			k++
+		}
+		if !bytes.HasPrefix(body[k:], crlf) {
+			return 0, false, mpBad // LF-only lines, padding that is not, too much of it
+		}
+		return k + 2, false, mpIsDelim
+	}
+	return 0, false, mpNot
+}
+
+// mpDelim finds the next delimiter ("\r\n--boundary" and a valid line) at
+// or after from: start is where its CRLF begins, next the index after its
+// line. ok is false when there is none or mime/multipart would fail on it.
+//
+// bodyscan: hot: images/edits only: the delimiter search, resuming after each
+// hit, so one pass over the body to the model field in all
+func mpDelim(body, delim []byte, from int) (start, next int, closed, ok bool) {
+	for {
+		j := bytes.Index(body[from:], delim)
+		if j < 0 {
+			return 0, 0, false, false
+		}
+		start = from + j
+		switch n, c, k := mpDelimLine(body, start+len(delim)); k {
+		case mpIsDelim:
+			return start, n, c, true
+		case mpBad:
+			return 0, 0, false, false
+		}
+		from = start + 1
+	}
+}
+
 // isModelPart reports whether a part's header block (at most mpMaxHeader
 // bytes) names the form field "model" without a file name.
-func isModelPart(hdr []byte) bool {
+// ok is false for a header line mime/multipart would refuse (or might: no
+// continuation lines, no bare LF), where the whole body is given up.
+func isModelPart(hdr []byte) (model, ok bool) {
+	var disp []byte
+	found := false
 	for len(hdr) > 0 {
 		line := hdr
-		if k := bytes.IndexByte(hdr, '\n'); k >= 0 {
+		if k := bytes.IndexByte(hdr, '\r'); k >= 0 {
 			line, hdr = hdr[:k], hdr[k+1:]
+			if len(hdr) == 0 || hdr[0] != '\n' {
+				return false, false
+			}
+			hdr = hdr[1:]
 		} else {
 			hdr = nil
 		}
 		name, val, ok := bytes.Cut(line, []byte(":"))
-		if !ok || !bytes.EqualFold(bytes.TrimSpace(name), []byte("Content-Disposition")) {
-			continue
+		if !ok || len(name) == 0 {
+			return false, false
 		}
-		// bodyscan: bounded: one header line, within mpMaxHeader bytes
-		if !bytes.Contains(val, []byte("model")) {
-			return false // parsed only when it may name the model
+		for _, c := range name {
+			if c <= ' ' || c >= 0x7f || c == ':' || c == '\n' {
+				return false, false
+			}
 		}
-		d, params, err := mime.ParseMediaType(string(bytes.TrimSpace(val)))
-		if err != nil || d != "form-data" {
-			return false
+		if !found && bytes.EqualFold(name, []byte("Content-Disposition")) {
+			disp, found = val, true
 		}
-		_, file := params["filename"]
-		return params["name"] == "model" && !file
 	}
-	return false
+	// bodyscan: bounded: one header line, within mpMaxHeader bytes
+	if !found || !bytes.Contains(disp, []byte("model")) {
+		return false, true // parsed only when it may name the model
+	}
+	d, params, err := mime.ParseMediaType(string(bytes.TrimSpace(disp)))
+	if err != nil || d != "form-data" {
+		return false, true
+	}
+	_, file := params["filename"]
+	return params["name"] == "model" && !file, true
 }
 
 // jsonErrorType labels an upstream error body that is JSON as
