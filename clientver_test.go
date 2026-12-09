@@ -182,7 +182,7 @@ func TestClientVersionTick(t *testing.T) {
 	if l := logs(); !strings.Contains(l, `event="client version" old=1.0.123 new=1.0.125 source=auto`) {
 		t.Fatalf("change not logged: %q", l)
 	}
-	if got := readShared(filepath.Join(dir, clientIdentFile)); got != (sharedIdent{CLIVersion: "1.0.125"}) {
+	if got := readShared(filepath.Join(dir, clientIdentFile)); got != (sharedIdent{CLIVersion: "1.0.125", Source: sharedFromNPM}) {
 		t.Fatalf("stored %+v", got)
 	}
 
@@ -220,25 +220,37 @@ func TestClientVersionShared(t *testing.T) {
 	captureLogs(t)
 	ctx := context.Background()
 
-	// stored values that fail the checks are ignored at load
-	for _, b := range []string{`{"cli_version":"1.0.100"}`, `{"cli_version":"1.0.123","api_version":"2026-09-21"}`, `{"cli_version":"2.0.1"}`,
-		`{"cli_version":"1.0.130-1","api_version":"2026-13-01"}`, `{"api_version":"2099-01-01"}`, "junk", "1.0.130\n",
-		`{"cli_version":"1.0.130","pad":"` + strings.Repeat("x", clientFileMax) + `"}`} {
+	// stored values that fail the checks are ignored at load, and so are
+	// npm's (or a file without a source) while the identity file works
+	for _, b := range []string{`{"cli_version":"1.0.100","source":"identity"}`, `{"cli_version":"1.0.130","source":"identity"}`,
+		`{"cli_version":"2.0.1","api_version":"2026-10-01","source":"identity"}`, `{"cli_version":"1.0.130-1","api_version":"2026-10-01","source":"identity"}`,
+		`{"cli_version":"1.0.130","api_version":"2026-13-01","source":"identity"}`, `{"cli_version":"1.0.130","api_version":"2099-01-01","source":"identity"}`,
+		`{"cli_version":"1.0.130","source":"npm"}`, `{"cli_version":"1.0.130","api_version":"2026-10-01"}`, "junk", "1.0.130\n",
+		`{"cli_version":"1.0.130","api_version":"2026-10-01","source":"identity","pad":"` + strings.Repeat("x", clientFileMax) + `"}`} {
 		os.WriteFile(file, []byte(b), 0o600)
 		c := newClientIdent(identCfg(reg, dir))
 		if cur := c.cur.Load(); cur.version != "1.0.123" || cur.apiVer != defAPIVersion {
 			t.Fatalf("loaded %+v from %.40q", *cur, b)
 		}
 	}
+
+	// a sibling whose identity checks work never takes npm's version
+	os.WriteFile(file, []byte(`{"cli_version":"1.0.150","source":"npm"}`), 0o600)
+	s := newClientIdent(identCfg(reg, dir))
+	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
+	s.tick(ctx)
+	if cur := s.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcIdentity {
+		t.Fatalf("took npm's shared version: %+v", *cur)
+	}
 	os.Remove(file)
 
 	a := newClientIdent(identCfg(reg, dir))
-	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
 	a.tick(ctx)
 	if cur := a.cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
 		t.Fatalf("a did not learn the identity: %+v", *cur)
 	}
-	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
+	idShared := func(ver, api string) sharedIdent { return sharedIdent{ver, api, sharedFromIdentity} }
+	if got := readShared(file); got != idShared("1.0.124", "2026-10-01") {
 		t.Fatalf("stored %+v", got)
 	}
 
@@ -258,63 +270,86 @@ func TestClientVersionShared(t *testing.T) {
 		t.Fatalf("a after b's update: %+v", *cur)
 	}
 
-	// the file rolls back: whoever reads it follows, the shared file holds the
-	// file's values as they are, and a restart starts with them
+	// the file rolls back: b follows and stores the file's values as they
+	// are; a, which still cannot reach the file, follows the shared rollback;
+	// a restart starts with them
 	reg.ident("1.0.124", "2026-10-01", defIntegrationID)
 	b.tick(ctx)
 	if cur := b.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcIdentity || cur.apiVer != "2026-10-01" || cur.apiSource != clientSrcIdentity {
 		t.Fatalf("b after the rollback: %+v", *cur)
 	}
-	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
+	if got := readShared(file); got != idShared("1.0.124", "2026-10-01") {
 		t.Fatalf("rollback stored %+v", got)
 	}
+	reg.identReply(500, "down")
 	a.tick(ctx)
-	if cur := a.cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
-		t.Fatalf("a after the rollback: %+v", *cur)
+	if cur := a.cur.Load(); cur.version != "1.0.124" || cur.source != clientSrcShared || cur.apiVer != "2026-10-01" || cur.apiSource != clientSrcShared {
+		t.Fatalf("a after the shared rollback: %+v", *cur)
 	}
 	if cur := newClientIdent(identCfg(reg, dir)).cur.Load(); cur.version != "1.0.124" || cur.apiVer != "2026-10-01" {
 		t.Fatalf("restart after the rollback: %+v", *cur)
 	}
 
-	// npm only after clientNPMAfter failed checks in a row; its version is
-	// stored without touching the API version
-	reg.identReply(500, "down")
+	// npm only after clientNPMAfter failed checks in a row; its version never
+	// replaces the identity file's in the shared file
 	reg.latest("1.0.127")
 	reg.hits.Store(0)
-	for i := 1; i < clientNPMAfter; i++ {
+	for i := 3; i < clientNPMAfter; i++ { // a has failed twice
 		a.tick(ctx)
 	}
 	if n := reg.hits.Load(); n != 0 {
 		t.Fatalf("npm asked after %d failures", clientNPMAfter-1)
 	}
 	a.tick(ctx)
-	if got := readShared(file); reg.hits.Load() != 1 || got != (sharedIdent{"1.0.127", "2026-10-01"}) {
-		t.Fatalf("after npm fallback (%d asks) stored %+v", reg.hits.Load(), got)
+	if cur := a.cur.Load(); reg.hits.Load() != 1 || cur.version != "1.0.127" || cur.source != clientSrcAuto || cur.apiVer != "2026-10-01" {
+		t.Fatalf("after npm fallback (%d asks): %+v", reg.hits.Load(), *cur)
+	}
+	if got := readShared(file); got != idShared("1.0.124", "2026-10-01") {
+		t.Fatalf("npm over the identity file's values: %+v", got)
+	}
+	a.tick(ctx) // the same again: nothing changes back and forth
+	if cur := a.cur.Load(); cur.version != "1.0.127" || cur.source != clientSrcAuto {
+		t.Fatalf("second fallback tick: %+v", *cur)
 	}
 
-	// what npm gives is merged: each field never goes back
-	a.storeShared(sharedIdent{"1.0.125", "2026-12-01"}, false)
-	if got := readShared(file); got != (sharedIdent{"1.0.127", "2026-12-01"}) {
-		t.Fatalf("merge: %+v", got)
+	// an instance in npm fallback takes npm's version from the shared file
+	// (forward only); one with the identity file off does from the start
+	os.WriteFile(file, []byte(`{"cli_version":"1.0.129","source":"npm"}`), 0o600)
+	reg.reply(502, "npm down")
+	a.tick(ctx)
+	if cur := a.cur.Load(); cur.version != "1.0.129" || cur.source != clientSrcShared || cur.apiVer != "2026-10-01" {
+		t.Fatalf("fallback instance and npm's shared version: %+v", *cur)
 	}
-	a.storeShared(sharedIdent{"1.0.128", "2026-01-01"}, false)
-	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
-		t.Fatalf("merge: %+v", got)
+	os.WriteFile(file, []byte(`{"cli_version":"1.0.128","source":"npm"}`), 0o600)
+	a.tick(ctx)
+	if cur := a.cur.Load(); cur.version != "1.0.129" {
+		t.Fatalf("npm's shared version took a back: %+v", *cur)
 	}
-	// invalid values never win; a garbled file is replaced
-	a.storeShared(sharedIdent{"v9.9.9", "2026-12-32"}, false)
-	a.storeShared(sharedIdent{CLIVersion: "1.0.0129"}, false)
-	if got := readShared(file); got != (sharedIdent{"1.0.128", "2026-12-01"}) {
-		t.Fatalf("invalid stored: %+v", got)
+	if cur := newClientIdent(autoCfg(reg.srv.URL, dir)).cur.Load(); cur.version != "1.0.128" || cur.source != clientSrcShared {
+		t.Fatalf("identity file off: %+v", *cur)
 	}
-	// the identity file's values replace, lower ones included
-	a.storeShared(sharedIdent{"1.0.124", "2026-10-01"}, true)
-	if got := readShared(file); got != (sharedIdent{"1.0.124", "2026-10-01"}) {
-		t.Fatalf("replace: %+v", got)
+
+	// npm's version only moves forward over npm's, never over the identity
+	// file's; invalid values never win; a garbled file is replaced
+	npm := func(v string) sharedIdent { return sharedIdent{CLIVersion: v, Source: sharedFromNPM} }
+	a.storeShared(npm("1.0.127"))
+	a.storeShared(npm("v9.9.9"))
+	a.storeShared(npm("1.0.0129"))
+	if got := readShared(file); got != npm("1.0.128") {
+		t.Fatalf("npm merge: %+v", got)
+	}
+	a.storeShared(npm("1.0.130"))
+	if got := readShared(file); got != npm("1.0.130") {
+		t.Fatalf("npm forward: %+v", got)
+	}
+	a.storeShared(idShared("1.0.124", "2026-10-01"))
+	a.storeShared(npm("1.0.140"))
+	if got := readShared(file); got != idShared("1.0.124", "2026-10-01") {
+		t.Fatalf("npm over the identity file's values: %+v", got)
 	}
 	os.WriteFile(file, []byte("garbage"), 0o600)
-	a.storeShared(sharedIdent{CLIVersion: "1.0.126"}, false)
-	if got := readShared(file); got != (sharedIdent{CLIVersion: "1.0.126"}) {
+	a.storeShared(npm("1.0.126"))
+	if got := readShared(file); got != npm("1.0.126") {
 		t.Fatalf("garbled file kept: %+v", got)
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(left) > 0 {
@@ -389,7 +424,7 @@ func TestClientVersionPinned(t *testing.T) {
 	t.Setenv("COMET_CLIENT_AUTOUPDATE", "")
 	t.Setenv("COMET_CLIENT_IDENTITY_URL", reg.srv.URL+"/identity")
 	t.Setenv("COMET_INTEGRATION_ID", "my-integration")
-	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10"}`), 0o600)
+	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10","source":"identity"}`), 0o600)
 	reg.hits.Store(0)
 	reg.identHits.Store(0)
 	logs := captureLogs(t)
@@ -414,7 +449,7 @@ func TestClientVersionPinned(t *testing.T) {
 			t.Fatalf("COMET_CLIENT_IDENTITY_URL=%q gives %q", v, cfg.IdentityURL)
 		}
 	}
-	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10"}`), 0o600)
+	os.WriteFile(filepath.Join(dir, clientIdentFile), []byte(`{"cli_version":"1.0.200","api_version":"2026-10-10","source":"identity"}`), 0o600)
 	if cur := newClientIdent(cfg).cur.Load(); cur.version != "1.0.200" || cur.apiVer != "2026-10-10" {
 		t.Fatalf("default config did not take up the stored identity: %+v", *cur)
 	}
@@ -612,6 +647,7 @@ func TestClientIdentityFile(t *testing.T) {
 		{"version newer only", 200, id("1.0.130", "2026-09-21", integ), "1.0.130", defAPIVersion, clientSrcIdentity, clientSrcIdentity, `event="client version" old=1.0.123 new=1.0.130 source=identity`, false},
 		{"API version newer only", 200, id("1.0.123", "2026-11-01", integ), "1.0.123", "2026-11-01", clientSrcIdentity, clientSrcIdentity, "", false},
 		{"below the built-in: the built-in", 200, id("1.0.100", "2026-01-01", integ), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, "", false},
+		{"the version below the built-in: logged as default", 200, id("1.0.100", "2026-11-01", integ), "1.0.123", "2026-11-01", clientSrcDefault, clientSrcIdentity, `event="api version" old=2026-09-21 new=2026-11-01 source=identity`, false},
 		{"extra fields are ignored", 200, `{"cli_version":"1.0.130","api_version":"2026-11-01","integration_id":"copilot-developer-cli","package_sha512":"x","verified_at":"2026-12-09T03:00:00Z"}`, "1.0.130", "2026-11-01", clientSrcIdentity, clientSrcIdentity, "", false},
 		{"changed integration id", 200, id("1.0.130", "2026-11-01", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, `integration_id=copilot-next cli_version=1.0.130 api_version=2026-11-01 built_in=copilot-developer-cli`, false},
 		{"changed integration id, bad values", 200, id("x", "y", "copilot-next"), "1.0.123", defAPIVersion, clientSrcDefault, clientSrcDefault, `integration_id=copilot-next cli_version=x`, false},
@@ -809,7 +845,9 @@ func TestIdentityHeadersAtomic(t *testing.T) {
 	}
 	c.now = func() time.Time { return time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) }
 	for i := 1; i <= 9; i++ {
-		c.apply(fmt.Sprintf("1.0.%d", 150+i), fmt.Sprintf("2026-12-%02d", i), clientSrcIdentity)
+		c.update(func(nu *clientUA) {
+			c.advance(nu, fmt.Sprintf("1.0.%d", 150+i), fmt.Sprintf("2026-12-%02d", i), clientSrcIdentity)
+		})
 		time.Sleep(time.Millisecond)
 	}
 	close(stop)
