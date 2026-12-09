@@ -117,7 +117,8 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
 
-		"runtime": rt,
+		"runtime":           rt,
+		"tool_schema_cache": toolCacheStats(),
 	}
 	if s.client != nil {
 		doc["client"] = s.client.stats()

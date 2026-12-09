@@ -825,6 +825,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 - `accounts`：当前缓存的客户端账号数（一个数字）。
 - `stream_cuts`：没有以协议的最后一个事件结束、补了错误的透传流，按 `端点 原因` 计（5.8）。
 - `runtime`：运行时的状态，见下。
+- `tool_schema_cache`：Gemini 工具翻译的缓存，见 13.19。
 - 不含任何单个账号的数据，永远不出现 token 或其任何片段。
 
 **`runtime`**（2026-12-09 加入，`runtimestats.go`）。数字取自 `runtime/metrics`，读的时候不停世界。原来每次 `/stats` 都调 `runtime.ReadMemStats`，它要停世界，轮询得越勤停得越多。一份采样保留 1 秒（`runtimeSampleEvery`），其间的轮询拿同一份，所以频繁轮询只花一次加锁和拷贝，数文件描述符（随描述符数线性）每秒最多一次。`sample_age_seconds` 是这份采样的年龄；顶层的 `heap_alloc`、`sys` 也来自它，含义与原来的 `MemStats.HeapAlloc`、`Sys` 相同，最多晚 1 秒。
@@ -996,6 +997,7 @@ comet/
     bufpool.go              # 分级缓冲池、bodyBuf、预算
     gemini.go gemini_req.go gemini_schema.go gemini_resp.go  # 第 13 节：Gemini 兼容层
     gemini_limits.go        # Gemini 请求翻译前的计数与上限，见 13.18
+    gemini_toolcache.go     # 按 tools 的字节缓存工具的翻译与计数，见 13.19
     *_test.go
     fakeupstream_test.go    # 假 GitHub 与假 Copilot
     h2body_test.go          # 假上游走 TLS 加 HTTP/2：打开着的流不占请求体与预算、各种重发的字节、各种结束方式之后预算归零，见 6.2
@@ -1007,6 +1009,7 @@ comet/
     bench_test.go
     gemini_limits_test.go   # 13.18 的计数、上限、工作量与线性循环
     gemini_large_test.go    # 长会话与大 schema 的请求翻译得与上限加入之前逐字相同，见 13.18
+    gemini_toolcache_test.go toolcache_bench_test.go  # 13.19：用不用缓存的译文逐字相同（含上限）、上界与淘汰、并发；BenchmarkGeminiTools
     runtimestats_test.go    # 7.2 的 runtime 一节：与 MemStats 一致、不停世界、采样保留；BenchmarkServeStats
     markers_test.go markers_bench_test.go  # 标记扫描与原来三个预筛的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
     topmarks_test.go        # scanTopMarks 与 scanTopEnds 加 scanMarks、两版 scanRequest 的比对，见 6.8
@@ -2268,6 +2271,41 @@ ts=... id=... ep=gemini model=gemini-2.5-pro up_model=gemini-3-pro-preview acct=
 - 翻译器的占用不记进 `COMET_BODY_BUDGET`。上限保证每个请求有界（最坏分配约 106 MiB，峰值 48–71 MiB，见上），并发请求的总量仍只由请求体预算间接限制：请求体预算同时放进的四个 16 MiB 请求，翻译器另外最多约占 4 × 71 MiB。
 - 翻译不能中途取消；有了上限，最坏是几百毫秒。
 - `propertyOrdering` 重排后 `properties` 的键索引（`onode.ix`，32 个键以上才建）不更新。现有规则对重排过的 `properties` 只问某个键在不在、只追加新键，结果不受影响，没有改。
+
+### 13.19 工具翻译的缓存（2026-12-09 加入，`gemini_toolcache.go`）
+
+agent 每轮都带同一个 `tools` 数组，翻译这种请求的时间大多花在它上面：数它的值（13.18）、解析、清理并写出每个声明的 `parameters`。`BenchmarkGeminiTools`（`realisticTools` 生成的工具加一段三条消息的对话，arm64，GOMAXPROCS=4，每格取 3 次的中位数）：
+
+| tools | 上游 | 改动前 | 不用缓存 | 未命中 | 命中 |
+|---|---|---|---|---|---|
+| 50 个，81 KB | gemini-2.5-pro | 5.05 ms，1.43 MB | 4.77 ms，1.22 MB | 4.86 ms，1.30 MB | 0.23 ms，0.11 MB |
+| | gpt-5 | 3.54 ms，1.33 MB | 3.48 ms，1.12 MB | 3.44 ms，1.19 MB | 0.22 ms，0.11 MB |
+| 100 个，157 KB | gemini-2.5-pro | 10.8 ms，2.67 MB | 10.5 ms，2.27 MB | 10.6 ms，2.41 MB | 0.42 ms，0.20 MB |
+| | gpt-5 | 8.18 ms，2.46 MB | 7.85 ms，2.06 MB | 7.96 ms，2.20 MB | 0.42 ms，0.20 MB |
+| 200 个，315 KB | gemini-2.5-pro | 23.2 ms，5.79 MB | 21.9 ms，4.81 MB | 22.6 ms，5.09 MB | 0.89 ms，0.40 MB |
+| | gpt-5 | 17.5 ms，5.14 MB | 16.5 ms，4.35 MB | 16.7 ms，4.62 MB | 0.87 ms，0.40 MB |
+| 300 个，466 KB | gemini-2.5-pro | 34.5 ms，8.53 MB | 33.1 ms，7.27 MB | 32.9 ms，7.67 MB | 1.30 ms，0.60 MB |
+| | gpt-5 | 26.3 ms，7.86 MB | 24.5 ms，6.61 MB | 24.8 ms，7.00 MB | 1.31 ms，0.59 MB |
+
+“改动前”是改动之前的二进制（另一次运行），其余三列同一个二进制：不用缓存（`noToolCache`）、每个请求前清空缓存（未命中，翻译并存下）、命中。不用缓存也比改动前少分配约 15%：声明的 schema 写进同一个缓冲，输出按算好的大小一次分配。
+
+不带工具的同一段对话约 6 µs。命中时还剩的是顶层扫描、对 `tools` 的 SHA-256 和输出的拷贝；未命中比不用缓存多的是 SHA-256 和存一份拷贝。
+
+**存什么**：一个 `tools` 的所有函数声明翻译成的东西（`toolDecls`）：每个声明的原名、描述在 `tools` 里的位置（相对于 `tools` 的开头）、清理并写好的 `parameters`；第一个内置工具、有没有搜索工具、清理没有收敛的函数，以及这一遍用掉的 schema 工作量（单位数与写出的字节）。另外存 `tools` 的值数（13.18 的计数，最多数到上限加一）。它们只取决于 `tools` 的字节，声明还取决于是否套用 Gemini 的规则（上游模型以 `gemini` 开头），所以一项里有两格。每个请求自己的部分在命中之后照常做：`toolConfig`（允许的函数、模式）、搜索工具的模拟、上游的函数名。上游的名字按声明的顺序交给 `t.names`，与不用缓存时同一个顺序，所以历史里的调用改名的结果相同。
+
+**键**：`tools` 字节的 SHA-256，`readGemini` 算一次，与 `imgCache`、`convCache` 一致。只缓存 1 KiB 到 4 MiB 的 `tools`：更小的翻译只要几十微秒，更大的一项会占去缓存的八分之一。
+
+**上限照旧按请求算**（13.18）：
+
+- 值数：先取 `tools` 的（缓存里有就用缓存的），再接着数 `toolConfig` 和 `generationConfig`。`valueCount` 依次数、过了上限就停，所以结果和三者一起数的相同。
+- schema 工作量：命中时照样扣掉这一遍当初用掉的单位数和字节数，所以一个请求过不过、`responseSchema` 还剩多少，都不取决于缓存。请求剩下的预算不够扣时（字节的预算随 `generationConfig` 的大小变），不用缓存，重新翻译，在原来会用完的地方用完、回同样的 400。只存没有用完预算的翻译。
+- 清理不收敛的日志每个请求照样记，命中也记。
+
+**上界与并发**：全部项最多 32 MiB（按存下的 schema 字节、声明记录、名字，每项另加 256 字节算）、1024 项，一项（两格合计）最多 4 MiB；超出时淘汰最久没用的。项一经放入只读；锁只在查找和放入时持有，数值和翻译都不持锁。两个请求同时对同一组 `tools` 未命中时都翻译，先放进去的留下。
+
+`/stats` 的 `tool_schema_cache`：`hits`、`misses`（有键的请求重新翻译了工具，包括预算不够扣的）、`evictions`、`entries`、`bytes`。没有配置项，缓存一直开着。
+
+**测试**（`gemini_toolcache_test.go`）：`TestToolCacheMatchesFresh` 是差分测试：600 组随机的工具，每组 3 个随机请求（随机的 `toolConfig`、`generationConfig`、`responseSchema`、上游模型、搜索模拟），用缓存翻译两遍、不用缓存一遍，输出、结果、错误和日志都要逐字相同（1800 个请求里约 400 个回错误）；固定的用例有只在结尾不同的工具、只在 Gemini 规则下超出工作量的 18 层图、超出上限的 10 万个值。`TestToolCacheChargesBudget` 让工具用掉约 90% 的单位数，再加一个超出剩余单位的 `responseSchema`，命中时照样回 400；又让工具写出的字节只在带 1 MiB 的 `generationConfig` 时放得下，不带时不命中、回 400。其余测试分别检查值数、LRU、字节上界、并发和 `/stats`。
 
 ## 14. 可选功能（2026-12-03 加入）
 
