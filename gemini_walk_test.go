@@ -124,9 +124,10 @@ func refDescend(b []byte, at int, log *[]span) (int, bool) {
 }
 
 func TestWalkersMatchSkippingPrimitives(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	checked, odd := 0, 0
-	for n := 0; n < 200000; n++ {
+	for n := 0; n < rounds(200000); n++ {
 		doc := walkRandDoc(r)
 		if e, ok := skipValue(doc, 0); !ok || e != len(doc) {
 			continue
@@ -160,7 +161,7 @@ func TestWalkersMatchSkippingPrimitives(t *testing.T) {
 			checked++
 		}
 	}
-	if checked < 20000 || odd < 1000 {
+	if checked < rounds(20000) || odd < rounds(1000) {
 		t.Fatalf("only %d values checked, %d odd", checked, odd)
 	}
 }

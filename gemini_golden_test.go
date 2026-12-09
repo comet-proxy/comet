@@ -432,6 +432,7 @@ func gemGoldenRun(c gemCase, set gemOptSet) string {
 }
 
 func TestGeminiGolden(t *testing.T) {
+	t.Parallel()
 	sets := gemGoldenOptSets()
 	var lines []string
 	for _, c := range gemGoldenCases(t) {
