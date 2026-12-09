@@ -21,12 +21,16 @@ type reply struct {
 	chunks []string // SSE chunks, written with gap between them
 	gap    time.Duration
 	delay  time.Duration // before the headers
+	hold   chan struct{} // after the chunks: keep the stream open until closed (or the client goes)
+	tail   string        // written after hold
+	abort  bool          // after hold: reset the stream instead of ending it
 }
 
 type recorded struct {
 	path   string
 	header http.Header
 	body   []byte
+	proto  int // HTTP major version the request came in on
 }
 
 // fake plays both GitHub (token exchange, user) and Copilot.
@@ -54,10 +58,15 @@ const testModels = `{"data":[
  {"id":"gemini-x","supported_endpoints":["/chat/completions"],"capabilities":{"limits":{"max_prompt_tokens":1000}}}]}`
 
 func newFake(t *testing.T) *fake {
-	f := &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, noExch: map[string]bool{}, noDirect: map[string]bool{}, models: testModels}
+	f := initFake(t)
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// initFake makes a fake whose server the caller starts.
+func initFake(t *testing.T) *fake {
+	return &fake{t: t, script: map[string][]reply{}, rejected: map[string]bool{}, noExch: map[string]bool{}, noDirect: map[string]bool{}, models: testModels}
 }
 
 func (f *fake) push(bearer string, r ...reply) {
@@ -122,7 +131,7 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	f.reqs = append(f.reqs, recorded{path: r.URL.Path, header: r.Header.Clone(), body: body})
+	f.reqs = append(f.reqs, recorded{path: r.URL.Path, header: r.Header.Clone(), body: body, proto: r.ProtoMajor})
 	bearer := strings.TrimPrefix(auth, "Bearer ")
 	var rep reply
 	if q := f.script[bearer]; len(q) > 0 {
@@ -164,6 +173,19 @@ func (f *fake) handle(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, c)
 		fl.Flush()
 	}
+	if rep.hold != nil {
+		select {
+		case <-rep.hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if rep.abort {
+		panic(http.ErrAbortHandler)
+	}
+	if rep.tail != "" {
+		io.WriteString(w, rep.tail)
+	}
 }
 
 // harness wires a comet server to the fake.
@@ -184,7 +206,12 @@ func (l *logCapture) String() string { l.mu.Lock(); defer l.mu.Unlock(); return 
 
 func newHarness(t *testing.T, tokens []string, mod func(*Config)) *harness {
 	t.Helper()
-	f := newFake(t)
+	return newHarnessOn(t, newFake(t), tokens, mod)
+}
+
+// newHarnessOn is newHarness on a fake whose server is already running.
+func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *harness {
+	t.Helper()
 	cfg, err := loadConfig(nil)
 	if err != nil {
 		t.Fatal(err)
