@@ -263,14 +263,14 @@ func TestMarksRandom(t *testing.T) {
 func TestMarksRealBodies(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(7))
-	var rs raceSample
-	for _, c := range realBodies(16 << 10) {
+	bodies := realBodies(16 << 10)
+	for bi, c := range bodies {
 		sameMarks(t, c.body)
 		if c.name != "chat image last" && oldMarks(c.body)&^mkToolResult != 0 {
 			t.Fatalf("%s: the body is meant to be free of markers, has %06b", c.name, oldMarks(c.body))
 		}
-		for _, nd := range allNeedles {
-			if !rs.keep() {
+		for i, nd := range allNeedles {
+			if !raceSpread(i, bi, len(bodies)) {
 				continue
 			}
 			for _, at := range []int{0, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {

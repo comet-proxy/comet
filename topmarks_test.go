@@ -359,13 +359,13 @@ func TestTopMarksRealBodies(t *testing.T) {
 	r := rand.New(rand.NewSource(13))
 	const special = "[]{},\"\\: x1"
 	mut := rounds(200)
-	var rs raceSample
-	for _, c := range realBodies(24 << 10) {
+	bodies := realBodies(24 << 10)
+	for bi, c := range bodies {
 		if !checkTopMarks(t, c.body, wantsNoAttach, wantsAll, []string{"", "sess-1"}, true) {
 			return
 		}
-		for _, nd := range slices.Concat(allNeedles, []string{`"type": "image"`, `\"image_url\"`}) {
-			if !rs.keep() {
+		for i, nd := range slices.Concat(allNeedles, []string{`"type": "image"`, `\"image_url\"`}) {
+			if !raceSpread(i, bi, len(bodies)) {
 				continue
 			}
 			for _, at := range []int{1, len(c.body) - 2, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {

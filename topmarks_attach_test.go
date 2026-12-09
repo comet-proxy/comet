@@ -177,13 +177,13 @@ func TestTopMarksAttachRandom(t *testing.T) {
 func TestTopMarksAttachRealBodies(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(29))
-	var rs raceSample
-	for _, c := range realBodies(24 << 10) {
+	bodies := realBodies(24 << 10)
+	for bi, c := range bodies {
 		if !checkTopMarks(t, c.body, wantsAttach, wantsAttachReq, []string{"", "sess-1"}, true) {
 			return
 		}
-		for _, nd := range slices.Concat(allNeedles, []string{`a.docx\"`, `"x.docx"`}) {
-			if !rs.keep() {
+		for i, nd := range slices.Concat(allNeedles, []string{`a.docx\"`, `"x.docx"`}) {
+			if !raceSpread(i, bi, len(bodies)) {
 				continue
 			}
 			for _, at := range []int{1, len(c.body) - 2, len(c.body) - 1, len(c.body), r.Intn(len(c.body)), r.Intn(len(c.body))} {
