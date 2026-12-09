@@ -43,6 +43,7 @@ type gemOpts struct {
 	attach       *server         // attachment-to-text converters (attach.go); nil: none
 	search       bool            // emulate googleSearch (search.go)
 	keepToolURLs bool            // leave data URL images in tool results as text (COMET_TOOL_RESULT_IMAGES=0)
+	partsKept    int             // parts readContent keeps per content: 0 is partsKept; tests keep fewer (-1: none)
 }
 
 type gemResult struct {
@@ -215,7 +216,13 @@ type nameMap struct {
 	up    map[string]string
 	taken map[string]string
 	rev   map[string]string
-	next  map[string]int // base -> the first suffix worth trying: every lower one is taken
+	next  map[nameKey]int // the first suffix worth trying: every lower one of its width is taken
+}
+
+// nameKey: the suffixed names prefix_N with N of digits digits.
+type nameKey struct {
+	prefix string
+	digits int
 }
 
 func newNameMap() *nameMap {
@@ -251,26 +258,31 @@ func (m *nameMap) get(orig string) string {
 	base := sanitizeToolName(orig)
 	u := base
 	if o, ok := m.taken[u]; ok && o != orig {
-		// base_2, base_3, ...: the first one free. Names are never given
-		// back, so the suffixes below next[base] are still taken; starting
-		// there keeps n names sharing a base linear (from 2 every time it
-		// was quadratic, with a string built per try).
-		n := max(2, m.next[base])
-		for ; ; n++ {
-			suf := "_" + strconv.Itoa(n)
-			u = base
-			if len(u)+len(suf) > 64 {
-				u = u[:64-len(suf)]
+		// base_2, base_3, ...: the first one free. The base is cut to leave
+		// room for the suffix, so names whose bases differ only past the cut
+		// share suffixed names: they are kept per cut base and suffix width
+		// (nameKey). Names are never given back, so the suffixes below
+		// next[k] are still taken; starting there keeps any number of names
+		// sharing a cut base linear (from 2 every time it was quadratic,
+		// with a string built per try).
+		if m.next == nil {
+			m.next = map[nameKey]int{}
+		}
+		for digits, lo, hi := 1, 2, 10; ; digits, lo, hi = digits+1, hi, hi*10 {
+			k := nameKey{base[:min(len(base), 64-1-digits)], digits}
+			n := max(lo, m.next[k])
+			for ; n < hi; n++ {
+				u = k.prefix + "_" + strconv.Itoa(n)
+				if o, ok := m.taken[u]; !ok || o == orig {
+					break
+				}
 			}
-			u += suf
-			if o, ok := m.taken[u]; !ok || o == orig {
+			if n < hi {
+				m.next[k] = n + 1
 				break
 			}
+			m.next[k] = hi
 		}
-		if m.next == nil {
-			m.next = map[string]int{}
-		}
-		m.next[base] = n + 1
 	}
 	m.up[orig], m.taken[u] = u, orig
 	if u != orig {
@@ -315,11 +327,13 @@ type gtr struct {
 	searchName string
 	err        *gemError
 	maxOut     int64      // maxOutputTokens as written by genConfig
-	work       schemaWork // tool and response schema cleaning (gemSchemaWork)
-	// the content being translated: where its parts are, the first
-	// partsKept of them (readContent) and whether there are more
-	// (contentParts), and the record a part past those is read into
+	work       schemaWork // tool and response schema cleaning (schemaWorkFor)
+	workOut    int        // the bytes work allowed, for the error
+	// the content being translated: where its parts are, the first keep
+	// of them (readContent) and whether there are more (contentParts), and
+	// the record a part past those is read into
 	cur   curContent
+	keep  int
 	parts []partRec
 	more  bool
 	part  *partRec
@@ -343,7 +357,11 @@ func translateGemini(in, dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 func (g *gemBody) translate(dst []byte, o gemOpts) ([]byte, gemResult, *gemError) {
 	var res gemResult
 	in, m, pick := g.in, &g.m, g.pick
-	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}, work: schemaWork{left: gemSchemaWork}}
+	t := &gtr{b: in, o: o, names: newNameMap(), nameCount: map[string]int{}, work: schemaWorkFor(g)}
+	t.workOut = t.work.out
+	if t.keep = partsKept; o.partsKept != 0 {
+		t.keep = max(o.partsKept, 0)
+	}
 
 	// session key: raw client bytes, before translation
 	sys := pick(gkSys, gkSys2)
@@ -681,12 +699,12 @@ func pick[T any](m *[kPartN]span, recs *[2]T, a int) *T {
 	return &recs[1]
 }
 
-// partsKept is how many parts of a content readContent keeps. A content with
-// more is read once more, a part at a time, as it is translated
-// (contentParts): kept, each part cost a partRec (688 bytes, in a slice
-// grown by copying), and a 0.5 MiB content of {} parts allocated 583 MiB.
-// A variable so tests can make every content take that path.
-var partsKept = 64
+// partsKept is how many parts of a content readContent keeps (gtr.keep;
+// tests keep fewer, gemOpts.partsKept). A content with more is read once
+// more, a part at a time, as it is translated (contentParts): kept, each
+// part cost a partRec (688 bytes, in a slice grown by copying), and a
+// 0.5 MiB content of {} parts allocated 583 MiB.
+const partsKept = 64
 
 // curContent is the content being translated: where its parts are
 // (contentKeys' parts member, cm[1]) and how they were read.
@@ -697,7 +715,7 @@ type curContent struct {
 }
 
 // readContent reads the content element at d.b[i] into cm (contentKeys) and
-// the first partsKept of its parts into t.parts, setting t.more when there
+// the first t.keep of its parts into t.parts, setting t.more when there
 // are others. end and ok are what skipValue gives for the element, unless
 // d.odd is set.
 func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
@@ -715,7 +733,7 @@ func (t *gtr) readContent(d *descent, i int, cm *[2]span) (int, bool) {
 			return 0, false, false
 		}
 		end, ok := d.arr(v, func(at int) (int, bool) {
-			if len(t.parts) == partsKept {
+			if len(t.parts) == t.keep {
 				t.more = true
 				return d.part(at, t.scratch()) // read for its end only
 			}
@@ -740,7 +758,7 @@ func (t *gtr) scratch() *partRec {
 }
 
 // contentParts yields the parts of t.cur with their index: those in
-// t.parts, or, when there were more than partsKept, every part read again
+// t.parts, or, when there were more than t.keep, every part read again
 // into t.part the way it was read the first time (the descent, or the
 // skipping primitives). The same bytes read the same way give the same
 // parts, so translating them as they come is translating the list.
@@ -768,18 +786,29 @@ func (t *gtr) contentParts(yield func(int, *partRec) bool) {
 		})
 		return
 	}
+	// the loop of descent.arr, which after a stop would skip the array
+	// again for an end not needed here
 	d := descent{b: c.arr}
-	d.arr(c.parts.start, func(at int) (int, bool) {
-		r := t.scratch()
-		end, ok := d.part(at, r)
-		if ok {
-			pi++
-			if !yield(pi-1, r) {
-				return end, false // stop (d.arr then skips the array)
-			}
+	b, j := c.arr, c.parts.start+1
+	for {
+		j = skipWS(b, j)
+		if j < len(b) && b[j] == ',' {
+			j = skipWS(b, j+1)
 		}
-		return end, ok
-	})
+		if j >= len(b) || b[j] == ']' {
+			return
+		}
+		r := t.scratch()
+		end, ok := d.part(j, r)
+		if !ok {
+			return
+		}
+		pi++
+		if !yield(pi-1, r) {
+			return
+		}
+		j = end
+	}
 }
 
 // part reads the part at d.b[at] into r.
@@ -848,7 +877,7 @@ func (t *gtr) readContentSkipping(c span, cm *[2]span) {
 	t.parts, t.more = t.parts[:0], false
 	fields(b, c, cm[:], contentKeys[:]...)
 	forEachElem(b, cm[1], func(p span) bool {
-		if len(t.parts) == partsKept {
+		if len(t.parts) == t.keep {
 			t.more = true // contentParts reads them all again
 			return false
 		}
@@ -1321,7 +1350,7 @@ func (t *gtr) tools(toolsSp, cfgSp span) (toolsJSON, choice []byte, gerr *gemErr
 		return true
 	})
 	if t.work.spent() {
-		return nil, nil, errSchemaWork
+		return nil, nil, schemaWorkError(t.workOut)
 	}
 	if searchTool && t.o.search {
 		name := "web_search"
@@ -1481,7 +1510,7 @@ func (t *gtr) genConfig(sp span) (out []byte, includeThoughts bool, gerr *gemErr
 			if n, ok := parseONode(b, v, 0); ok {
 				cleanSchemaIn(n, false, &t.work)
 				if schema = n.bytesIn(&t.work); schema == nil {
-					return nil, false, errSchemaWork
+					return nil, false, schemaWorkError(t.workOut)
 				}
 			}
 		}

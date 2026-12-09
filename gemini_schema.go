@@ -18,6 +18,7 @@ type onode struct {
 	keys []string
 	vals []*onode
 	ix   map[string]int // key index, built once an object grows large; nil after a delete or rename
+	dec  *string        // a string's value, once str decoded it (the rules ask on every visit)
 }
 
 // onodeIndexAt is the key count from which lookups use an index (a schema
@@ -67,17 +68,31 @@ func parseONode(b []byte, sp span, depth int) (*onode, bool) {
 	}
 }
 
-// schemaWork bounds the work of cleaning one request's schemas, in units:
-// a node visited (walkSchema, one per schema object per round) or written
-// (appendONode, commonSchema), a name or a property placed by
-// propertyOrdering. A rule can put one subschema in several places
-// (items_beside_any_of gives each branch the same items node), so a tree
-// of a few hundred nodes can stand for one of millions: each level of
-// {"items":X,"anyOf":[{},{}]} doubles what the walk visits and the output
-// repeats. Past the limit over is set and the walk and the writing stop;
-// the translator answers 400. A nil *schemaWork does not count.
+// schemaWork bounds the work of cleaning and writing one request's
+// schemas. A rule can put one subschema in several places
+// (items_beside_any_of gives each branch the same items node), so a tree of
+// a few hundred nodes can stand for one of millions: each level of
+// {"items":X,"anyOf":[{},{}]} doubles what the walk visits and what the
+// output repeats, however wide or long the shared node is. So the budget
+// counts what is read and written, not nodes:
+//
+//   - left, in units: a visit (walkSchema) takes one plus what the rules
+//     read at the node (visitCost: its members, their elements or members,
+//     the union branches' members and type names, a unit per value and per
+//     64 bytes of scalar); a node written (appendONode, commonSchema), a
+//     name or property placed by propertyOrdering and an element moved by
+//     a rule that reaches further down take one each;
+//   - out, in bytes: what appendONode writes (keys, scalars, punctuation),
+//     tied to the size of the schemas in the request (schemaWorkFor).
+//
+// Past either limit over is set and the walk and the writing stop; the
+// translator answers 400. A nil *schemaWork does not count. For the units
+// to bound the time, a visit must not do more than they count: the rules
+// compare strings in place or decode them once (onode.str), and build a
+// new list only when they change one.
 type schemaWork struct {
-	left int
+	left int // units
+	out  int // bytes
 	over bool
 }
 
@@ -94,24 +109,41 @@ func (w *schemaWork) take(n int) bool {
 	return true
 }
 
+// write spends n bytes of output; false once they are gone.
+func (w *schemaWork) write(n int) bool {
+	if w == nil {
+		return true
+	}
+	if w.out < n {
+		w.out, w.over = 0, true
+		return false
+	}
+	w.out -= n
+	return true
+}
+
 func (w *schemaWork) spent() bool { return w != nil && w.over }
 
-// appendONode writes n, one unit of w per node; it stops (output cut short)
-// when w runs out.
+// appendONode writes n, a unit of w per node and the bytes written; it
+// stops (output cut short) when w runs out.
 func appendONode(dst []byte, n *onode, w *schemaWork) []byte {
-	if !w.take(1) {
+	if !w.take(1) || !w.write(len(n.raw)+2) { // a scalar, or the brackets
 		return dst
 	}
 	switch n.kind {
 	case 'o':
 		dst = append(dst, '{')
 		for i, k := range n.keys {
+			at := len(dst)
 			if i > 0 {
 				dst = append(dst, ',')
 			}
 			dst = append(dst, '"')
 			dst = appendQuoted(dst, []byte(k))
 			dst = append(dst, '"', ':')
+			if !w.write(len(dst) - at) {
+				return dst
+			}
 			if dst = appendONode(dst, n.vals[i], w); w.spent() {
 				return dst
 			}
@@ -121,6 +153,9 @@ func appendONode(dst []byte, n *onode, w *schemaWork) []byte {
 		dst = append(dst, '[')
 		for i, v := range n.vals {
 			if i > 0 {
+				if !w.write(1) {
+					return dst
+				}
 				dst = append(dst, ',')
 			}
 			if dst = appendONode(dst, v, w); w.spent() {
@@ -203,11 +238,27 @@ func (n *onode) rename(from, to string) bool {
 
 func (n *onode) isStr() bool { return n != nil && n.kind == 's' && len(n.raw) > 0 && n.raw[0] == '"' }
 
+// str is the value of a string node, decoded once (raw does not change),
+// "" for other nodes.
 func (n *onode) str() string {
 	if !n.isStr() {
 		return ""
 	}
-	return strValue(n.raw, span{0, len(n.raw)})
+	if n.dec == nil {
+		v := strValue(n.raw, span{0, len(n.raw)})
+		n.dec = &v
+	}
+	return *n.dec
+}
+
+// strIs is n.str() == s without copying a string that has no escape.
+func (n *onode) strIs(s string) bool {
+	if n.isStr() && len(n.raw) >= 2 && n.dec == nil {
+		if raw := n.raw[1 : len(n.raw)-1]; bytes.IndexByte(raw, '\\') < 0 {
+			return string(raw) == s
+		}
+	}
+	return n.str() == s
 }
 
 func strNode(s string) *onode { return &onode{kind: 's', raw: quoteJSON(s)} }
@@ -224,29 +275,40 @@ func (n *onode) bytesIn(w *schemaWork) []byte {
 	return b
 }
 
-// typeNames returns the type keyword as a list of names.
-func (n *onode) typeNames() []string {
+// typeVals is the type keyword as a list: the node, when it is a string,
+// or its elements, when an array (one holds the node); nil otherwise. The
+// strings among them are the node's type names.
+func (n *onode) typeVals(one *[1]*onode) []*onode {
 	t := n.get("type")
 	switch {
 	case t == nil:
 		return nil
 	case t.isStr():
-		return []string{t.str()}
+		one[0] = t
+		return one[:]
 	case t.kind == 'a':
-		var out []string
-		for _, v := range t.vals {
-			if v.isStr() {
-				out = append(out, v.str())
-			}
-		}
-		return out
+		return t.vals
 	}
 	return nil
 }
 
+// hasType reports whether t is among the type names, without decoding
+// them (the rules ask on every visit).
 func (n *onode) hasType(t string) bool {
-	for _, x := range n.typeNames() {
-		if x == t {
+	var one [1]*onode
+	for _, v := range n.typeVals(&one) {
+		if v.isStr() && v.strIs(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTypeNames: the type keyword has a name.
+func (n *onode) hasTypeNames() bool {
+	var one [1]*onode
+	for _, v := range n.typeVals(&one) {
+		if v.isStr() {
 			return true
 		}
 	}
@@ -263,10 +325,10 @@ var (
 // walk visits every schema node; under is true anywhere below an anyOf or
 // oneOf (not only its direct branches: a discriminated union keeps its enums
 // in the branches' properties).
-// Each visit takes a unit of w; the walk stops when w runs out (or fn spends
-// the rest).
+// Each visit takes visitCost units of w; the walk stops when w runs out (or
+// fn spends the rest).
 func walkSchema(n *onode, root, under bool, w *schemaWork, fn func(n *onode, root, inUnion bool)) {
-	if n == nil || n.kind != 'o' || !w.take(1) {
+	if n == nil || n.kind != 'o' || (w != nil && !w.take(visitCost(n))) {
 		return
 	}
 	fn(n, root, under)
@@ -293,6 +355,36 @@ func walkSchema(n *onode, root, under bool, w *schemaWork, fn func(n *onode, roo
 			}
 		}
 	}
+}
+
+// visitCost is the units a visit of n takes: one, plus what layerA and
+// layerB read there, a unit per value and per 64 bytes of scalar: n's
+// members, the elements or members of each, and the members and type
+// names of each union branch (items_beside_any_of asks each its type).
+// What a rule reads further down it pays for itself. Computing it reads
+// what it counts.
+func visitCost(n *onode) int {
+	units, raw := 1+len(n.vals), 0
+	for i, v := range n.vals {
+		units += len(v.vals)
+		raw += len(v.raw)
+		for _, x := range v.vals {
+			raw += len(x.raw)
+		}
+		if k := n.keys[i]; (k == "anyOf" || k == "oneOf") && v.kind == 'a' {
+			for _, br := range v.vals {
+				units += len(br.vals)
+				if t := br.get("type"); t != nil {
+					units += len(t.vals)
+					raw += len(t.raw)
+					for _, x := range t.vals {
+						raw += len(x.raw)
+					}
+				}
+			}
+		}
+	}
+	return units + raw/64
 }
 
 var openAPIKeyRenames = [][2]string{
@@ -440,6 +532,9 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 			flat := false
 			for _, br := range l.vals {
 				if isObjNode(br) && len(br.keys) == 1 && (br.keys[0] == "anyOf" || br.keys[0] == "oneOf") && br.vals[0].kind == 'a' {
+					if !w.take(len(br.vals[0].vals)) {
+						return changed
+					}
 					out = append(out, br.vals[0].vals...)
 					flat = true
 				} else {
@@ -463,6 +558,9 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 				if l.kind == 'a' {
 					for _, br := range l.vals {
 						if bp := br.get("properties"); isObjNode(bp) {
+							if !w.take(len(bp.keys)) {
+								return changed
+							}
 							for i, pk := range bp.keys {
 								if props.idx(pk) < 0 {
 									props.set(pk, bp.vals[i])
@@ -573,7 +671,7 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 				n.set("items", it)
 			}
 			if isObjNode(it) && it.get("enum") == nil && it.get("anyOf") == nil && it.get("oneOf") == nil &&
-				(it.get("type") == nil || (it.get("type").isStr() && it.get("type").str() == "string")) {
+				(it.get("type") == nil || (it.get("type").isStr() && it.get("type").strIs("string"))) {
 				it.set("enum", e)
 				if it.get("type") == nil {
 					it.set("type", strNode("string"))
@@ -583,26 +681,22 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 		n.del("enum")
 		changed = true
 	}
-	// enum_empty_string
+	// enum_empty_string (the list is built only when it changes: a shared
+	// node is visited once per path)
 	if e := n.get("enum"); e != nil && e.kind == 'a' {
-		var out []*onode
-		for _, v := range e.vals {
-			if !(v.isStr() && v.str() == "") {
-				out = append(out, v)
-			}
-		}
-		if len(out) != len(e.vals) {
+		empty := func(v *onode) bool { return v.isStr() && v.strIs("") }
+		if k := countNodes(e.vals, empty); k > 0 {
 			changed = true
-			if len(out) == 0 {
+			if k == len(e.vals) {
 				n.del("enum")
 			} else {
-				e.vals = out
+				e.vals = dropNodes(e.vals, k, empty)
 			}
 		}
 	}
 	// items_on_non_array
 	if n.get("items") != nil {
-		if ts := n.typeNames(); len(ts) > 0 && !n.hasType("array") {
+		if n.hasTypeNames() && !n.hasType("array") {
 			n.del("items")
 			changed = true
 		}
@@ -613,6 +707,9 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 		if a.kind == 'a' {
 			for _, br := range a.vals {
 				if bp := br.get("properties"); isObjNode(bp) {
+					if !w.take(len(bp.keys)) {
+						return changed
+					}
 					for i, pk := range bp.keys {
 						if props.idx(pk) < 0 {
 							props.set(pk, bp.vals[i])
@@ -654,33 +751,28 @@ func layerB(n *onode, root, inUnion bool, w *schemaWork) bool {
 		if e := n.get("enum"); e != nil && e.kind == 'a' {
 			union := n.get("anyOf") != nil || n.get("oneOf") != nil
 			if inUnion {
-				if t := enumType(nonNullNodes(e)); t == "" || union {
+				if t := enumType(e, true); t == "" || union {
 					n.del("enum")
 				} else {
 					n.set("type", strNode(t))
 				}
 				changed = true
-			} else if t := enumType(e); t != "" && !union {
+			} else if t := enumType(e, false); t != "" && !union {
 				n.set("type", strNode(t))
 				changed = true
 			}
 		}
 	}
-	// required_unknown
+	// required_unknown (as enum_empty_string)
 	if r := n.get("required"); r != nil && r.kind == 'a' {
 		props := n.get("properties")
-		var out []*onode
-		for _, v := range r.vals {
-			if props != nil && props.idx(v.str()) >= 0 {
-				out = append(out, v)
-			}
-		}
-		if len(out) != len(r.vals) {
+		unknown := func(v *onode) bool { return props == nil || props.idx(v.str()) < 0 }
+		if k := countNodes(r.vals, unknown); k > 0 {
 			changed = true
-			if len(out) == 0 {
+			if k == len(r.vals) {
 				n.del("required")
 			} else {
-				r.vals = out
+				r.vals = dropNodes(r.vals, k, unknown)
 			}
 		}
 	}
@@ -699,25 +791,30 @@ var schemaTypeKeys = map[string][]string{
 	"value":  {"enum", "const"}, // moved whole by items_no_type; split by value in copyValueKeys
 }
 
-var knownSchemaTypes = map[string]bool{
-	"string": true, "number": true, "integer": true, "boolean": true, "array": true, "object": true, "null": true,
-}
+var knownSchemaTypes = [...]string{"string", "number", "integer", "boolean", "array", "object", "null"}
 
 // typeUnionSplit returns the branch types for type_union_split (deduplicated,
-// in order), split=false when the node does not need it.
+// in order), split=false when the node does not need it. It reads the type
+// names in place: a list of them may be long, and shared (a visit per path).
 func typeUnionSplit(n *onode) (types []string, split bool) {
 	t := n.get("type")
 	if t == nil {
 		return nil, false
 	}
-	seen := map[string]bool{}
+	var seen [len(knownSchemaTypes)]bool
 	nonNull := 0
 	hasObject, hasArray := false, false
-	for _, x := range n.typeNames() {
-		if seen[x] || !knownSchemaTypes[x] {
+	var one [1]*onode
+	for _, v := range n.typeVals(&one) {
+		k := 0
+		for k < len(knownSchemaTypes) && !(v.isStr() && v.strIs(knownSchemaTypes[k])) {
+			k++
+		}
+		if k == len(knownSchemaTypes) || seen[k] {
 			continue
 		}
-		seen[x] = true
+		seen[k] = true
+		x := knownSchemaTypes[k]
 		types = append(types, x)
 		if x != "null" {
 			nonNull++
@@ -810,9 +907,14 @@ func jsonValueIs(v *onode, t string) bool {
 
 // enumType is the JSON Schema type shared by all enum values, "" if mixed
 // or empty. Integers alone give "integer".
-func enumType(e *onode) string {
+// enumType is the type the enum values agree on, "" when they do not;
+// without the nulls if skipNull.
+func enumType(e *onode, skipNull bool) string {
 	t := ""
 	for _, v := range e.vals {
+		if skipNull && v.kind == 's' && string(v.raw) == "null" {
+			continue
+		}
 		var k string
 		switch {
 		case v.isStr():
@@ -839,11 +941,23 @@ func enumType(e *onode) string {
 	return t
 }
 
-func nonNullNodes(e *onode) *onode {
-	out := &onode{kind: 'a'}
-	for _, v := range e.vals {
-		if !(v.kind == 's' && string(v.raw) == "null") {
-			out.vals = append(out.vals, v)
+// countNodes is how many of vals drop reports.
+func countNodes(vals []*onode, drop func(*onode) bool) int {
+	k := 0
+	for _, v := range vals {
+		if drop(v) {
+			k++
+		}
+	}
+	return k
+}
+
+// dropNodes is vals without the k that drop reports, in a new slice.
+func dropNodes(vals []*onode, k int, drop func(*onode) bool) []*onode {
+	out := make([]*onode, 0, len(vals)-k)
+	for _, v := range vals {
+		if !drop(v) {
+			out = append(out, v)
 		}
 	}
 	return out

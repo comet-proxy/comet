@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -38,14 +39,25 @@ func joinN(item string, n int) string {
 	return strings.TrimSuffix(strings.Repeat(item+",", n), ",")
 }
 
-// translatorCount is what the translator reads from the contents array at
-// sp: the loop of contents (readContent, and readContentSkipping where the
-// descent meets an odd token), every part contentParts yields and every
-// element of the parts of the functionResponse user reads.
-func translatorCount(b []byte, sp span) convCount {
-	var c convCount
-	t := &gtr{b: b}
+// translatorWeight weighs what the translator reads from the contents
+// array at sp: the loop of contents (readContent, and readContentSkipping
+// where the descent meets an odd token), each content's role as model() and
+// user() see it (a model content right after one joins its message), every
+// part contentParts yields, and in a user turn every element of the parts
+// of the functionResponse user reads (with fields, as user reads them).
+// merged counts the contents that continued a model turn.
+func translatorWeight(b []byte, sp span) (w, merged int) {
+	t := &gtr{b: b, keep: partsKept}
 	arr := b[:sp.end]
+	lastModel := false
+	heavy := func(m *[kPartN]span) bool {
+		for _, k := range [...]int{kPartFR, kPartFR2, kPartInline, kPartInline2, kPartFile, kPartFile2, kPartCall, kPartCall2} {
+			if m[k].ok() {
+				return true
+			}
+		}
+		return false
+	}
 	i := sp.start + 1
 	for {
 		i = skipWS(arr, i)
@@ -66,23 +78,47 @@ func translatorCount(b []byte, sp span) convCount {
 		if !ok {
 			break
 		}
-		c.contents++
+		model := strValue(arr, cm[0]) == "model"
+		cw, pw := convContent, convPart
+		if model {
+			pw = convModelPart
+			if lastModel {
+				cw = convMerged
+				merged++
+			}
+		}
+		w += cw
+		lastModel = model
 		t.cur = curContent{arr: arr, parts: cm[1], skipping: d.odd}
 		for _, r := range t.contentParts {
-			c.parts++
-			forEachElem(b, pick(&r.m, &r.fr, kPartFR).m[2], func(span) bool {
-				c.parts++
+			if heavy(&r.m) {
+				w += convHeavy
+			} else {
+				w += pw
+			}
+			if model {
+				continue
+			}
+			forEachElem(b, pick(&r.m, &r.fr, kPartFR).m[2], func(q span) bool {
+				var qm [kPartN]span
+				fields(b, q, qm[:], partKeys[:]...)
+				if heavy(&qm) {
+					w += convHeavy
+				} else {
+					w += pw
+				}
 				return true
 			})
 		}
 		i = end
 	}
-	return c
+	return w, merged
 }
 
 // limitsRandContents builds a contents array, mostly of the shapes the
 // translator reads, with random fragments (odd tokens, missing commas,
-// stray colons and brackets) in places.
+// stray colons and brackets) in places, and runs of model turns, roles
+// spelt otherwise and content objects that are not strict JSON.
 func limitsRandContents(r *rand.Rand) []byte {
 	var b strings.Builder
 	frag := func() {
@@ -104,17 +140,17 @@ func limitsRandContents(r *rand.Rand) []byte {
 	}
 	var part func(depth int)
 	part = func(depth int) {
-		switch r.Intn(9) {
+		switch r.Intn(11) {
 		case 0:
 			b.WriteString("{}")
 		case 1:
 			b.WriteString("0")
 		case 2:
 			b.WriteString(`"s"`)
-		case 3:
+		case 3, 4:
 			b.WriteString(`{"text":"x"}`)
-		case 4, 5:
-			key := []string{"functionResponse", "function_response", "functionCall", "parts"}[r.Intn(4)]
+		case 5, 6:
+			key := []string{"functionResponse", "function_response", "functionCall", "parts", "function_call", "text"}[r.Intn(6)]
 			b.WriteString(`{"` + key + `":{"name":"a",`)
 			frag()
 			b.WriteString(`"parts":[`)
@@ -127,38 +163,48 @@ func limitsRandContents(r *rand.Rand) []byte {
 				}
 			}
 			b.WriteString("]}}")
-		case 6:
-			b.WriteString(`[1,{"parts":[2]}]`)
 		case 7:
-			b.WriteString(`{"inlineData":{"data":"QQ=="},"text":"y"}`)
+			b.WriteString(`[1,{"parts":[2]}]`)
+		case 8:
+			b.WriteString([]string{`{"inlineData":{"data":"QQ=="},"text":"y"}`, `{"file_data":{}}`, `{"text":"t","fileData":1,"text":"u"}`}[r.Intn(3)])
 		default:
 			b.WriteString(walkFrags[r.Intn(len(walkFrags))])
 		}
 	}
+	roles := []string{`"model"`, `"model"`, `"user"`, `"mod\u0065l"`, `1`, `{"a":"model"}`, `"model" `}
 	b.WriteString("[")
-	for i, n := 0, r.Intn(6); i < n; i++ {
+	for i, n := 0, r.Intn(8); i < n; i++ {
 		sep(i)
-		switch r.Intn(6) {
+		switch r.Intn(8) {
 		case 0:
 			b.WriteString(walkFrags[r.Intn(len(walkFrags))])
 		case 1:
 			b.WriteString(`{"role":"model"}`)
 		default:
-			b.WriteString(`{"role":"user",`)
-			frag()
-			for k, nk := 0, 1+r.Intn(2); k < nk; k++ { // a second "parts" replaces the first
+			b.WriteString(`{`)
+			members := []func(){
+				func() { b.WriteString(`"role":` + roles[r.Intn(len(roles))]) },
+				func() {
+					b.WriteString(`"parts":[`)
+					for j, np := 0, r.Intn(8); j < np; j++ {
+						sep(j)
+						part(0)
+					}
+					b.WriteString("]")
+				},
+			}
+			if r.Intn(3) == 0 {
+				members[0], members[1] = members[1], members[0]
+			}
+			for k, nk := 0, 1+r.Intn(3); k < nk; k++ { // a second "parts" or "role" replaces the first
 				if k > 0 {
-					b.WriteString(",")
+					// mostly a comma; else a member that is not strict JSON
+					b.WriteString([]string{",", ",", ",", ",", ",", " ", ",,", ":"}[r.Intn(8)])
 				}
-				b.WriteString(`"parts":[`)
-				for j, np := 0, r.Intn(8); j < np; j++ {
-					sep(j)
-					part(0)
-				}
-				b.WriteString("]")
+				members[k%2]()
 				frag()
 			}
-			b.WriteString("}")
+			b.WriteString([]string{"}", "}", "}", "}", ",}", "]"}[r.Intn(6)])
 		}
 	}
 	frag()
@@ -167,8 +213,9 @@ func limitsRandContents(r *rand.Rand) []byte {
 }
 
 // checkSkipContents: skipContents gives skipValue's end and ok, and,
-// unless it found an odd token, counts at least what the translator reads;
-// so does convCountWalk, always.
+// unless it found an odd token, weighs at least what the translator reads;
+// so does convCountWalk, always. Both weigh at most 5 a byte (readGemini
+// does not weigh bodies too small to reach the limit at that rate).
 func checkSkipContents(t *testing.T, b []byte) {
 	t.Helper()
 	end, ok, c := skipContents(b, 0)
@@ -179,32 +226,47 @@ func checkSkipContents(t *testing.T, b []byte) {
 	if !ok || b[0] != '[' {
 		return
 	}
-	tc := translatorCount(b, span{0, end})
-	if !c.odd && (c.contents < tc.contents || c.parts < tc.parts) {
-		t.Fatalf("skipContents(%q) counts %+v; the translator reads %+v", b, c, tc)
+	tw, _ := translatorWeight(b, span{0, end})
+	if !c.odd && c.weight < tw {
+		t.Fatalf("skipContents(%q) weighs %d; what the translator reads, %d", b, c.weight, tw)
 	}
-	if wc := convCountWalk(b, span{0, end}, 1<<30); wc.contents < tc.contents || wc.parts < tc.parts {
-		t.Fatalf("convCountWalk(%q) counts %+v; the translator reads %+v", b, wc, tc)
+	wc := convCountWalk(b, span{0, end}, 1<<30)
+	if wc.weight < tw {
+		t.Fatalf("convCountWalk(%q) weighs %d; what the translator reads, %d", b, wc.weight, tw)
+	}
+	if c.weight > 5*end || wc.weight > 5*end {
+		t.Fatalf("%q, %d bytes: skipContents weighs %d, convCountWalk %d, more than 5 a byte", b, end, c.weight, wc.weight)
 	}
 }
 
 func TestSkipContentsCountsWhatTranslatorReads(t *testing.T) {
+	t.Parallel()
 	n := 30000
 	if testing.Short() || raceEnabled {
 		n = 3000
 	}
 	r := rand.New(rand.NewSource(1))
-	odd := 0
+	odd, merged, bad := 0, 0, 0
+	notStrict := regexp.MustCompile(`"model"( "|,,|:|,})`)
 	for range n {
 		b := limitsRandContents(r)
 		checkSkipContents(t, b)
-		if _, ok, c := skipContents(b, 0); ok && c.odd {
+		if end, ok, c := skipContents(b, 0); ok && c.odd {
 			odd++
+		} else if ok {
+			// how often a model turn continues, and a model content is not strict JSON
+			if _, m := translatorWeight(b, span{0, end}); m > 0 {
+				merged++
+			}
+			if notStrict.Match(b) {
+				bad++
+			}
 		}
 		checkSkipContents(t, walkRandDoc(r))
 	}
-	if odd == 0 || odd == n {
-		t.Fatalf("%d of %d documents had an odd token: the generator no longer covers both paths", odd, n)
+	if odd == 0 || odd == n || merged < n/100 || bad < n/200 {
+		t.Fatalf("of %d documents %d had an odd token, %d a continued model turn, %d a model content not strict JSON: "+
+			"the generator no longer covers them", n, odd, merged, bad)
 	}
 	// the golden requests and their mutants
 	for _, c := range gemGoldenCases(t) {
@@ -218,7 +280,9 @@ func TestSkipContentsCountsWhatTranslatorReads(t *testing.T) {
 
 func FuzzSkipContents(f *testing.F) {
 	for _, s := range []string{`[]`, `[{}]`, `[{"parts":[{},0,"s"]}]`, `[{"parts":[{"functionResponse":{"parts":[1,2]}}]}]`,
-		`[{"parts":[1"x",2]}]`, `[{"parts":[t{]}]`, `[{"parts":[1:2,3]}]`, `[{"a":1 "parts":[1]}]`, `[{"parts":[{}{}]}]`} {
+		`[{"parts":[1"x",2]}]`, `[{"parts":[t{]}]`, `[{"parts":[1:2,3]}]`, `[{"a":1 "parts":[1]}]`, `[{"parts":[{}{}]}]`,
+		`[{"role":"model","parts":[0]},{"role":"model","parts":[0]}]`, `[{"role":"model","parts":[0],}]`,
+		`[{"role":"model"},{"role":"model" "parts":[0,0]},{"role":"model","parts":[0]}]`} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -231,9 +295,14 @@ func FuzzSkipContents(f *testing.F) {
 
 // scanGeminiTop is scanTop with the Gemini keys, on any input.
 func TestScanGeminiTopMatchesScanTop(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(2))
 	keys := append(gemTopKeys[:], "model", "x")
-	for range 20000 {
+	n := 20000
+	if raceEnabled {
+		n = 3000
+	}
+	for range n {
 		var b strings.Builder
 		b.WriteString("{")
 		for i, n := 0, r.Intn(5); i < n; i++ {
@@ -264,7 +333,7 @@ func TestScanGeminiTopMatchesScanTop(t *testing.T) {
 		}
 		if sp := got[gkContents].value; ok && isArray(in, sp) {
 			if _, _, c := skipContents(in, sp.start); c != cc {
-				t.Fatalf("scanGeminiTop(%q) counted %+v; skipContents on its contents %+v", in, cc, c)
+				t.Fatalf("scanGeminiTop(%q) weighed %+v; skipContents on its contents %+v", in, cc, c)
 			}
 		}
 	}
@@ -273,6 +342,7 @@ func TestScanGeminiTopMatchesScanTop(t *testing.T) {
 // Every content goes through contentParts, a part at a time: the golden
 // records must not change.
 func TestGeminiGoldenStreamed(t *testing.T) {
+	t.Parallel()
 	sets := gemGoldenOptSets()
 	cases := gemGoldenCases(t)
 	var want []string
@@ -281,12 +351,14 @@ func TestGeminiGoldenStreamed(t *testing.T) {
 			want = append(want, gemGoldenRun(c, set)+"\n"+gemGoldenRun(c, set))
 		}
 	}
-	defer func(k int) { partsKept = k }(partsKept)
-	for _, k := range []int{0, 1, 3} {
-		partsKept = k
+	keeps := []int{-1, 1, 3} // -1: none kept
+	if raceEnabled {
+		keeps = keeps[:1]
+	}
+	for _, k := range keeps {
 		i := 0
 		for _, c := range cases {
-			for _, set := range sets {
+			for _, set := range keepParts(sets, k) {
 				w := want[i]
 				i++
 				a, b, _ := strings.Cut(w, "\n")
@@ -299,44 +371,136 @@ func TestGeminiGoldenStreamed(t *testing.T) {
 			}
 		}
 	}
-	partsKept = 0
-	if recs := gemLargeRecords(); !strings.HasPrefix(recs, "large session") || shaHex(recs) != gemLargeRecordsSHA {
-		t.Fatal("partsKept=0: the large requests translate differently")
+	if recs := gemLargeRecords(keepParts(sets, -1)); !strings.HasPrefix(recs, "large session") || shaHex(recs) != gemLargeRecordsSHA {
+		t.Fatal("no part kept: the large requests translate differently")
 	}
 }
 
-// The contents, parts and schema values readGemini counts, at and one past
-// each limit, in each place they are counted.
+// keepParts is sets with gemOpts.partsKept k.
+func keepParts(sets []gemOptSet, k int) []gemOptSet {
+	out := make([]gemOptSet, len(sets))
+	for i, set := range sets {
+		out[i] = gemOptSet{set.name, func(b []byte) gemOpts {
+			o := set.opts(b)
+			o.partsKept = k
+			return o
+		}}
+	}
+	return out
+}
+
+// The weight of contents and systemInstruction, in each place and for each
+// kind readGemini weighs, and the schema values it counts: at and one past
+// each limit (not under the race detector: the bodies run to megabytes),
+// and the weights exactly.
 func TestGeminiLimits(t *testing.T) {
-	P, V := gemMaxParts, gemMaxSchemaValues
-	user := func(parts string) string { return `{"contents":[{"role":"user","parts":[` + parts + `]}]}` }
+	t.Parallel()
+	contents := func(cs string) string { return `{"contents":[` + cs + `]}` }
+	user := func(parts string) string { return contents(`{"role":"user","parts":[` + parts + `]}`) }
+	model := func(parts string) string { return contents(`{"role":"model","parts":[` + parts + `]}`) }
+	const C, M, P, L, H = convContent, convMerged, convPart, convModelPart, convHeavy
+	conv := []struct {
+		name   string
+		body   func(n int) string
+		weight func(n int) int
+	}{
+		{"user parts {}", func(n int) string { return user(joinN("{}", n)) }, func(n int) int { return C + P*n }},
+		{"user parts 0", func(n int) string { return user(joinN("0", n)) }, func(n int) int { return C + P*n }},
+		{"user parts, two parts members", func(n int) string {
+			return contents(`{"role":"user","parts":[` + joinN("0", n/2) + `],"parts":[` + joinN("0", n-n/2) + `]}`)
+		}, func(n int) int { return C + P*n }},
+		{"model parts", func(n int) string { return model(joinN("0", n)) }, func(n int) int { return C + L*n }},
+		{"model turn kept chunk by chunk", func(n int) string {
+			return contents(joinN(`{"role":"model","parts":[0]}`, n))
+		}, func(n int) int { return C + L + (M+L)*(n-1) }},
+		{"model contents without parts", func(n int) string { return contents(joinN(`{"role":"model"}`, n)) },
+			func(n int) int { return C + M*(n-1) }},
+		{"user contents", func(n int) string { return contents(joinN(`{"role":"user","parts":[0]}`, n)) },
+			func(n int) int { return (C + P) * n }},
+		{"contents that are not objects", func(n int) string { return contents(joinN(`0`, n)) }, func(n int) int { return C * n }},
+		{"model role escaped: another turn", func(n int) string {
+			return contents(joinN(`{"role":"mod\u0065l","parts":[0]}`, n))
+		}, func(n int) int { return (C + P) * n }},
+		{"model content not strict JSON: another turn", func(n int) string {
+			return contents(joinN(`{"role":"model","parts":[0],}`, n))
+		}, func(n int) int { return (C + P) * n }},
+		{"functionCall parts", func(n int) string { return model(joinN(`{"functionCall":{}}`, n)) }, func(n int) int { return C + H*n }},
+		{"inline_data parts", func(n int) string { return user(joinN(`{"inline_data":0}`, n)) }, func(n int) int { return C + H*n }},
+		{"functionResponse parts", func(n int) string {
+			return user(`{"function_response":{"name":"f","parts":[` + joinN(`0`, n) + `]}}`)
+		}, func(n int) int { return C + H + P*n }},
+		{"functionResponse fileData parts", func(n int) string {
+			return user(`{"functionResponse":{"parts":[` + joinN(`{"fileData":0}`, n) + `]}}`)
+		}, func(n int) int { return C + H + H*n }},
+		{"systemInstruction parts", func(n int) string {
+			return `{"system_instruction":{"parts":[` + joinN(`0`, n) + `]},"contents":[]}`
+		}, func(n int) int { return C + P*n }},
+		{"odd token (weighed by the walk)", func(n int) string { return user(`1"x",` + joinN("{}", n-1)) },
+			func(n int) int { return C + P*n }},
+	}
+	weigh := func(body string) int {
+		in := []byte(body)
+		var m [gkN]member
+		cc, ok := scanGeminiTop(in, &m)
+		if !ok {
+			t.Fatalf("%.80s: not an object", body)
+		}
+		if cc.odd {
+			cc = convCountWalk(in, m[gkContents].value, 1<<40)
+		}
+		if sys := m[gkSys2]; sys.found() {
+			cc.weight += systemWeight(in, sys.value)
+		}
+		return cc.weight
+	}
+	full := !raceEnabled && !testing.Short()
+	for _, c := range conv {
+		for _, n := range []int{2, 3, 50} {
+			if got, want := weigh(c.body(n)), c.weight(n); got != want {
+				t.Errorf("%s: %d weigh %d, want %d", c.name, n, got, want)
+			}
+		}
+		if !full {
+			continue
+		}
+		// the most within the limit
+		n := 2
+		for c.weight(n*2) <= gemMaxConv {
+			n *= 2
+		}
+		for step := n / 2; step > 0; step /= 2 {
+			if c.weight(n+step) <= gemMaxConv {
+				n += step
+			}
+		}
+		if _, gerr := readGemini([]byte(c.body(n))); gerr != nil {
+			t.Errorf("%s: %d weigh %d, within the limit; got %v", c.name, n, c.weight(n), gerr)
+		}
+		if _, gerr := readGemini([]byte(c.body(n + 1))); gerr != errConvTooLarge {
+			t.Errorf("%s: %d weigh %d, past the limit; got %v", c.name, n+1, c.weight(n+1), gerr)
+		}
+	}
+	if !strings.Contains(errConvTooLarge.msg, "weigh more than "+strconv.Itoa(gemMaxConv)+",") {
+		t.Errorf("the message does not give the limit: %s", errConvTooLarge.msg)
+	}
+	if 5*convCountFrom > gemMaxConv {
+		t.Errorf("a body of %d bytes, not weighed, may weigh %d (5 a byte), past the limit", convCountFrom, 5*convCountFrom)
+	}
+
+	V := gemMaxSchemaValues
 	x := `,"contents":[{"role":"user","parts":[{"text":"x"}]}]}`
-	cases := []struct {
+	values := []struct {
 		name string
 		body func(n int) string // n: the count
-		max  int
 	}{
-		{"parts {}", func(n int) string { return user(joinN("{}", n-1)) }, P},
-		{"parts 0", func(n int) string { return user(joinN("0", n-1)) }, P},
-		{"parts, two parts members", func(n int) string {
-			return `{"contents":[{"role":"user","parts":[` + joinN("0", n/2) + `],"parts":[` + joinN("0", n-1-n/2) + `]}]}`
-		}, P},
-		{"contents", func(n int) string { return `{"contents":[` + joinN(`{"role":"model"}`, n) + `]}` }, P},
-		{"functionResponse parts", func(n int) string {
-			return user(`{"function_response":{"name":"f","parts":[` + joinN(`{"text":"r"}`, n-2) + `]}}`)
-		}, P},
-		{"systemInstruction parts", func(n int) string {
-			return `{"system_instruction":{"parts":[` + joinN(`{"text":"s"}`, n-3) + `]},"contents":[{"parts":[{"text":"x"}]}]}`
-		}, P},
-		{"odd token (counted by the walk)", func(n int) string { return user(`1"x",` + joinN("{}", n-2)) }, P},
 		{"tool default", func(n int) string {
 			return `{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"default":[` + joinN("0", n-7) + `]}}]}]` + x
-		}, V},
+		}},
 		{"responseSchema enum", func(n int) string {
 			return `{"generationConfig":{"responseSchema":{"enum":[` + joinN(`"e"`, n-3) + `]}}` + x
-		}, V},
-		{"declarations", func(n int) string { return `{"tools":[{"functionDeclarations":[` + joinN("{}", n-2) + `]}]` + x }, V},
-		{"tools", func(n int) string { return `{"tools":[` + joinN("{}", n) + `]` + x }, V},
+		}},
+		{"declarations", func(n int) string { return `{"tools":[{"functionDeclarations":[` + joinN("{}", n-2) + `]}]` + x }},
+		{"tools", func(n int) string { return `{"tools":[` + joinN("{}", n) + `]` + x }},
 		{"generationConfig members", func(n int) string {
 			var b strings.Builder
 			for i := range n {
@@ -346,18 +510,69 @@ func TestGeminiLimits(t *testing.T) {
 				b.WriteString(`"k` + strconv.Itoa(i) + `":0`)
 			}
 			return `{"generation_config":{` + b.String() + `}` + x
-		}, V},
+		}},
 		{"allowedFunctionNames", func(n int) string {
 			return `{"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":[` + joinN(`"f"`, n-2) + `]}}` + x
-		}, V},
+		}},
 	}
-	for _, c := range cases {
-		if _, gerr := readGemini([]byte(c.body(c.max))); gerr != nil {
-			t.Errorf("%s: %d is within the limit, got %v", c.name, c.max, gerr)
+	if !full {
+		return
+	}
+	for _, c := range values {
+		if _, gerr := readGemini([]byte(c.body(V))); gerr != nil {
+			t.Errorf("%s: %d is within the limit, got %v", c.name, V, gerr)
 		}
-		_, gerr := readGemini([]byte(c.body(c.max + 1)))
-		if gerr == nil || gerr.status != 400 || !strings.Contains(gerr.msg, "at most "+strconv.Itoa(c.max)+" ") {
-			t.Errorf("%s: %d is past the limit, got %v", c.name, c.max+1, gerr)
+		_, gerr := readGemini([]byte(c.body(V + 1)))
+		if gerr == nil || gerr.status != 400 || !strings.Contains(gerr.msg, "at most "+strconv.Itoa(V)+" ") {
+			t.Errorf("%s: %d is past the limit, got %v", c.name, V+1, gerr)
+		}
+	}
+}
+
+// Small bodies are not weighed: readGemini relies on the weight being at
+// most 5 a byte (checkSkipContents) and the schema values at most one a
+// byte of tools, toolConfig and generationConfig.
+func TestValueCountAtMostBytes(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(5))
+	n := 20000
+	if raceEnabled {
+		n = 2000
+	}
+	val := func() string {
+		if r.Intn(3) == 0 {
+			return string(walkRandDoc(r))
+		}
+		return walkFrags[r.Intn(len(walkFrags))]
+	}
+	for range n {
+		var b strings.Builder
+		b.WriteString(`{"tools":[`)
+		for i, nt := 0, r.Intn(4); i < nt; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(`{"function_declarations":[`)
+			for j, nd := 0, r.Intn(4); j < nd; j++ {
+				if j > 0 {
+					b.WriteString(",")
+				}
+				b.WriteString(`{"name":"f","parameters":` + val() + `,"parametersJsonSchema":` + val() + `}`)
+			}
+			b.WriteString(`],"googleSearch":` + val() + `}`)
+		}
+		b.WriteString(`],"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":` + val() + `}},` +
+			`"generationConfig":{"responseSchema":` + val() + `,"thinkingConfig":` + val() + `,"responseModalities":` + val() + `}}`)
+		in := []byte(b.String())
+		var g gemBody
+		if !scanTop(in, g.m[:], gemTopKeys[:]...) {
+			continue
+		}
+		tools, cfg, gen := g.m[gkTools].value, g.pick(gkToolCfg, gkToolCfg2), g.pick(gkGen, gkGen2)
+		vc := valueCount{b: in, max: 1 << 40}
+		vc.schemaValues(tools, cfg, gen)
+		if size := spanLen(tools) + spanLen(cfg) + spanLen(gen); vc.n > size {
+			t.Fatalf("%s: %d values in %d bytes", in, vc.n, size)
 		}
 	}
 }
@@ -385,7 +600,7 @@ func TestGeminiOverLimitServed(t *testing.T) {
 		}
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil || rec.Code != 400 || e.Error.Status != "INVALID_ARGUMENT" ||
-		!strings.Contains(e.Error.Message, "at most "+strconv.Itoa(gemMaxParts)) {
+		e.Error.Message != errConvTooLarge.msg {
 		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 	}
 	if n := len(h.f.requests("/chat/completions")); n != 0 {
@@ -402,44 +617,100 @@ func TestGeminiOverLimitServed(t *testing.T) {
 	}
 }
 
-// What translating allocates at the limits, per contents element or part
-// and per schema value; with the collector off that is also the most the
-// translator holds. Past the limits nothing is translated.
+// mostWithin is the largest n with weight(n) <= limit (weight grows with n).
+func mostWithin(weight func(int) int, limit int) int {
+	n := 1
+	for weight(n*2) <= limit {
+		n *= 2
+	}
+	for step := n / 2; step > 0; step /= 2 {
+		if weight(n+step) <= limit {
+			n += step
+		}
+	}
+	return n
+}
+
+// What translating allocates at the limits, per unit of weight or schema
+// value, for each kind of element; with the collector off that is also the
+// most the translator holds. Past the limits nothing is translated.
 func TestGeminiTranslateAllocAtLimits(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation counts differ under the race detector")
 	}
-	P, V := gemMaxParts, gemMaxSchemaValues
+	V := gemMaxSchemaValues
 	opts := gemOpts{upModel: "gemini-x", clientModel: "g", stripParts: true}
+	contents := func(cs string) string { return `{"contents":[` + cs + `]}` }
+	calls := func(n int, long bool) string { // distinct names; long: 64 characters, the most a name keeps
+		var b strings.Builder
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			name := "f" + strconv.Itoa(i)
+			if long {
+				name = strings.Repeat("f", 64-len(name)) + name
+			}
+			b.WriteString(`{"functionCall":{"name":"` + name + `"}}`)
+		}
+		return b.String()
+	}
+	const C, M, P, L, H = convContent, convMerged, convPart, convModelPart, convHeavy
 	cases := []struct {
 		name    string
-		body    string
-		units   int
-		perUnit uint64 // bytes
+		body    func(n int) string
+		weight  func(n int) int // of n elements; 0: n schema values
+		perUnit uint64          // bytes
 	}{
-		// a part kept costs a 688-byte record, grown by appending
-		{"parts {}", `{"contents":[{"role":"user","parts":[` + joinN("{}", P-1) + `]}]}`, P, 16},
-		{"parts text", `{"contents":[{"role":"user","parts":[` + joinN(`{"text":"x"}`, P-1) + `]}]}`, P, 800},
-		{"contents", `{"contents":[` + joinN(`{"role":"user","parts":[{"text":"x"}]}`, P/2) + `]}`, P, 800},
-		{"tool default", `{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","default":[` + joinN("0", V-20) + `]}}}}]}],"contents":[{"parts":[{"text":"x"}]}]}`, V, 256},
-		{"responseSchema enum", `{"generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"string","enum":[` + joinN(`"a"`, V-20) + `]}},"contents":[{"parts":[{"text":"x"}]}]}`, V, 320},
+		{"user parts {}", func(n int) string { return contents(`{"role":"user","parts":[` + joinN("{}", n) + `]}`) },
+			func(n int) int { return C + P*n }, 2},
+		{"user text parts", func(n int) string { return contents(`{"role":"user","parts":[` + joinN(`{"text":"x"}`, n) + `]}`) },
+			func(n int) int { return C + P*n }, 100},
+		{"user contents", func(n int) string { return contents(joinN(`{"role":"user","parts":[{"text":"x"}]}`, n)) },
+			func(n int) int { return (C + P) * n }, 100},
+		{"model text parts", func(n int) string { return contents(`{"role":"model","parts":[` + joinN(`{"text":"x"}`, n) + `]}`) },
+			func(n int) int { return C + L*n }, 100},
+		{"model turn kept chunk by chunk", func(n int) string {
+			return contents(joinN(`{"role":"model","parts":[{"text":" word"}]}`, n))
+		}, func(n int) int { return C + L + (M+L)*(n-1) }, 100},
+		{"functionCall parts, no results", func(n int) string { return contents(`{"role":"model","parts":[` + calls(n, false) + `]}`) },
+			func(n int) int { return C + H*n }, 100},
+		{"functionCall parts, 64-character names", func(n int) string {
+			return contents(`{"role":"model","parts":[` + calls(n, true) + `]}`)
+		}, func(n int) int { return C + H*n }, 128},
+		{"systemInstruction text parts", func(n int) string {
+			return `{"systemInstruction":{"parts":[` + joinN(`{"text":"x"}`, n) + `]},"contents":[]}`
+		}, func(n int) int { return C + P*n }, 100},
+		{"tool default", func(n int) string {
+			return `{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","default":[` +
+				joinN("0", n-20) + `]}}}}]}],"contents":[{"parts":[{"text":"x"}]}]}`
+		}, nil, 256},
+		{"responseSchema enum", func(n int) string {
+			return `{"generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"string","enum":[` +
+				joinN(`"a"`, n-20) + `]}},"contents":[{"parts":[{"text":"x"}]}]}`
+		}, nil, 320},
 	}
 	for _, c := range cases {
-		in := []byte(c.body)
+		n, units := V, V
+		if c.weight != nil {
+			n = mostWithin(c.weight, gemMaxConv)
+			units = c.weight(n)
+		}
+		in := []byte(c.body(n))
 		dst := make([]byte, 0, len(in)+len(in)/8+4096) // as handleGemini
 		var gerr *gemError
 		got := allocOf(1, func() { _, _, gerr = translateGemini(in, dst[:0], opts) })
 		if gerr != nil {
 			t.Fatalf("%s: %v", c.name, gerr)
 		}
-		t.Logf("%-20s %6d units: %9d bytes, %4d per unit", c.name, c.units, got, got/uint64(c.units))
-		if got > uint64(c.units)*c.perUnit {
-			t.Errorf("%s: translating %d units allocated %d bytes, %d per unit; at most %d", c.name, c.units, got, got/uint64(c.units), c.perUnit)
+		t.Logf("%-32s %7d units: %9d bytes, %4d per unit", c.name, units, got, got/uint64(units))
+		if got > uint64(units)*c.perUnit {
+			t.Errorf("%s: translating %d units allocated %d bytes, %d per unit; at most %d", c.name, units, got, got/uint64(units), c.perUnit)
 		}
 	}
-	// four times as many: refused after counting, nothing built
+	// four times as much: refused after weighing or counting, nothing built
 	for _, c := range []struct{ name, body string }{
-		{"parts {}", `{"contents":[{"role":"user","parts":[` + joinN("{}", 4*P) + `]}]}`},
+		{"parts {}", contents(`{"role":"user","parts":[` + joinN("{}", 4*gemMaxConv/P) + `]}`)},
 		{"tool default", `{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"default":[` + joinN("0", 4*V) + `]}}]}],"contents":[]}`},
 		{"responseSchema enum", `{"generationConfig":{"responseSchema":{"enum":[` + joinN("0", 4*V) + `]}},"contents":[]}`},
 	} {
@@ -449,6 +720,38 @@ func TestGeminiTranslateAllocAtLimits(t *testing.T) {
 		if gerr == nil || got > 4<<10 {
 			t.Errorf("%s past the limit: %v, allocated %d bytes", c.name, gerr, got)
 		}
+	}
+}
+
+// A chat the SDKs' chat helpers kept chunk by chunk (one model content of
+// one text part per streamed chunk; DESIGN.md 13.18): 100,000 chunks are
+// well within the limit, and translate as one message.
+func TestGeminiChatHistoryChunks(t *testing.T) {
+	const chunks = 100000
+	var b strings.Builder
+	b.WriteString(`{"contents":[{"role":"user","parts":[{"text":"write a long story"}]}`)
+	for i := range chunks {
+		b.WriteString(`,{"role":"model","parts":[{"text":" word` + strconv.Itoa(i) + `"}]}`)
+	}
+	b.WriteString(`,{"role":"user","parts":[{"text":"go on"}]}]}`)
+	in := []byte(b.String())
+	var m [gkN]member
+	if cc, ok := scanGeminiTop(in, &m); !ok || cc.weight > gemMaxConv/3 {
+		t.Fatalf("%d chunks weigh %d (%v), more than a third of the limit", chunks, cc.weight, ok)
+	}
+	if raceEnabled {
+		return
+	}
+	opts := gemOpts{upModel: "gemini-x", clientModel: "g"}
+	var out []byte
+	var gerr *gemError
+	got := allocOf(1, func() { out, _, gerr = translateGemini(in, nil, opts) })
+	if gerr != nil || strings.Count(string(out), `"role":"assistant"`) != 1 {
+		t.Fatalf("%d chunks: %v, %d assistant messages", chunks, gerr, strings.Count(string(out), `"role":"assistant"`))
+	}
+	t.Logf("%d chunks, %d bytes: %d bytes allocated", chunks, len(in), got)
+	if got > 32<<20 {
+		t.Fatalf("translating %d chunks allocated %d bytes", chunks, got)
 	}
 }
 
@@ -473,7 +776,7 @@ func TestSchemaRuleLoopsLinear(t *testing.T) {
 		if !ok {
 			t.Fatal("parse")
 		}
-		w := schemaWork{left: 1 << 40}
+		w := schemaWork{left: 1 << 40, out: 1 << 40}
 		cleanSchemaIn(nd, gemini, &w)
 		return string(nd.bytes()), 1<<40 - w.left
 	}
@@ -512,7 +815,7 @@ func TestSchemaWorkBounded(t *testing.T) {
 	a, _ := parseONode([]byte(s), span{0, len(s)}, 0)
 	b, _ := parseONode([]byte(s), span{0, len(s)}, 0)
 	cleanSchema(a, true)
-	w := schemaWork{left: gemSchemaWork}
+	w := schemaWork{left: gemSchemaWork, out: gemSchemaOutBase}
 	cleanSchemaIn(b, true, &w)
 	if got, want := b.bytesIn(&w), a.bytes(); w.spent() || string(got) != string(want) {
 		t.Fatalf("depth 10: cleaned with a budget %.100s, without %.100s", got, want)
@@ -528,12 +831,75 @@ func TestSchemaWorkBounded(t *testing.T) {
 	} else {
 		got = allocOf(1, run)
 	}
-	if gerr != errSchemaWork {
-		t.Fatalf("depth 18: got %v, want %v", gerr, errSchemaWork)
+	if gerr == nil || !strings.HasPrefix(gerr.msg, "tool and response schemas are too large") {
+		t.Fatalf("depth 18: got %v, want the schema work error", gerr)
 	}
 	t.Logf("depth 18: %d bytes allocated", got)
 	if got > 64<<20 {
 		t.Fatalf("depth 18: allocated %d bytes", got)
+	}
+}
+
+// The same graph with a wide or long node shared. A visit takes units by
+// the width of the node it reads (its members, their elements, a 64th of
+// their bytes): cleaning the node alone takes at least that many. So a
+// shared one cannot make cleaning read for seconds, and writing takes its
+// bytes, so not write gigabytes either; the rules no longer allocate per
+// visit (str decodes once; enum and required lists are built only when
+// they change). Such graphs took 0.4 to 4.8 GiB, up to 13.7 s, before.
+func TestSchemaWorkBoundedWideNodes(t *testing.T) {
+	list := func(n int, item string) string { return joinN(item, n) }
+	cases := []struct {
+		name  string
+		k     int // levels of {"items":X,"anyOf":[{},{}]}: 2^k paths to the leaf
+		leaf  string
+		width int // units a visit of the leaf takes at least
+	}{
+		{"description of 8 KiB", 14, `{"type":"string","description":"` + strings.Repeat("d", 8<<10) + `"}`, 8 << 10 / 64},
+		{"description of 64 KiB", 11, `{"type":"string","description":"` + strings.Repeat("d", 64<<10) + `"}`, 64 << 10 / 64},
+		// cleaned within the units; writing it would take 8 MiB
+		{"description of 64 KiB, written", 7, `{"type":"string","description":"` + strings.Repeat("d", 64<<10) + `"}`, 64 << 10 / 64},
+		{"type list of 1000", 14, `{"type":[` + list(1000, `"string"`) + `]}`, 1000},
+		{"type list of 1000 escaped", 14, `{"type":[` + list(1000, `"\u0073tring"`) + `]}`, 1000},
+		{"enum of 1000 numbers and a string", 14, `{"enum":[` + list(1000, "1") + `,"x"]}`, 1000},
+		{"required list of 1000", 14, `{"type":"object","properties":{"a":{"type":"string"}},"required":[` + list(1000, `"a"`) + `]}`, 1000},
+	}
+	if raceEnabled {
+		cases = cases[:1]
+	}
+	opts := gemOpts{upModel: "gemini-x", clientModel: "g"}
+	for _, c := range cases {
+		leaf, ok := parseONode([]byte(c.leaf), span{0, len(c.leaf)}, 0)
+		if !ok {
+			t.Fatalf("%s: does not parse", c.name)
+		}
+		w := schemaWork{left: 1 << 40, out: 1 << 40}
+		cleanSchemaIn(leaf, true, &w)
+		if used := 1<<40 - w.left; used < c.width {
+			t.Errorf("%s: cleaning it took %d units, less than its width %d", c.name, used, c.width)
+		}
+
+		s := c.leaf
+		for range c.k {
+			s = `{"items":` + s + `,"anyOf":[{},{}]}`
+		}
+		in := []byte(`{"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"p":` + s +
+			`}}}]}],"contents":[{"parts":[{"text":"x"}]}]}`)
+		var gerr *gemError
+		run := func() { _, _, gerr = translateGemini(in, nil, opts) }
+		var got uint64
+		if raceEnabled {
+			run()
+		} else {
+			got = allocOf(1, run)
+		}
+		if gerr == nil || !strings.HasPrefix(gerr.msg, "tool and response schemas are too large") {
+			t.Fatalf("%s, 2^%d paths: got %v, want the schema work error", c.name, c.k, gerr)
+		}
+		t.Logf("%s, 2^%d paths, %d-byte body: %d bytes allocated", c.name, c.k, len(in), got)
+		if got > 8<<20 { // the most: writing up to 4 times the size of tools and 1 MiB (gemSchemaOut)
+			t.Errorf("%s, 2^%d paths: a %d-byte body allocated %d bytes", c.name, c.k, len(in), got)
+		}
 	}
 }
 
@@ -633,7 +999,7 @@ func TestPendQueueMatchesScan(t *testing.T) {
 // looks at a few calls per result (the scan it replaced looked at n/2 on
 // average).
 func TestPairLinear(t *testing.T) {
-	const n = 20000
+	const n = 15000 // within gemMaxConv: a call and its result weigh 64
 	var calls, byName, byID strings.Builder
 	for i := range n {
 		if i > 0 {
@@ -665,6 +1031,11 @@ func TestPairLinear(t *testing.T) {
 
 // nameMap gives the names the scan from _2 gave.
 func TestNameMapMatchesScan(t *testing.T) {
+	t.Parallel()
+	// the code nameMap replaced; shared counts the names whose suffixed
+	// form was cut to a prefix that another base had been cut to
+	cutBy := map[string]string{}
+	shared := 0
 	refGet := func(up, taken map[string]string, orig string) string {
 		if u, ok := up[orig]; ok {
 			return u
@@ -679,6 +1050,10 @@ func TestNameMapMatchesScan(t *testing.T) {
 			u = base
 			if len(u)+len(suf) > 64 {
 				u = u[:64-len(suf)]
+				if b, ok := cutBy[u]; ok && b != base {
+					shared++
+				}
+				cutBy[u] = base
 			}
 			u += suf
 		}
@@ -687,14 +1062,28 @@ func TestNameMapMatchesScan(t *testing.T) {
 	}
 	r := rand.New(rand.NewSource(4))
 	long := strings.Repeat("y", 60)
-	parts := []string{"a", "a.", "a_", "_2", "_3", "2", ".", "-", long, "b", "_1", "_10", "x"}
-	for range 2000 {
+	parts := []string{"a", "a.", "a_", "_2", "_3", "2", ".", "-", long, long, "b", "_1", "_10", "x", "ab", "abc", "abd"}
+	rounds := 2000
+	if raceEnabled {
+		rounds = 300
+	}
+	for range rounds {
 		m := newNameMap()
 		up, taken := map[string]string{}, map[string]string{}
-		for range 60 {
+		clear(cutBy)
+		for range 60 + r.Intn(60) {
 			var b strings.Builder
-			for k, nk := 0, 1+r.Intn(4); k < nk; k++ {
-				b.WriteString(parts[r.Intn(len(parts))])
+			if r.Intn(2) == 0 {
+				for k, nk := 0, 1+r.Intn(4); k < nk; k++ {
+					b.WriteString(parts[r.Intn(len(parts))])
+				}
+			} else {
+				// 62 to 66 characters: cut to 64, and to 62 or 61 for a
+				// suffix, where bases that differ further on meet
+				b.WriteString(long)
+				for k, nk := 0, 2+r.Intn(5); k < nk; k++ {
+					b.WriteByte("ab._"[r.Intn(4)])
+				}
 			}
 			orig := b.String()
 			if got, want := m.get(orig), refGet(up, taken, orig); got != want {
@@ -702,28 +1091,40 @@ func TestNameMapMatchesScan(t *testing.T) {
 			}
 		}
 	}
+	if shared < rounds/4 {
+		t.Fatalf("only %d names went to a cut prefix shared by other bases: the test no longer covers it", shared)
+	}
 }
 
-// n names that are the same once cut to 64 characters: before, each one
-// tried every suffix from _2 on, building a string per try.
+// Names that collide once sanitised: before, each one tried every suffix
+// from _2 on, building a string per try. Either all of them are the same
+// base (cut to 64 characters), or pairs are (a dot and an underscore) and
+// the bases differ only past where a suffix cuts them.
 func TestNameMapLinear(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation counts differ under the race detector")
 	}
 	const n = 4000
-	long := strings.Repeat("x", 64)
-	names := make([]string, n)
-	for i := range names {
-		names[i] = long + strconv.Itoa(i)
+	same, pairs := make([]string, n), make([]string, n)
+	const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	for i := range n {
+		same[i] = strings.Repeat("x", 64) + strconv.Itoa(i)
+		xyz := string([]byte{digits[i/2/62/62%62], digits[i/2/62%62], digits[i/2%62]})
+		pairs[i] = strings.Repeat("a", 60) + "_._"[i%2:i%2+1] + xyz
 	}
-	got := allocOf(1, func() {
-		m := newNameMap()
-		for _, s := range names {
-			m.get(s)
+	for _, c := range []struct {
+		name  string
+		names []string
+	}{{"one base", same}, {"bases cut alike", pairs}} {
+		got := allocOf(1, func() {
+			m := newNameMap()
+			for _, s := range c.names {
+				m.get(s)
+			}
+		})
+		t.Logf("%s, %d names: %d bytes allocated", c.name, n, got)
+		if got > 8<<20 {
+			t.Errorf("%s: naming %d colliding tools allocated %d bytes", c.name, n, got)
 		}
-	})
-	t.Logf("%d colliding names: %d bytes allocated", n, got)
-	if got > 8<<20 {
-		t.Fatalf("naming %d colliding tools allocated %d bytes", n, got)
 	}
 }

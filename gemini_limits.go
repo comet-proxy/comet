@@ -2,41 +2,84 @@ package main
 
 // Limits on what the Gemini translator builds per request (DESIGN.md 13.18).
 //
-// The translator materialises something per element: a message per content,
-// per part a record and what it becomes (a content part, a tool call, a tool
-// message), per member of the objects it reads by name a map entry, per
-// schema value a tree node. Those cost from tens to hundreds of bytes while
-// the element can be two bytes of JSON ({} or 0,), so a small body could
-// make it allocate hundreds of MiB. readGemini counts them on the raw bytes
-// before anything is built and answers 400 past the limits.
+// The translator materialises something per element: a message per content
+// (unless it continues a model turn), per part what it becomes (a slice
+// entry, a content part, a tool call and its bookkeeping, a tool message),
+// per member of the objects it reads by name a map entry, per schema value
+// a tree node. Those cost from tens to hundreds of bytes while the element
+// can be two bytes of JSON ({} or 0,), so a small body could make it
+// allocate hundreds of MiB. readGemini weighs and counts them on the raw
+// bytes before anything is built and answers 400 past the limits.
 
 const (
-	// gemMaxParts: contents elements and parts (of contents, of
-	// systemInstruction and of functionResponse objects) per request.
-	gemMaxParts = 50000
+	// gemMaxConv: the weight of what translating contents and
+	// systemInstruction builds, per request. A content weighs convContent
+	// (a message), or convMerged when it continues a model turn (a model
+	// content right after one: its parts join the same message). A part
+	// weighs convPart, convModelPart in a model turn, and convHeavy with a
+	// functionCall, functionResponse, inlineData or fileData member (either
+	// spelling); the parts of a functionResponse weigh as parts, those of
+	// systemInstruction as a user turn's. A unit stands for at most about
+	// 45 bytes the translator holds (DESIGN.md 13.18 has the measurements):
+	// a text part of a model turn is a slice entry, of a user turn a content
+	// part; a message is a chat message; a call its record, its pending
+	// entry, its names and a placeholder result. So a long streamed answer
+	// kept chunk by chunk (one model content of one text part per chunk, as
+	// the SDKs' chat helpers keep it) weighs 3 a chunk.
+	gemMaxConv    = 1_000_000
+	convContent   = 10
+	convMerged    = 1
+	convPart      = 6
+	convModelPart = 2
+	convHeavy     = 32
+	// convCountFrom: a body up to this size is not weighed (nor counted):
+	// it weighs at most 5 a byte (a content of 10 takes at least 2 bytes,
+	// a part of 6 also, a heavy part at least 14), half the limit.
+	convCountFrom = gemMaxConv / 10
 	// gemMaxSchemaValues: what the translator builds from tools, toolConfig
 	// and generationConfig per request: an entry per member of the objects
 	// it reads by name (tool objects, declarations, the configs), an
 	// element per list (declarations, allowedFunctionNames,
-	// responseModalities), a node per schema value.
+	// responseModalities), a node per schema value. Each starts at its own
+	// byte, so spans shorter than this are not counted.
 	gemMaxSchemaValues = 100000
-	// gemSchemaWork: units of work schema cleaning may take per request
-	// (schemaWork: a node visited or written, a property placed). A tree
-	// within gemMaxSchemaValues takes one to two per node (its objects are
-	// visited once a round, 2 or 3 rounds in practice, at most 8, and each
-	// node is written once); one that a rule turns into a graph, up to
-	// 2^depth.
+	// gemSchemaWork: units of work cleaning and writing the schemas may
+	// take per request (schemaWork). A tree within gemMaxSchemaValues takes
+	// a few per node (a visit reads a node's members and their elements,
+	// once a round, 2 or 3 rounds in practice, at most 8; each node is
+	// written once); one that a rule turns into a graph, up to 2^depth.
 	gemSchemaWork = 8 * gemMaxSchemaValues
+	// gemSchemaOut, gemSchemaOutBase: the bytes writing the schemas may
+	// take per request: gemSchemaOut times the size of tools and
+	// generationConfig, plus gemSchemaOutBase. Cleaning a tree writes about
+	// its size; a graph writes each path.
+	gemSchemaOut     = 4
+	gemSchemaOutBase = 1 << 20
 )
 
 var (
-	errTooManyParts = badArg("request has too many contents and parts: at most %d are allowed per request "+
-		"(contents, their parts, functionResponse parts and systemInstruction parts together)", gemMaxParts)
+	errConvTooLarge = badArg("request is too large to translate: its contents and systemInstruction weigh more than %d, "+
+		"the limit per request (a content %d, or %d when it continues a model turn; a part %d, or %d in a model turn, "+
+		"or %d with functionCall, functionResponse, inlineData or fileData; a part of a functionResponse weighs as a part, "+
+		"systemInstruction as a content)", gemMaxConv, convContent, convMerged, convPart, convModelPart, convHeavy)
 	errTooManyValues = badArg("tools, toolConfig and generationConfig are too large: at most %d tools, function declarations, "+
 		"schema nodes and settings are allowed per request", gemMaxSchemaValues)
-	errSchemaWork = badArg("tool and response schemas are too large: cleaning them would visit or write more than %d schema nodes, "+
-		"the limit per request", gemSchemaWork)
 )
+
+// schemaWorkFor is the budget for the schemas of g (gemSchemaWork,
+// gemSchemaOut).
+func schemaWorkFor(g *gemBody) schemaWork {
+	size := spanLen(g.m[gkTools].value) + spanLen(g.pick(gkGen, gkGen2))
+	return schemaWork{left: gemSchemaWork, out: gemSchemaOut*size + gemSchemaOutBase}
+}
+
+// schemaWorkError is the answer when the schemas took all of a budget that
+// allowed out bytes.
+func schemaWorkError(out int) *gemError {
+	return badArg("tool and response schemas are too large: cleaning them would take more than %d units of work "+
+		"or write more than %d bytes (%d times the size of tools and generationConfig plus %d), the limits for this request",
+		gemSchemaWork, out, gemSchemaOut, gemSchemaOutBase)
+}
 
 // the top-level members of a Gemini request the translator reads
 const (
@@ -72,36 +115,55 @@ func (g *gemBody) pick(a, b int) span {
 
 // readGemini reads the top level of a Gemini request and checks it against
 // the limits, before anything is translated (the proxy calls it before
-// fetching media). The contents are counted in the scan that finds the
-// members (skipContents), the rest with the walkers the translator uses.
+// fetching media). The contents are weighed in the scan that finds the
+// members (skipContents), the rest counted with the walkers the
+// translator uses; a body or spans too small to reach a limit are not.
 func readGemini(in []byte) (gemBody, *gemError) {
 	g := gemBody{in: in}
-	cc, ok := scanGeminiTop(in, &g.m)
+	var cc convCount
+	weigh := len(in) > convCountFrom
+	ok := false
+	if weigh {
+		cc, ok = scanGeminiTop(in, &g.m)
+	} else {
+		ok = scanTop(in, g.m[:], gemTopKeys[:]...)
+	}
 	if !ok {
 		return g, badArg("request body is not a JSON object")
 	}
 	if g.pick(gkCached, gkCached2).ok() {
 		return g, badArg("cachedContent is not supported: Copilot caches prompts implicitly")
 	}
-	if cc.odd {
-		cc = convCountWalk(in, g.m[gkContents].value, gemMaxParts)
+	if weigh {
+		if cc.odd {
+			cc = convCountWalk(in, g.m[gkContents].value, gemMaxConv)
+		}
+		if sys := g.pick(gkSys, gkSys2); sys.ok() {
+			cc.weight += systemWeight(in, sys)
+		}
+		if cc.weight > gemMaxConv {
+			return g, errConvTooLarge
+		}
 	}
-	parts := cc.contents + cc.parts
-	if sys := g.pick(gkSys, gkSys2); sys.ok() {
-		parts += systemParts(in, sys)
-	}
-	if parts > gemMaxParts {
-		return g, errTooManyParts
-	}
-	vc := valueCount{b: in, max: gemMaxSchemaValues}
-	vc.schemaValues(g.m[gkTools].value, g.pick(gkToolCfg, gkToolCfg2), g.pick(gkGen, gkGen2))
-	if vc.over() {
-		return g, errTooManyValues
+	tools, toolCfg, gen := g.m[gkTools].value, g.pick(gkToolCfg, gkToolCfg2), g.pick(gkGen, gkGen2)
+	if spanLen(tools)+spanLen(toolCfg)+spanLen(gen) > gemMaxSchemaValues {
+		vc := valueCount{b: in, max: gemMaxSchemaValues}
+		vc.schemaValues(tools, toolCfg, gen)
+		if vc.over() {
+			return g, errTooManyValues
+		}
 	}
 	return g, nil
 }
 
-// scanGeminiTop is scanTop(b, out[:], gemTopKeys[:]...) that also counts
+func spanLen(sp span) int {
+	if sp.ok() {
+		return sp.end - sp.start
+	}
+	return 0
+}
+
+// scanGeminiTop is scanTop(b, out[:], gemTopKeys[:]...) that also weighs
 // the contents (the value out[gkContents] gets) as it skips them: the same
 // loop (scanTopEnds without ends), with skipContents, which gives skipValue's
 // end and ok, for an array value of "contents".
@@ -163,23 +225,12 @@ func scanGeminiTop(b []byte, out *[gkN]member) (convCount, bool) {
 	return cc, false
 }
 
-// convCount is what translating a contents array builds: elements, parts
-// (those of every parts member of a content, and of every parts member of a
-// functionResponse in one), and whether the count could be read off
-// bracket counting (odd: it could not).
+// convCount is the weight (gemMaxConv) of what translating a contents
+// array builds, and whether it could be read off bracket counting (odd: it
+// could not).
 type convCount struct {
-	contents, parts int
-	odd             bool
-}
-
-// add counts a value that starts in a container of kind k.
-func (c *convCount) add(k uint8) {
-	switch k {
-	case ckContents:
-		c.contents++
-	case ckParts, ckFRParts:
-		c.parts++
-	}
+	weight int
+	odd    bool
 }
 
 // container kinds skipContents follows, by depth
@@ -191,6 +242,7 @@ const (
 	ckPart           // depth 4: an element of that which is an object
 	ckFR             // depth 5: the value of its "functionResponse" or "function_response"
 	ckFRParts        // depth 6: the value of that one's "parts"
+	ckFRPart         // depth 7: an element of that which is an object
 )
 
 // where skipContents is in the container at the current depth
@@ -221,7 +273,122 @@ var byteClass = func() (t [256]uint8) {
 	return
 }()
 
-// skipContents is skipValue(b, i) for the value of "contents", counting on
+// convScan is what skipContents follows beyond bracket counting.
+type convScan struct {
+	c         convCount
+	kind      [ckFRPart + 1]uint8
+	key       uint8 // what the value of the key just read opens, if it is a container
+	role      bool  // the value coming is a content's role
+	prevModel bool  // the content before was a model turn
+	// the content open at depth 2: its last role is the string "model"
+	// (unescaped), its members are not strict JSON (bad: the translator
+	// may read none of them), it has no member yet (first), and its parts
+	// so far, by weight
+	model, bad, first bool
+	light, heavy      int
+	partHeavy         [2]bool // the part open at depth 4, at depth 7
+}
+
+// value notes a value at depth d starting with ch (str: the string, when
+// it is one), in state st.
+func (s *convScan) value(d int, st, ch uint8, str []byte) {
+	if d >= len(s.kind) {
+		return
+	}
+	switch s.kind[d] {
+	case ckContents:
+		if ch != '{' { // read as a content without parts
+			s.c.weight += convContent
+			s.prevModel = false
+		}
+	case ckContent:
+		if st != csValue {
+			s.bad = true
+		}
+		if s.role {
+			s.model, s.role = string(str) == `"model"`, false
+		}
+	case ckParts, ckFRParts:
+		if ch != '{' {
+			s.light++
+		}
+	}
+}
+
+// open notes a container of kind k opening.
+func (s *convScan) open(k uint8) {
+	switch k {
+	case ckContent:
+		s.model, s.bad, s.first, s.role, s.light, s.heavy = false, false, true, false, 0, 0
+	case ckPart:
+		s.partHeavy[0] = false
+	case ckFRPart:
+		s.partHeavy[1] = false
+	}
+}
+
+// member notes key k of the object at depth d.
+func (s *convScan) member(d int, k []byte) {
+	s.key = ckNone
+	if d >= len(s.kind) {
+		return
+	}
+	s.key = keyKind(s.kind[d], k)
+	switch s.kind[d] {
+	case ckContent:
+		s.first, s.role = false, string(k) == "role"
+	case ckPart:
+		s.partHeavy[0] = s.partHeavy[0] || heavyPartKey(k)
+	case ckFRPart:
+		s.partHeavy[1] = s.partHeavy[1] || heavyPartKey(k)
+	}
+}
+
+// close notes the container at depth d closing with ch, in state st.
+func (s *convScan) close(d int, st, ch uint8) {
+	if d >= len(s.kind) {
+		return
+	}
+	switch s.kind[d] {
+	case ckContent:
+		if ch != '}' || (st != csAfter && (st != csKey || !s.first)) {
+			s.bad = true
+		}
+		model := s.model && !s.bad
+		w, pw := convContent, convPart
+		if model {
+			pw = convModelPart
+			if s.prevModel {
+				w = convMerged
+			}
+		}
+		s.c.weight += w + s.light*pw + s.heavy*convHeavy
+		s.prevModel = model
+	case ckPart:
+		s.part(s.partHeavy[0])
+	case ckFRPart:
+		s.part(s.partHeavy[1])
+	}
+}
+
+func (s *convScan) part(heavy bool) {
+	if heavy {
+		s.heavy++
+	} else {
+		s.light++
+	}
+}
+
+// heavyPartKey: a member that makes a part weigh convHeavy.
+func heavyPartKey(k []byte) bool {
+	switch string(k) {
+	case "functionCall", "function_call", "functionResponse", "function_response", "inlineData", "inline_data", "fileData", "file_data":
+		return true
+	}
+	return false
+}
+
+// skipContents is skipValue(b, i) for the value of "contents", weighing on
 // the way what the translator will build from it.
 //
 // It reads like skipValueDepth (bracket counting; strings by skipString),
@@ -235,33 +402,38 @@ var byteClass = func() (t [256]uint8) {
 // 13.5). A bare token is a run from a value position up to one of , } ]
 // or whitespace, ':' included (only the colon right after a key is
 // structural); when such a run meets '"', '{' or '[', odd is set, the rest
-// is bracket counting only (skipContentsOdd) and the counts are not used
-// (readGemini counts with the translator's own walk instead; only malformed
+// is bracket counting only (skipContentsOdd) and the weight is not used
+// (readGemini weighs with the translator's own walk instead; only malformed
 // JSON has such a token). Without one, every walker sees the containers
-// bracket counting sees, and each element it yields in a counted array
+// bracket counting sees, and each element it yields in a weighed array
 // starts where a value starts here: a string, a container, or a bare token
-// (a colon too, in an array). So the counts are at least what the
-// translator reads: an array that a walker gives up on early is counted
-// whole, and every parts member is counted, not only the last.
+// (a colon too, in an array). So the weight is at least that of what the
+// translator reads: an array that a walker gives up on early is weighed
+// whole, every parts member is weighed, not only the last, and a part is
+// heavy with any heavy member, not only the last of its key. A content is
+// a model turn only when its members are strict JSON and its last role is
+// "model" as is: the translator reads the same members then; otherwise
+// it weighs as another turn, more, and so does the content after it.
 func skipContents(b []byte, i int) (int, bool, convCount) {
-	var c convCount
 	if i >= len(b) || b[i] != '[' {
 		end, ok := skipValue(b, i)
-		return end, ok, c
+		return end, ok, convCount{}
 	}
+	var s convScan
 	var obj [maxJSONDepth/64 + 1]uint64 // bit d: the container at depth d is an object
-	var kind [ckFRParts + 1]uint8
-	kind[1] = ckContents // in the contents array, after its '['
+	s.kind[1] = ckContents              // in the contents array, after its '['
 	depth := 1
 	i++
 	st := csValue
-	key := ckNone // what the value of the key just read opens, if it is a container
 	for i < len(b) {
 		ch := b[i]
 		switch byteClass[ch] {
 		case bcWS:
 			i++
 		case bcComma:
+			if depth == 2 && st != csAfter && s.kind[2] == ckContent {
+				s.bad = true
+			}
 			if obj[depth>>6]&(1<<uint(depth&63)) != 0 {
 				st = csKey
 			} else {
@@ -269,35 +441,28 @@ func skipContents(b []byte, i int) (int, bool, convCount) {
 			}
 			i++
 		case bcQuote:
-			s := i
 			e, ok := skipString(b, i)
 			if !ok {
-				return e, false, c
+				return e, false, s.c
 			}
 			if st == csKey && obj[depth>>6]&(1<<uint(depth&63)) != 0 {
-				key = ckNone
-				if depth < len(kind) {
-					key = keyKind(kind[depth], b[s+1:e-1])
-				}
+				s.member(depth, b[i+1:e-1])
 				st = csColon
 			} else {
-				if depth < len(kind) {
-					c.add(kind[depth])
-				}
+				s.value(depth, st, '"', b[i:e])
+				s.key = ckNone
 				st = csAfter
 			}
 			i = e
 		case bcOpen:
-			if depth < len(kind) {
-				c.add(kind[depth])
-			}
+			s.value(depth, st, ch, nil)
 			nk := ckNone
-			if depth < len(kind) {
-				nk = childKind(kind[depth], key, ch)
+			if depth < len(s.kind) {
+				nk = childKind(s.kind[depth], s.key, ch)
 			}
-			key = ckNone
+			s.key = ckNone
 			if depth++; depth > maxJSONDepth {
-				return i, false, c
+				return i, false, s.c
 			}
 			if ch == '{' {
 				obj[depth>>6] |= 1 << uint(depth&63)
@@ -306,13 +471,15 @@ func skipContents(b []byte, i int) (int, bool, convCount) {
 				obj[depth>>6] &^= 1 << uint(depth&63)
 				st = csValue
 			}
-			if depth < len(kind) {
-				kind[depth] = nk
+			if depth < len(s.kind) {
+				s.kind[depth] = nk
+				s.open(nk)
 			}
 			i++
 		case bcClose:
+			s.close(depth, st, ch)
 			if depth--; depth == 0 {
-				return i + 1, true, c
+				return i + 1, true, s.c
 			}
 			st = csAfter
 			i++
@@ -325,9 +492,8 @@ func skipContents(b []byte, i int) (int, bool, convCount) {
 			fallthrough // not after a key: it starts a bare token
 		default:
 			// a bare token: up to , } ] or whitespace, ':' included
-			if depth < len(kind) {
-				c.add(kind[depth])
-			}
+			s.value(depth, st, ch, nil)
+			s.key = ckNone
 			st = csAfter
 			for i++; i < len(b); i++ {
 				k := byteClass[b[i]]
@@ -335,15 +501,15 @@ func skipContents(b []byte, i int) (int, bool, convCount) {
 					continue
 				}
 				if k == bcQuote || k == bcOpen {
-					c.odd = true
+					s.c.odd = true
 					end, ok := skipContentsOdd(b, i, depth)
-					return end, ok, c
+					return end, ok, s.c
 				}
 				break
 			}
 		}
 	}
-	return i, false, c
+	return i, false, s.c
 }
 
 // skipContentsOdd is skipValueDepth's bracket counting from b[i], at depth.
@@ -398,6 +564,8 @@ func childKind(parent, key uint8, ch byte) uint8 {
 		return ckContent
 	case parent == ckParts && ch == '{':
 		return ckPart
+	case parent == ckFRParts && ch == '{':
+		return ckFRPart
 	case (parent == ckContent || parent == ckFR) && ch == '[' && (key == ckParts || key == ckFRParts):
 		return key
 	case parent == ckPart && ch == '{' && key == ckFR:
@@ -406,22 +574,23 @@ func childKind(parent, key uint8, ch byte) uint8 {
 	return ckNone
 }
 
-// convCountWalk counts what translating contents builds with the
+// convCountWalk weighs what translating contents builds with the
 // translator's own walk: per content the descent of readContent (every
 // parts member, every part, the parts of its functionResponse objects) or,
 // where the descent meets a bare token holding a quote or a bracket, the
 // skipping primitives of readContentSkipping, whose parts are then the ones
-// translated. Used where skipContents could not count (odd); it reads each
-// content once or twice, as the translator does, and stops once the count
-// passes limit.
+// translated; its role as the translator reads it. Used where skipContents
+// could not weigh (odd); it reads each content once or twice, as the
+// translator does, and stops once the weight passes limit. A content the
+// translator stops at (one it cannot read) weighs nothing.
 func convCountWalk(b []byte, sp span, limit int) convCount {
 	var c convCount
 	if !isArray(b, sp) {
 		return c
 	}
-	over := func(n int) bool { return c.contents+c.parts+n > limit }
 	arr := b[:sp.end]
 	var r partRec
+	lastModel := false
 	i := sp.start + 1
 	for {
 		i = skipWS(arr, i)
@@ -431,14 +600,18 @@ func convCountWalk(b []byte, sp span, limit int) convCount {
 		if i >= len(arr) || arr[i] == ']' {
 			break
 		}
-		c.contents++
-		n := 0 // parts of this content
+		var w partWeights
+		var cm [2]span
+		past := false // the weight passed limit within this content
+		more := func() bool {
+			past = past || c.weight+w.light+w.heavy*convHeavy > limit
+			return !past
+		}
 		d := descent{b: arr}
 		end, ok := i, false
 		if arr[i] != '{' {
 			end, ok = d.skip(i)
 		} else {
-			var cm [2]span
 			end, ok = d.obj(i, contentKeys[:], cm[:], func(k, v int) (int, bool, bool) {
 				if k != 1 || arr[v] != '[' {
 					return 0, false, false
@@ -446,27 +619,42 @@ func convCountWalk(b []byte, sp span, limit int) convCount {
 				end, ok := d.arr(v, func(at int) (int, bool) {
 					r = partRec{}
 					end, ok := d.part(at, &r)
-					n += 1 + frParts(arr, &r)
-					return end, ok && !over(n)
+					w.add(arr, &r)
+					return end, ok && more()
 				})
 				return end, ok, true
 			})
 		}
 		if d.odd {
-			n = 0
+			w, cm, past = partWeights{}, [2]span{}, false
 			if end, ok = skipValue(arr, i); ok {
-				var cm [2]span
 				fields(b, span{i, end}, cm[:], contentKeys[:]...)
 				forEachElem(b, cm[1], func(p span) bool {
 					r = partRec{sp: p}
 					readPartSkipping(b, &r)
-					n += 1 + frParts(b, &r)
-					return !over(n)
+					w.add(b, &r)
+					return more()
 				})
 			}
 		}
-		c.parts += n
-		if !ok || over(0) {
+		if past {
+			c.weight += w.light + w.heavy*convHeavy // more than limit
+			break
+		}
+		if !ok {
+			break
+		}
+		model := strValue(arr, cm[0]) == "model"
+		cw, pw := convContent, convPart
+		if model {
+			pw = convModelPart
+			if lastModel {
+				cw = convMerged
+			}
+		}
+		c.weight += cw + w.light*pw + w.heavy*convHeavy
+		lastModel = model
+		if c.weight > limit {
 			break
 		}
 		i = end
@@ -474,30 +662,46 @@ func convCountWalk(b []byte, sp span, limit int) convCount {
 	return c
 }
 
-// frParts counts the elements of the parts of both functionResponse
-// records of r (user reads the one pick gives).
-func frParts(b []byte, r *partRec) int {
-	n := 0
+// partWeights: parts by weight, light (convPart or convModelPart) and
+// heavy (convHeavy).
+type partWeights struct{ light, heavy int }
+
+// add weighs the part r and the parts of both its functionResponse
+// records (user reads the one pick gives; their parts as fields reads
+// them).
+func (w *partWeights) add(b []byte, r *partRec) {
+	w.one(&r.m)
 	for j := range r.fr {
-		forEachElem(b, r.fr[j].m[2], func(span) bool {
-			n++
+		forEachElem(b, r.fr[j].m[2], func(q span) bool {
+			var qm [kPartN]span
+			fields(b, q, qm[:], partKeys[:]...)
+			w.one(&qm)
 			return true
 		})
 	}
-	return n
 }
 
-// systemParts counts the system message and the parts system reads.
-func systemParts(b []byte, sp span) int {
-	if !isObject(b, sp) {
-		return 1
+func (w *partWeights) one(m *[kPartN]span) {
+	for _, k := range [...]int{kPartFR, kPartFR2, kPartInline, kPartInline2, kPartFile, kPartFile2, kPartCall, kPartCall2} {
+		if m[k].ok() {
+			w.heavy++
+			return
+		}
 	}
-	n := 1
-	forEachElem(b, field(b, sp, "parts"), func(span) bool {
-		n++
-		return true
-	})
-	return n
+	w.light++
+}
+
+// systemWeight weighs the system message and the parts system reads (each
+// a text and, after the first, a separator).
+func systemWeight(b []byte, sp span) int {
+	w := convContent
+	if isObject(b, sp) {
+		forEachElem(b, field(b, sp, "parts"), func(span) bool {
+			w += convPart
+			return true
+		})
+	}
+	return w
 }
 
 // normIs reports whether key k, normalised as normKey does, is want

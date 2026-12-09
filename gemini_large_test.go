@@ -188,13 +188,13 @@ func gemLargeBodies() []gemCase {
 	return []gemCase{{name: "large session", body: []byte(first)}, {name: "large response schema", body: []byte(rs.String())}}
 }
 
-// gemLargeRecords translates the requests with each golden option set and
-// returns the records, as TestGeminiGolden writes them.
-func gemLargeRecords() string {
+// gemLargeRecords translates the requests with each option set (the
+// golden ones) and returns the records, as TestGeminiGolden writes them.
+func gemLargeRecords(sets []gemOptSet) string {
 	var recs []string
 	for _, c := range gemLargeBodies() {
 		c.mutant = true // records with a hash of the output
-		for _, set := range gemGoldenOptSets() {
+		for _, set := range sets {
 			recs = append(recs, gemGoldenRun(c, set))
 		}
 	}
@@ -209,7 +209,8 @@ func shaHex(s string) string {
 }
 
 func TestGeminiLargeRequestUnchanged(t *testing.T) {
-	recs := gemLargeRecords()
+	t.Parallel()
+	recs := gemLargeRecords(gemGoldenOptSets())
 	if got := shaHex(recs); got != gemLargeRecordsSHA {
 		t.Fatalf("large requests translate differently: records hash %s, want %s\n%s", got, gemLargeRecordsSHA, recs)
 	}
