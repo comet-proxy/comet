@@ -1,0 +1,321 @@
+# Publishes the Copilot CLI's client identity (CLI version, X-GitHub-Api-Version,
+# integration id) for comet instances to follow (clientver.go, DESIGN.md 8.5).
+#
+# Daily: if npm's latest @github/copilot is the published cli_version, stop
+# (npm versions are immutable, so nothing can have changed); if it is older
+# (a dist-tag moved back), stop with a notice, unless dispatched with force,
+# which then checks the published version. A major other than the built-in
+# one (config.go) fails the run: it needs a comet release. Otherwise, and on
+# Mondays or when dispatched with force (a canary), the check job extracts the
+# identity from the release and smoke-tests it against Copilot through comet
+# built from main; only when that passes does the publish job commit
+# client-identity.json to the orphan branch client-identity. A failed smoke
+# test publishes nothing and fails the run.
+#
+# Jobs: check reads the repository and holds the smoke-test secret; publish
+# can write to the repository and never sees the secret; keepalive re-enables
+# this workflow through the REST API on every run, which resets the 60 days
+# after which GitHub disables the schedule of a repository without activity
+# (commits to the client-identity branch may not count as activity).
+#
+# Needs the repository secret COPILOT_SMOKE_TOKEN: a GitHub token with Copilot
+# access. The smoke test uses cheap models only. Forks do not run it.
+name: client-identity
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: extract and smoke-test even if the CLI version is unchanged
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: client-identity
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash # -eo pipefail
+env:
+  BRANCH: client-identity
+  FILE: client-identity.json
+jobs:
+  check:
+    if: github.repository == 'comet-proxy/comet'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.smoke.outputs.candidate == 'pass' }}
+      identity: ${{ steps.smoke.outputs.identity }}
+      parent: ${{ steps.published.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: published identity
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the token for these two git calls only: the checkout keeps none
+          auth="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          mkdir -p report
+          rc=0
+          git -c "$auth" ls-remote --exit-code origin "refs/heads/$BRANCH" > "$RUNNER_TEMP/ls-remote" || rc=$?
+          case $rc in
+            0)
+              git -c "$auth" fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
+              git show "FETCH_HEAD:$FILE" > report/published.json
+              commit=$(git rev-parse FETCH_HEAD)
+              echo "commit=$commit" >> "$GITHUB_OUTPUT"
+              echo "published ($commit): $(jq -c . report/published.json)"
+              ;;
+            2) echo "no $BRANCH branch yet" ;;
+            *) echo "::error::git ls-remote failed (exit $rc): cannot tell whether $BRANCH exists"; exit 1 ;;
+          esac
+
+      - name: anything new?
+        id: decide
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          latest=$(python3 scripts/client_identity.py latest)
+          published=$(jq -r '.cli_version // empty' report/published.json 2>/dev/null || true)
+          builtin=$(sed -n 's/^[[:space:]]*defUserAgent[[:space:]]*=[[:space:]]*"copilot\/\([0-9.]*\) .*"$/\1/p' config.go)
+          if [ -z "$builtin" ]; then
+            echo "::error::cannot read the built-in CLI version from config.go"; exit 1
+          fi
+          # only the built-in major counts: the published file still holds the
+          # old major after a comet release for a new one
+          if [ "${latest%%.*}" != "${builtin%%.*}" ]; then
+            echo "::error::npm's latest CLI is $latest, major ${latest%%.*}; comet is built for major ${builtin%%.*} (published: ${published:-none}). A new major needs a comet release: nothing is published."
+            exit 1
+          fi
+          full=false why= version=$latest
+          order=same
+          if [ -n "$published" ]; then order=$(python3 scripts/client_identity.py compare "$latest" "$published"); fi
+          if [ -n "$published" ] && [ "$order" = older ]; then
+            if [ "$FORCE" = true ]; then
+              full=true version=$published why="forced: npm's latest CLI $latest is older than the published $published, so the published one is checked"
+            else
+              echo "::notice::npm's latest CLI $latest is older than the published $published (a dist-tag moved back?): nothing to do (dispatch with force to check the published one)"
+            fi
+          elif [ "$latest" != "$published" ]; then full=true why="new CLI version $latest (published: ${published:-none})"
+          elif [ "$FORCE" = true ]; then full=true why="forced"
+          elif [ "$EVENT" = schedule ] && [ "$(date -u +%u)" = 1 ]; then full=true why="weekly canary"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          if [ "$full" = true ]; then
+            echo "$why: full run"
+          elif [ "$order" != older ]; then
+            echo "CLI $latest is already published: nothing to do" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: extract
+        if: steps.decide.outputs.full == 'true'
+        env:
+          VERSION: ${{ steps.decide.outputs.version }}
+        run: |
+          python3 scripts/client_identity.py extract --version "$VERSION" \
+            --published report/published.json --workdir "$RUNNER_TEMP/extract" \
+            > report/candidate.json 2> >(tee report/extract.log >&2)
+          rm -rf "$RUNNER_TEMP/extract"
+          jq . report/candidate.json
+
+      - name: smoke token present
+        if: steps.decide.outputs.full == 'true'
+        env:
+          COPILOT_SMOKE_TOKEN: ${{ secrets.COPILOT_SMOKE_TOKEN }}
+        run: |
+          if [ -z "$COPILOT_SMOKE_TOKEN" ]; then
+            echo "::error::setup: secret COPILOT_SMOKE_TOKEN is not set: add a GitHub token with Copilot access to the repository secrets. Nothing is published without a smoke test."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.decide.outputs.full == 'true'
+        with:
+          go-version: stable
+
+      - name: build comet
+        if: steps.decide.outputs.full == 'true'
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/comet" .
+          git rev-parse HEAD > report/comet-commit
+
+      # exit codes of the smoke test: 0 pass, 1 the identity failed, 2 setup
+      # (a test model missing, comet would not start): not the identity's fault
+      - name: smoke test
+        id: smoke
+        if: steps.decide.outputs.full == 'true'
+        env:
+          COPILOT_SMOKE_TOKEN: ${{ secrets.COPILOT_SMOKE_TOKEN }}
+        run: |
+          verdict() { case $1 in 0) echo pass ;; 2) echo setup ;; *) echo fail ;; esac; }
+          rc=0
+          scripts/client-identity-smoke.sh "$RUNNER_TEMP/comet" report/candidate.json report/smoke-candidate || rc=$?
+          candidate=$(verdict "$rc")
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          if [ "$candidate" = pass ]; then
+            identity=$(jq -c --arg sha "$(cat report/comet-commit)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{cli_version, api_version, integration_id, package_sha512, tested_with_comet: $sha, verified_at: $at}' \
+              report/candidate.json)
+            echo "identity=$identity" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$candidate" = fail ] || exit 0
+          # is it the candidate, or Copilot / the token? Try the published identity.
+          if [ -s report/published.json ] && ! jq -e --slurpfile c report/candidate.json \
+            '[.cli_version, .api_version, .integration_id] == [$c[0].cli_version, $c[0].api_version, $c[0].integration_id]' \
+            report/published.json >/dev/null; then
+            rc=0
+            SMOKE_PORT=18788 scripts/client-identity-smoke.sh "$RUNNER_TEMP/comet" report/published.json report/smoke-published || rc=$?
+            echo "published=$(verdict "$rc")" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: summary
+        if: always()
+        env:
+          FULL: ${{ steps.decide.outputs.full }}
+          CANDIDATE: ${{ steps.smoke.outputs.candidate }}
+          PUBLISHED: ${{ steps.smoke.outputs.published }}
+        run: |
+          [ "$FULL" = true ] || exit 0
+          {
+            echo "## Client identity: check"
+            if [ -s report/candidate.json ]; then
+              echo '```json'; jq . report/candidate.json; echo '```'
+            else
+              echo "Extraction failed:"; echo '```'; tail -n 20 report/extract.log 2>/dev/null; echo '```'
+            fi
+            for d in smoke-candidate smoke-published; do
+              [ -s "report/$d/results.tsv" ] || continue
+              echo "### $d"
+              echo "| request | result | HTTP | detail |"
+              echo "|---|---|---|---|"
+              awk -F'\t' '{ gsub(/\|/, "/", $4); printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }' "report/$d/results.tsv"
+            done
+            case "$CANDIDATE/$PUBLISHED" in
+              pass/*) echo "**The smoke test passed;** the publish job publishes it (see its summary)." ;;
+              setup/*) echo "**Not published: the smoke test could not run properly (a setup problem, such as a test model missing from /v1/models), which says nothing about the identity.** See the table and the comet log in the artifact." ;;
+              fail/pass) echo "**Not published: the candidate identity fails where the published one passes.** Check what the new CLI changed." ;;
+              fail/fail) echo "**Not published: the published identity fails too, so Copilot or the token is at fault** (see the comet logs in the artifact)." ;;
+              fail/setup) echo "**Not published: the candidate failed; the published identity could not be tested (setup problem).**" ;;
+              fail/*) echo "**Not published: the smoke test failed** and there is no other identity to compare with." ;;
+              *) echo "**Not published.**" ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.decide.outputs.full == 'true'
+        with:
+          name: client-identity-report
+          path: report/
+          retention-days: 14
+
+      - name: verdict
+        if: steps.decide.outputs.full == 'true'
+        env:
+          CANDIDATE: ${{ steps.smoke.outputs.candidate }}
+        run: |
+          case $CANDIDATE in
+            pass) ;;
+            setup) echo "::error::smoke test setup failure (not the identity): nothing published (see the job summary)"; exit 1 ;;
+            *) echo "::error::the smoke test failed: nothing published (see the job summary)"; exit 1 ;;
+          esac
+
+  publish:
+    needs: check
+    if: github.repository == 'comet-proxy/comet' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: true
+
+      - name: publish
+        id: publish
+        env:
+          IDENTITY: ${{ needs.check.outputs.identity }}
+          PARENT: ${{ needs.check.outputs.parent }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          # what the check job handed over: three non-empty strings at least
+          if ! printf '%s\n' "$IDENTITY" | jq -e '[.cli_version, .api_version, .integration_id] | all(type == "string" and length > 0)' >/dev/null 2>&1; then
+            echo "invalid=true" >> "$GITHUB_OUTPUT"
+            echo "::error::the identity handed over by the check job is not valid JSON with non-empty cli_version, api_version and integration_id: nothing published"
+            exit 1
+          fi
+          printf '%s\n' "$IDENTITY" | jq . > "$RUNNER_TEMP/$FILE"
+          # one file on an orphan branch, built without a checkout of it; a
+          # commit even when only verified_at changed. The parent is the commit
+          # the check job saw: if the branch moved since, the push fails.
+          parent=()
+          if [ -n "$PARENT" ]; then
+            git fetch --no-tags --depth=1 origin "$PARENT"
+            parent=(-p "$PARENT")
+          fi
+          blob=$(git hash-object -w "$RUNNER_TEMP/$FILE")
+          tree=$(printf '100644 blob %s\t%s\n' "$blob" "$FILE" | git mktree)
+          msg="client identity: CLI $(jq -r .cli_version "$RUNNER_TEMP/$FILE"), API $(jq -r .api_version "$RUNNER_TEMP/$FILE")"
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "$msg")
+          echo "pushing=true" >> "$GITHUB_OUTPUT"
+          git push origin "$commit:refs/heads/$BRANCH"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "message=$msg" >> "$GITHUB_OUTPUT"
+          echo "published $commit: $msg"
+
+      - name: summary
+        if: always()
+        env:
+          COMMIT: ${{ steps.publish.outputs.commit }}
+          MESSAGE: ${{ steps.publish.outputs.message }}
+          PUSHING: ${{ steps.publish.outputs.pushing }}
+          INVALID: ${{ steps.publish.outputs.invalid }}
+          IDENTITY: ${{ needs.check.outputs.identity }}
+        run: |
+          {
+            echo "## Client identity: publish"
+            if [ -n "$COMMIT" ]; then
+              echo "**Published** $COMMIT to \`$BRANCH\`: $MESSAGE"
+            elif [ "$INVALID" = true ]; then
+              echo "**Not published: the identity handed over by the check job is invalid** (see the publish step):"
+            elif [ "$PUSHING" = true ]; then
+              echo "**Not published: the push failed** (\`$BRANCH\` moved since the check job, or no permission; see the publish step); the smoke test had passed for:"
+            else
+              echo "**Not published: publishing failed before the push** (checkout, fetch or commit; see the publish job's log); the smoke test had passed for:"
+            fi
+            echo '```json'; printf '%s\n' "$IDENTITY" | jq . 2>/dev/null || printf '%s\n' "$IDENTITY"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Scheduled workflows are disabled after 60 days without repository
+  # activity, and commits to the client-identity branch may not count.
+  # Enabling the workflow through the REST API resets that timer.
+  keepalive:
+    if: github.repository == 'comet-proxy/comet'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: keep the schedule enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/client-identity.yml/enable"

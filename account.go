@@ -107,7 +107,7 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 	if err != nil {
 		return err
 	}
-	setGitHubHeaders(req.Header, gh)
+	setGitHubHeaders(req.Header, gh, c.cfg)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return err
@@ -129,14 +129,21 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 	return nil
 }
 
+// ghDefaults is the GitHub-side identity for a client built without a Config.
+var ghDefaults = Config{EditorVersion: ghEditorVersion, EditorPluginVersion: ghPluginVersion,
+	GitHubUserAgent: ghUserAgent, GitHubAPIVersion: ghAPIVersion}
+
 // setGitHubHeaders identifies requests to api.github.com as Copilot's.
-func setGitHubHeaders(h http.Header, gh string) {
+func setGitHubHeaders(h http.Header, gh string, cfg *Config) {
+	if cfg == nil {
+		cfg = &ghDefaults
+	}
 	h.Set("Authorization", "token "+gh)
 	h.Set("Accept", "application/json")
-	h.Set("Editor-Version", ghEditorVersion)
-	h.Set("Editor-Plugin-Version", ghPluginVersion)
-	h.Set("User-Agent", ghUserAgent)
-	h.Set("X-GitHub-Api-Version", ghAPIVersion)
+	h.Set("Editor-Version", cfg.EditorVersion)
+	h.Set("Editor-Plugin-Version", cfg.EditorPluginVersion)
+	h.Set("User-Agent", cfg.GitHubUserAgent)
+	h.Set("X-GitHub-Api-Version", cfg.GitHubAPIVersion)
 }
 
 func (c *githubClient) exchangeToken(ctx context.Context, gh string) (tokenResp, error) {

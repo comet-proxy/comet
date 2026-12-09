@@ -16,6 +16,7 @@ type server struct {
 	draining atomic.Bool // SIGTERM received: answers carry Connection: close
 	clients  clientAccounts
 	gh       *githubClient
+	client   *clientIdent // the Copilot CLI UA and API version; nil: cfg's
 	upstream *http.Client
 	models   *modelMap
 	bud      *budget
@@ -59,6 +60,7 @@ func newServer(cfg *Config) *server {
 		stats:    newStats(),
 		sem:      make(chan struct{}, cfg.MaxConc),
 		started:  time.Now(),
+		client:   newClientIdent(cfg),
 
 		checks:    make(checkSlots, firstCheckMax),
 		checkWait: firstCheckWait,

@@ -305,8 +305,8 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, body *bod
 |---|---|
 | `Authorization` | `Bearer <账号凭据>` |
 | `Copilot-Integration-Id` | `copilot-developer-cli` |
-| `User-Agent` | `copilot/1.0.75 (client/github/cli linux v24.16.0) term/unknown` |
-| `X-GitHub-Api-Version` | `2026-07-01` |
+| `User-Agent` | `copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown`，版本号自动跟随，见 8.5 |
+| `X-GitHub-Api-Version` | `2026-09-21`（与 CLI 1.0.123 发送的相同），自动跟随，见 8.5；与 `User-Agent` 来自同一次原子读取 |
 | `X-Request-Id` | 客户端发了就沿用，否则新生成 UUIDv4 |
 | `X-Interaction-Id`、`X-Agent-Task-Id` | 客户端发了就沿用，否则等于 `X-Request-Id` |
 | `OpenAI-Intent`、`X-Interaction-Type` | 客户端发了就沿用，否则 `conversation-agent` |
@@ -846,13 +846,29 @@ COMET_LISTEN=0.0.0.0:8787 comet
 
 | 环境变量 | 默认 |
 |---|---|
-| `COMET_USER_AGENT` | `copilot/1.0.75 (client/github/cli linux v24.16.0) term/unknown` |
-| `COMET_INTEGRATION_ID` | `copilot-developer-cli` |
-| `COMET_API_VERSION` | `2026-07-01` |
+| `COMET_USER_AGENT` | `copilot/1.0.123 (client/github/cli linux v24.16.0) term/unknown`，其中版本号自动跟随，见下文；设置后固定，不再自动更新 |
+| `COMET_CLIENT_AUTOUPDATE` | `1`；`0` 固定用内置的 UA 和 API 版本 |
+| `COMET_CLIENT_IDENTITY_URL` | `https://raw.githubusercontent.com/comet-proxy/comet/client-identity/client-identity.json`；设为空或 `off` 不取身份文件（API 版本随之不再自动更新，UA 版本只跟 npm） |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org`（镜像或测试；身份文件关掉或连续 7 天取不到时才用） |
+| `COMET_INTEGRATION_ID` | `copilot-developer-cli`；设为别的值时客户端身份不再自动更新 |
+| `COMET_API_VERSION` | `2026-09-21`，与 CLI 1.0.123 相同，自动跟随；设置后固定（与 `COMET_USER_AGENT` 互不影响） |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1`（换 token 和 `copilot_internal/user` 的 `Editor-Version`，下同） |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` |
 | `COMET_API_BASE` | 空，使用每个账号的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` |
 | `HTTPS_PROXY`、`NO_PROXY` | 标准库原生支持 |
 | `GOMEMLIMIT`、`GOGC` | Go 运行时原生支持 |
+
+**客户端身份自动跟随**（clientver.go，2026-12-09 加入）：内置 UA 里的 CLI 版本和 `X-GitHub-Api-Version` 在两次发布之间会过时，所以默认跟随真实的 Copilot CLI。
+
+- 版本号 npm 上就有，API 版本却没有任何公开接口给出，只写在 CLI 的原生模块里。所以由仓库里的定时工作流（`.github/workflows/client-identity.yml`）集中提取、实测、发布，各实例每天去取。
+- **工作流**：每天一次，分三个作业。`check`（只读仓库，`persist-credentials: false`，持有冒烟测试的机密）先用 `git ls-remote --exit-code` 查分支 `client-identity`（退出码 2 才算不存在，其他错误让作业失败），存在就取出已发布的文件；再读 npm 上 `@github/copilot` 的 `latest`。`latest` 的主版本只与内置的（`config.go` 的 `defUserAgent`）比较，不同时作业失败、什么都不发布：新的主版本要发布 comet（不与已发布的比较：新 comet 发布后，已发布文件仍是旧主版本，若也比较就永远发不出新主版本的身份；候选不得比已发布的旧，跨主版本前进是允许的）。`latest` 比已发布的 `cli_version` 旧（dist-tag 回退）时记一条 `::notice::` 就结束，作业成功，每周一的金丝雀也跳过；只有带 `force: true` 的手动运行仍做完整的一轮，对象换成已发布的 `cli_version`（提取、实测已发布的那个版本）；等于已发布的时也到此为止（npm 的版本不可变，同一版本不会变），不下载、不测试、不提交。版本变了才做完整的一轮；另外每周一的定时运行和带 `force: true` 的手动运行即使版本没变也做完整的一轮，当作金丝雀，成功时照样提交（只有 `verified_at` 变）。完整的一轮：`scripts/client_identity.py` 下载 `@github/copilot-linux-x64` 的包（约 178 MB，校验 npm 给的 sha512 integrity；清单不是 JSON 对象时干净地报错），从 Node SEA 可执行文件 `package/copilot` 里取出资源 `copilot.tgz`（文件里最后一次出现这个名字处，后跟 8 字节小端长度和那么多字节的 gzip tar），在其中的 `package/prebuilds/linux-x64/runtime.node` 里按大小写匹配 `X-GitHub-Api-Version(\d{4}-\d{2}-\d{2})`，要求恰好一个值（小写的 `x-github-api-version2022-11-28` 是 GitHub REST 的，不算），并检查 `cli-main.js` 里仍有赋值给字符串字面量 `copilot-developer-cli` 的地方（`="…"`、`='…'` 或反引号都认，`=` 两侧可有空格）、原生模块里仍有 UA 模板片段 `) term/`；版本须是不带前导零的纯 `X.Y.Z`，两个版本都不得比已发布的旧。全程只读字节、不执行包里的任何东西，成员只按名字读进脚本自己命名的文件。然后用 main 构建 comet，用候选身份固定启动（`COMET_USER_AGENT` 由内置模板换上候选版本、`COMET_API_VERSION`、`COMET_INTEGRATION_ID`，关掉自动更新和更新检查），由 `scripts/client-identity-smoke.sh` 用仓库机密 `COPILOT_SMOKE_TOKEN`（有 Copilot 权限的 GitHub token，像普通客户端一样放在 `Authorization: Bearer`，Gemini 用 `x-goog-api-key`）只用便宜模型发小请求（`max_tokens` 默认 1024）：`/v1/models`；chat completions 与 responses 的非流和流，各用候选 `gemini-4-hydrogen`、`gpt-6-luna` 里第一个在 `/v1/models` 的目录行列出该端点的模型（chat 先试 `gemini-4-hydrogen`，responses 先试 `gpt-6-luna`；目录行没有 `supported_endpoints` 的也算，comet 也放行这种模型）；Gemini 的 `generateContent` 与 `streamGenerateContent`（`gemini-4-hydrogen`，须列出 `/chat/completions`）；`/v1/messages` 只在候选模型的目录行明确列出 `/v1/messages` 时测（comet 拒绝目录里不走该端点的模型），否则记为跳过。Claude 模型一律不用，环境变量指定的也拒绝。目录行的 `capabilities.supports.reasoning_effort` 列出 `minimal` 或 `low` 时请求最低的那一档（chat 的 `reasoning_effort`、responses 的 `reasoning.effort`、Gemini 的 `thinkingConfig.thinkingLevel: low`），没列出就不发这个字段。通过的条件：HTTP 200，结尾完整（chat 有 `finish_reason`，流还要有 `[DONE]`；responses 的 `status` 或流事件是 `completed` 或 `incomplete`；Gemini 的 `finishReason` 是 `STOP` 或 `MAX_TOKENS`；messages 有 `stop_reason` / `message_stop`），`/stats` 的 `attempts` 只有 `ok`（被 comet 重试掉的上游 4xx 也算失败），日志里没有 4xx；结尾完整但没有文本只记 `WARN`，不算失败。退出码：0 通过；1 身份或请求失败；2 准备阶段的问题（参数、没有 token、comet 起不来、测试模型不在 `/v1/models` 里，后者记为 `MISSING`「test model missing」），与身份无关，工作流在摘要和错误里也这样说。通过后 `check` 把 `{cli_version, api_version, integration_id, package_sha512, tested_with_comet, verified_at}` 作为作业输出交给 `publish`；`publish`（只看 `check` 的输出 `publish == 'true'`，可写仓库，拿不到机密）先用 `jq -e` 校验交来的 JSON（`cli_version`、`api_version`、`integration_id` 须是非空字符串，否则失败），再把它作为 `client-identity.json` 提交到孤立分支 `client-identity`（只有这一个文件，作者 `github-actions[bot]`，用 `git commit-tree` 直接建提交，父提交是 `check` 看到的那个，分支在此期间动过就推送失败），推送成功才在摘要里写「Published」；推送失败（分支动过或没有权限）与此前的取回、校验失败在摘要里分开说明。三个作业都只在 `github.repository == 'comet-proxy/comet'` 时运行，fork 里不跑。冒烟测试不通过时不发布、作业失败，并用已发布的身份再测一遍，在作业摘要里说明是候选身份的问题还是 Copilot / token 的问题。机密缺失时同样失败、不发布。每次完整运行都上传报告（提取结果、每个请求的结果、comet 日志）作为产物，保留 14 天；token 不进 comet 的环境、不进命令行（curl 从文件读头），报告里出现就清掉并判失败。第三个作业 `keepalive`（权限只有 `actions: write`）每次运行都用 REST API（`PUT repos/{repo}/actions/workflows/client-identity.yml/enable`）重新启用这个工作流，以重置 GitHub 在仓库 60 天无活动后停用定时任务的计时：往 `client-identity` 这种非默认分支提交不一定算仓库活动。
+- **comet 一侧**：启动约 30 秒后一次，之后每 24 小时（带抖动）：先读共享目录（见下文「共享」），再取身份文件（`COMET_CLIENT_IDENTITY_URL`）。15 秒超时，走 `HTTPS_PROXY`，响应最多读 64 KiB。文件的 `integration_id` 先查：没有就算不合格；与内置的 `copilot-developer-cli` 不同时整个文件都不采用（其他字段再怪也一样），不算失败、不去问 npm，每个进程只记一次警告（远端给的值截短后才写进日志）：换 integration id 意味着 CLI 改了自我标识方式，需要发布 comet。文件不合格（不是 JSON、过大、`cli_version` 不是不带前导零的纯 `X.Y.Z` 或主版本与内置的不同、`api_version` 不是合法的 `YYYY-MM-DD` 或比当前时间晚两天以上）或取不到时，记一行 `client identity check failed`（带连续失败次数 `failures`），什么都不变。**身份文件说了算**：合格时两个值直接采用，比正在用的旧也采用（工作流那边回滚一个身份，各实例就跟着回滚），但不低于内置值（低于时用内置值，来源记为 `default`），固定的值不动；两个值在一次原子存储里一起换上（`clientUA` 同时装着 UA、版本、API 版本和各自的来源，请求路径上 `buildHeaders` 只 load 一次，所以一个请求不会拿到一个身份的 UA 和另一个身份的 API 版本）。文件的 `verified_at` 早于 21 天（或没有、读不懂）时照样采用，但记一行 `client identity is stale`（工作流可能停了），每个进程只记一次，直到又拿到新鲜的文件。**npm 只是最后的退路**：npm 给的版本没有经过冒烟测试，所以只有身份文件连续 7 次（7 天）检查失败时才去查 `/-/package/@github/copilot/dist-tags` 的 `latest`（失败那行带 `fallback=npm`），而且只更新 UA 的版本号（npm 给不出 API 版本），只前进、只在内置主版本内；计数只在内存里，任何一次成功取到文件（包括 integration id 不同的文件）就清零，下一个合格的文件照样说了算（包括比 npm 给的旧）。身份文件关掉时 npm 就是来源，每天查。
+- **固定**：`COMET_USER_AGENT` 固定 UA，`COMET_API_VERSION` 固定 API 版本，两者互不影响（UA 固定时 API 版本仍可从身份文件更新，反之亦然）；`COMET_CLIENT_AUTOUPDATE=0` 两者都用内置值、不发任何检查请求。自定义的 `COMET_INTEGRATION_ID`（不是 `copilot-developer-cli`）等于 `COMET_CLIENT_AUTOUPDATE=0`：发布的身份是用默认 integration id 测过的 CLI 身份，不适用于别的客户端，所以不取文件、不问 npm、不读共享目录、不记日志。身份文件关掉（`COMET_CLIENT_IDENTITY_URL=off`）时 API 版本不再更新，UA 只跟 npm。
+- **共享**：有 `COMET_SHARED_DIR` 时，学到的值连同来源写进其中的 `client-identity.json`（`{"cli_version","api_version","source"}`，`source` 是 `identity` 或 `npm`；在 `.lock` 下读、写临时文件再 rename，读不懂的文件被替换）。取到合格的身份文件时原样写入文件里的两个值，`source: "identity"`（不与已有的比较，所以兄弟实例也跟着回滚）；npm 退路学到的版本写成 `{"cli_version","source":"npm"}`，只覆盖更旧的 npm 版本或读不懂的文件，从不覆盖 `identity` 来源的值，不合格的值不会写入。固定值不写。重启的实例和另一个实例启动时就读它，各实例每次检查前也先读它，读到的值同样要通过上面的校验：`identity` 来源的值像身份文件本身一样采用（比正在用的旧也采用，不低于内置值，固定的值不动），但每个内容只采用一次：实例记着最近采用过的身份文件的值（不论来自共享目录还是自己取到的文件），共享文件里的内容与之相同时不再采用。所以兄弟写下的新值或回滚，身份文件取不到的实例照样跟上；而内容没变时，取文件失败的那天既不把 npm 推前的版本拉回共享文件里的值（npm 同时也失败时，这个旧值就会被存下、记日志，第二天又被 npm 推前），`/stats` 的来源也不会从 `identity` 变成 `shared`。这不是说共享的 `identity` 值对每个实例都是最终结果：一次检查里先采用共享目录，再取身份文件、取到就以文件为准；npm 退路中的实例在同一次检查里还会问 npm，npm 给的版本比共享的新时 UA 版本当场又被推前（API 版本不动），所以兄弟的回滚对它只落到 npm 允许的位置。`npm` 来源（没有 `source` 字段的文件也算）只有自己也会去问 npm 的实例才采用（身份文件关掉，或已连续 7 次检查失败），只前进、只更新 UA 版本：身份文件取得到的实例不用未经实测的版本。一次检查的结果（共享目录、身份文件、npm）在一次原子存储里换上，中间状态不会被请求用到、也不记日志。读不懂或超过 4 KiB 的文件当作没有。
+- 版本变化时记一行 `client version`，API 版本变化时记一行 `api version`（`old`、`new`、`source`；`source` 与 `/stats` 的一致，低于内置值而用内置值时是 `default`）。`/stats` 的 `client` 给出当前 UA、版本、API 版本和各自的来源（`default`、`env`、`identity`、`auto`（npm）、`shared`）。整个 UA 的其他部分和 `Copilot-Integration-Id` 不跟着变；GitHub 一侧的身份（上表 `COMET_EDITOR_VERSION` 等四项）不自动更新。
 
 ---
 
@@ -873,6 +889,7 @@ comet/
   server.go               # 路由、并发与预算限制、错误输出
   proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
   headers.go              # 上游请求头
+  clientver.go            # Copilot CLI 版本自动跟随，见 8.5
   body.go                 # scanRequest、各项改写、会话键、initiator
   jsonscan.go             # 字节级 JSON 扫描原语与片段拼接
   inplace.go              # 就地改写请求体（补空格、用前面的 64 字节空位；缩短很多时在同一缓冲内压缩），见 5.3
@@ -915,8 +932,12 @@ comet/
     comet.env.example
     Dockerfile
   scripts/soak.sh
+  scripts/client_identity.py        # 从 CLI 的 npm 包提取客户端身份，见 8.5
+  scripts/test_client_identity.py   # 它的单元测试（合成的包，不联网）
+  scripts/client-identity-smoke.sh  # 用一个身份对真实 Copilot 做冒烟测试
   .github/workflows/ci.yml
   .github/workflows/release.yml
+  .github/workflows/client-identity.yml  # 每天发布客户端身份到 client-identity 分支
   README.md
   README.zh-CN.md
   DESIGN.md
@@ -967,10 +988,14 @@ comet/
 ### 9.4 CI（`.github/workflows/ci.yml`）
 
 - 触发：push 与 pull request。
-- 步骤：`gofmt -l` 无输出；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x`（只确认基准能跑）。
+- 步骤：`gofmt -l` 无输出；`shellcheck`；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x`（只确认基准能跑）；`python3 -m unittest`（`scripts/test_client_identity.py`）。
 - 构建矩阵：`linux` 与 `darwin`，各 `amd64` 与 `arm64`，`CGO_ENABLED=0 go build`。
 - 静态链接守卫：linux 构建后用 `file` 断言产物是 statically linked。
 - 只用 `actions/checkout` 与 `actions/setup-go`。
+
+### 9.4.1 客户端身份（`.github/workflows/client-identity.yml`）
+
+见 8.5。维护者要知道这几件事：仓库需要机密 `COPILOT_SMOKE_TOKEN`（有 Copilot 权限的 GitHub token；没有它工作流在版本变化或每周金丝雀时失败，什么都不发布）；分支 `client-identity` 由这个工作流写，平时不要手动改，也不要给它加会挡住 `github-actions[bot]` 推送的保护规则。工作流失败时先看 `check` 作业的摘要：它说明是候选身份的问题、Copilot / token 的问题，还是与身份无关的准备问题（比如测试模型不在 `/v1/models` 里，这时改脚本里的候选模型，或在工作流的冒烟测试步骤里设 `SMOKE_CHAT_MODEL` 等）。新的主版本让工作流失败，要发布 comet。回滚一个有问题的身份：先在 Actions 里停用这个工作流（否则它下次运行时发现 npm 的 `latest` 与已发布的不同，又会测试并发布新的），再在 `client-identity` 分支上手动提交较旧的 `client-identity.json`，其中的 `verified_at` 要改成提交时的时间（RFC 3339 UTC，如 `2026-12-09T05:17:00Z`）：照抄旧文件的旧时间会让各实例记 `client identity is stale`；各实例下次检查时跟随（身份文件说了算，但不低于内置值），共享目录也随之改写。问题解决后重新启用工作流。npm 的 `latest` 比已发布的旧（dist-tag 回退）期间，定时运行和每周金丝雀都直接结束、不测试；要确认已发布的身份仍然可用，手动运行并勾选 `force`，它会提取并实测已发布的版本，通过时照样提交（只有 `verified_at` 变）。
 
 ### 9.5 发布（`.github/workflows/release.yml`）
 

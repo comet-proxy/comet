@@ -90,9 +90,16 @@ features that are on.
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_USER_AGENT` | Copilot CLI user agent | |
-| `COMET_INTEGRATION_ID` | `copilot-developer-cli` | |
-| `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
+| `COMET_USER_AGENT` | Copilot CLI user agent (`copilot/1.0.123 ...`) | setting it pins the whole UA and turns off the version auto-update |
+| `COMET_CLIENT_AUTOUPDATE` | `1` | follow the Copilot CLI's stable releases in the UA's version and in `X-GitHub-Api-Version` (see below); `0` pins the built-in ones |
+| `COMET_CLIENT_IDENTITY_URL` | `https://raw.githubusercontent.com/comet-proxy/comet/client-identity/client-identity.json` | the published, smoke-tested client identity (see below); empty or `off` turns it off |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org` | registry asked for the CLI version when the identity file is off, or has failed 7 days in a row (a mirror) |
+| `COMET_INTEGRATION_ID` | `copilot-developer-cli` | any other value turns the client identity auto-update off (see below) |
+| `COMET_API_VERSION` | `2026-09-21` | `X-GitHub-Api-Version`; setting it pins it (the UA can still follow) |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1` | `Editor-Version` of the token exchange and `copilot_internal/user` |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` | `Editor-Plugin-Version` of the same |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` | `User-Agent` of the same |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` | `X-GitHub-Api-Version` of the same |
 | `COMET_API_BASE` | – | force the Copilot API base instead of each account's `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token exchange and account info |
 | `COMET_UPDATE_CHECK` | `1` | at startup, look up the latest release and log `update available` if it is newer (see below); `0` turns it off |
@@ -111,6 +118,8 @@ features that are on.
 `comet update` reads `COMET_DOWNLOAD_BASE` too.
 
 At startup comet logs its version and, in the background, looks up the latest release at `COMET_DOWNLOAD_BASE` (through `HTTPS_PROXY` if set). If a newer one exists it logs `update available` with the command to run; the check never delays or affects serving. This means every start sends one request to github.com (or your mirror), which sees the host's IP address; nothing else is sent. Set `COMET_UPDATE_CHECK=0` to turn it off.
+
+The Copilot CLI version in the user agent and the `X-GitHub-Api-Version` the CLI sends age between comet releases, so by default comet follows them. The API version is not published anywhere, so a daily workflow in comet's repository reads it out of each stable CLI release, tests the pair against Copilot, and publishes it as `client-identity.json` (`COMET_CLIENT_IDENTITY_URL`). About 30 s after start and then daily comet fetches that file (through `HTTPS_PROXY` if set). The file is authoritative: if it is valid (the version a plain `X.Y.Z` without leading zeros, of the same major version; the API version a real `YYYY-MM-DD` date not in the future) comet uses its values even when they are lower than the ones in use, so a bad identity can be rolled back, but never below the built-in values. Both change together. If the file names an integration id other than `copilot-developer-cli`, nothing from it is used (that needs a comet release) and a warning is logged once. If the file's `verified_at` is more than 21 days old, it is still used and `client identity is stale` is logged once (the publishing workflow may have stopped). A failed check is logged and changes nothing. Only when the file has failed on 7 daily checks in a row does comet fall back to the `latest` dist-tag of `@github/copilot` on `COMET_NPM_REGISTRY`, for the UA's version only and only forward: that version has not been smoke-tested. With the identity file off (`COMET_CLIENT_IDENTITY_URL=off`) npm is the source. With `COMET_SHARED_DIR` what was learned is kept there (`client-identity.json`, with its source), so restarted instances and the other instance use it too: values from the identity file are followed like the file itself (a rollback included), each time they change there (an instance falling back to npm is then moved forward again by npm in the same check if npm has a newer version, so for it a rollback goes only as far back as npm's version); a version from npm is taken only by an instance that would ask npm itself (identity file off, or failing for 7 checks in a row), only forward, and never replaces the identity file's values there. Changes are logged as `client version` and `api version`; `/stats` shows the UA, the API version and where each came from (`default`, `env`, `identity`, `auto` for npm, or `shared`). `COMET_USER_AGENT` pins the UA and `COMET_API_VERSION` the API version, each on its own; `COMET_CLIENT_AUTOUPDATE=0` pins both to the built-in values and sends no checks, and so does a custom `COMET_INTEGRATION_ID` (the published identity is the CLI's, tested with the default id). The GitHub-side identity is never updated automatically.
 
 ## Optional features
 

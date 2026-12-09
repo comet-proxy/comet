@@ -61,9 +61,16 @@
 | `COMET_SEARCH_CONTEXT_SIZE` | `low` | `web_search` 的 `search_context_size`：`low`、`medium` 或 `high` |
 | `COMET_SEARCH_REASONING_EFFORT` | `low` | 搜索模型的推理强度 |
 | **上游身份**（内置值过时后覆盖） | | |
-| `COMET_USER_AGENT` | Copilot CLI 的 UA | |
-| `COMET_INTEGRATION_ID` | `copilot-developer-cli` | |
-| `COMET_API_VERSION` | `2026-07-01` | `X-GitHub-Api-Version` |
+| `COMET_USER_AGENT` | Copilot CLI 的 UA（`copilot/1.0.123 ...`） | 设置后整个 UA 固定，不再自动更新版本 |
+| `COMET_CLIENT_AUTOUPDATE` | `1` | UA 里的版本和 `X-GitHub-Api-Version` 跟随 Copilot CLI 的稳定版（见下文）；`0` 固定用内置值 |
+| `COMET_CLIENT_IDENTITY_URL` | `https://raw.githubusercontent.com/comet-proxy/comet/client-identity/client-identity.json` | 发布的、实测过的客户端身份（见下文）；设为空或 `off` 关闭 |
+| `COMET_NPM_REGISTRY` | `https://registry.npmjs.org` | 身份文件关掉或连续 7 天取不到时查询 CLI 版本的 registry（镜像） |
+| `COMET_INTEGRATION_ID` | `copilot-developer-cli` | 设为其他值时客户端身份不再自动更新（见下文） |
+| `COMET_API_VERSION` | `2026-09-21` | `X-GitHub-Api-Version`；设置后固定（UA 仍可跟随） |
+| `COMET_EDITOR_VERSION` | `vscode/1.104.1` | token 交换和 `copilot_internal/user` 的 `Editor-Version` |
+| `COMET_EDITOR_PLUGIN_VERSION` | `copilot-chat/0.31.2` | 同上，`Editor-Plugin-Version` |
+| `COMET_GITHUB_USER_AGENT` | `GitHubCopilotChat/0.31.2` | 同上，`User-Agent` |
+| `COMET_GITHUB_API_VERSION` | `2025-05-01` | 同上，`X-GitHub-Api-Version` |
 | `COMET_API_BASE` | – | 强制使用指定的 Copilot API 地址，不用各账号自己的 `endpoints.api` |
 | `COMET_GITHUB_API` | `https://api.github.com` | token 交换和账号信息 |
 | `COMET_UPDATE_CHECK` | `1` | 启动时查询最新版本，有更新的版本就输出 `update available`（见下文）；`0` 关闭 |
@@ -78,6 +85,8 @@
 `comet update` 同样读取 `COMET_DOWNLOAD_BASE`。
 
 comet 启动时会在日志里输出当前版本，并在后台到 `COMET_DOWNLOAD_BASE` 查询最新版本（设置了 `HTTPS_PROXY` 时走代理）。有更新的版本时输出一条 `update available`，附带升级命令。这个检查不会延迟启动，也不影响请求处理。这意味着每次启动都会向 github.com（或你的镜像）发一个请求，对方能看到本机 IP，除此之外不发送任何信息。设 `COMET_UPDATE_CHECK=0` 可关闭。
+
+UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 comet 发布之间会过时，所以默认自动跟随。API 版本没有公开的地方可查，所以 comet 仓库里的定时工作流每天从 CLI 的稳定版里把它读出来，对 Copilot 实测这一对值，再发布为 `client-identity.json`（`COMET_CLIENT_IDENTITY_URL`）。启动约 30 秒后和之后每天，comet 取这个文件（设置了 `HTTPS_PROXY` 时走代理）。这个文件说了算：文件合格（版本须是主版本相同、不带前导零的纯 `X.Y.Z`，API 版本须是不在未来的合法 `YYYY-MM-DD` 日期）时直接采用其中的值，比正在用的旧也采用，所以出问题的身份可以回滚，但不会低于内置值。两者一起切换。文件里的 integration id 不是 `copilot-developer-cli` 时，整个文件都不用（需要发布 comet），并记一次警告。文件的 `verified_at` 早于 21 天时照样采用，但记一次 `client identity is stale`（发布的工作流可能停了）。查询失败只记日志，什么都不变。只有文件连续 7 次（每天一次）检查失败时，才退回到 `COMET_NPM_REGISTRY` 上 `@github/copilot` 的 `latest`，只更新 UA 的版本号，而且只前进：这个版本没有经过冒烟测试。身份文件关掉（`COMET_CLIENT_IDENTITY_URL=off`）时以 npm 为准。设置了 `COMET_SHARED_DIR` 时学到的值连同来源存在其中（`client-identity.json`），重启的实例和另一个实例也用它：来自身份文件的值像身份文件本身一样跟随（包括回滚）；来自 npm 的版本只有自己也会去问 npm 的实例（身份文件关掉，或连续 7 次检查失败）才采用，只前进，也不会在共享文件里替换身份文件的值。变化时输出 `client version` 和 `api version`；`/stats` 显示 UA、API 版本及各自的来源（`default`、`env`、`identity`、`auto`（npm）或 `shared`）。`COMET_USER_AGENT` 固定 UA，`COMET_API_VERSION` 固定 API 版本，两者互不影响；`COMET_CLIENT_AUTOUPDATE=0` 两者都用内置值，也不发任何检查请求，自定义的 `COMET_INTEGRATION_ID` 也一样（发布的身份是用默认 id 测过的 CLI 身份）。GitHub 一侧的身份不会自动更新。
 
 ## 可选功能
 

@@ -113,6 +113,9 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
 	}
+	if s.client != nil {
+		doc["client"] = s.client.stats()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

@@ -128,6 +128,7 @@ func runServe(args []string) error {
 	go func() { errc <- hs.Serve(ln) }()
 	logEvent("comet listening", "addr", addr, "version", version, "features", cfg.features())
 	go checkLatest(ctx)
+	go s.client.run(ctx, clientCheckFirst, clientCheckEvery)
 	sdNotify("READY=1")
 
 	sig := make(chan os.Signal, 1)

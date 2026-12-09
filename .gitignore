@@ -3,3 +3,4 @@
 *.test
 *.out
 tokens
+__pycache__/
