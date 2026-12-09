@@ -284,7 +284,9 @@ func TestFileMarkCoversAttachments(t *testing.T) {
 			splicedFound++
 		}
 	}
-	if respelledFound < respelled/4 || splicedFound < spliced/20 {
+	// floors well under the rates seen (about 46% and 4%-6%; 4 rounds under
+	// -short and -race), to catch a generator that stops making blocks
+	if respelledFound < respelled/4 || splicedFound < spliced/40 {
 		t.Fatalf("%d of %d respelled bodies and %d of %d random ones have a block: the generators have drifted", respelledFound, respelled, splicedFound, spliced)
 	}
 	// the corpora of the pipeline tests
