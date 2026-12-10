@@ -7,6 +7,10 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
+No configuration changes are needed. Installing from source now uses the `cmd/comet` path (see Changed); release binaries and `install.sh` are unaffected.
+
 ### Added
 
 - `/stats` has a `runtime` section: goroutines, heap, allocation totals and rate,
@@ -423,7 +427,8 @@ First release: a GitHub Copilot reverse proxy in one static binary.
 - `install.sh`: downloads a release for linux/darwin amd64/arm64, verifies
   `SHA256SUMS`, and with `--systemd` sets up the units.
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/comet-proxy/comet/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/comet-proxy/comet/compare/v0.7.8...v0.7.9
 [0.7.8]: https://github.com/comet-proxy/comet/compare/v0.7.7...v0.7.8

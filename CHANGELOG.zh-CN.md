@@ -7,6 +7,10 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
+不需要改配置。从源码安装改用 `cmd/comet` 路径（见"变更"）；发布的二进制和 `install.sh` 不受影响。
+
 ### 新增
 
 - `/stats` 增加 `runtime` 一节：goroutine 数、堆、累计分配与分配速率、GC 轮数、暂停分位数与
@@ -355,7 +359,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 - `install.sh`：下载 linux/darwin amd64/arm64 的发布包，校验 `SHA256SUMS`，加 `--systemd`
   时装好单元。
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/comet-proxy/comet/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/comet-proxy/comet/compare/v0.7.8...v0.7.9
 [0.7.8]: https://github.com/comet-proxy/comet/compare/v0.7.7...v0.7.8
