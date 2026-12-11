@@ -157,3 +157,43 @@ sum of all rounds, and the search model's tokens are added to `promptTokenCount`
 The same search also answers Codex's `POST /v1/alpha/search`. If the client
 declares its own `web_search` function, comet's function is named
 `comet_web_search`.
+
+## Monitoring
+
+`GET /stats` (JSON) and `GET /metrics` (Prometheus text format 0.0.4) need no
+token and show no per-account data. They show the same figures: the runtime ones
+come from one sample, taken without stopping the world and kept for a second, so
+polling either often costs little and the two agree. Where a figure means exactly
+what a metric of the standard Prometheus Go and process collectors means, it has
+that metric's name, so their dashboards work; the others are named `comet_`.
+"No limit" (`-1` in `/stats`) is `+Inf` in `/metrics`. There are no latency
+histograms: the access log has `ttfb_ms` and `dur_ms`.
+
+| Metric | Type | `/stats` | Meaning |
+|---|---|---|---|
+| `comet_requests_total{endpoint,status}` | counter | `requests` | requests answered |
+| `comet_upstream_attempts_total{result}` | counter | `attempts` | requests sent upstream |
+| `comet_retries_total` | counter | `retries` | tries past the first, same account |
+| `comet_token_refresh_total{result}` | counter | `token_refresh` | Copilot token exchanges |
+| `comet_stream_cuts_total{endpoint,reason}` | counter | `stream_cuts` | streams that ended before their last event |
+| `comet_stream_bytes_total` | counter | `stream_bytes` | streamed bytes relayed |
+| `comet_feature_total{event}` | counter | `features` | optional-feature events |
+| `comet_inflight`, `comet_accounts`, `comet_body_budget_bytes` | gauge | `inflight`, `accounts`, `body_budget_use` | requests being served; client accounts cached; request body bytes held |
+| `comet_tool_schema_cache_{hits,misses,evictions}_total` | counter | `tool_schema_cache` | Gemini tool schema cache |
+| `comet_tool_schema_cache_entries`, `comet_tool_schema_cache_bytes` | gauge | `tool_schema_cache` | its size |
+| `comet_build_info{version}` | gauge (1) | `version` | |
+| `comet_client_info{user_agent,version,source,api_version,api_source,auto_update}` | gauge (1) | `client` | the Copilot CLI identity in use |
+| `go_info{version}` | gauge (1) | `runtime.go_version` | |
+| `go_goroutines`, `go_sched_gomaxprocs_threads` | gauge | `runtime.goroutines`, `gomaxprocs` | |
+| `go_gc_gogc_percent`, `go_gc_gomemlimit_bytes` | gauge | `gogc_percent`, `gomemlimit_bytes` | `+Inf`: GC off, no limit |
+| `go_memstats_heap_alloc_bytes`, `_heap_inuse_bytes`, `_heap_objects`, `_next_gc_bytes`, `_sys_bytes` | gauge | `heap_objects_bytes` (`heap_alloc`), `heap_inuse_bytes`, `heap_objects`, `heap_goal_bytes`, `memory_total_bytes` (`sys`) | |
+| `go_memstats_alloc_bytes_total`, `go_memstats_mallocs_total` | counter | `alloc_bytes_total`, `alloc_objects_total` | |
+| `go_gc_heap_live_bytes` | gauge | `heap_live_bytes` | |
+| `go_gc_duration_seconds` | summary | `gc_pause_seconds`, `gc_cycles` | quantiles 0.5, 0.9, 0.99, 1 of single GC pauses since the start; `_count` is GC cycles, `_sum` the pauses' total, estimated from the runtime's histogram |
+| `go_memstats_gc_cpu_fraction`, `comet_gc_cpu_busy_ratio` | gauge | `gc_cpu_fraction`, `gc_cpu_fraction_busy` | GC share of the CPU time available; of the CPU time used |
+| `process_start_time_seconds` | gauge | `uptime_seconds` | |
+| `process_open_fds`, `process_max_fds` | gauge | `open_fds`, `fd_limit` | Linux only; `process_open_fds` is left out when it could not be counted |
+
+Not in `/metrics`: `alloc_bytes_per_second` and `alloc_rate_seconds` (use
+`rate(go_memstats_alloc_bytes_total[…])`), `sample_age_seconds`, and the top-level
+`goroutines` (read at the poll; `go_goroutines` is the sampled one).

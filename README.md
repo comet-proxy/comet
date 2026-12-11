@@ -109,7 +109,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_AUTH_TOKEN=gho_xxx
 | `GET /copilot_internal/user` | GitHub `/copilot_internal/user` | the token's plan, quotas and endpoints, as GitHub answers; `Authorization: token …` also accepted |
 | `GET /healthz` | — | no token; 200, or 503 while shutting down |
 | `POST /v1/alpha/search` | `/responses` + `web_search` | Codex web search; only with `COMET_WEB_SEARCH=1` |
-| `GET /stats`, `GET /metrics` | — | JSON / Prometheus text; no token, no per-account data |
+| `GET /stats`, `GET /metrics` | — | JSON / Prometheus text, the same figures (runtime, GC, open fds, counters); no token, no per-account data; see [Monitoring](docs/configuration.md#monitoring) |
 
 Every path also works without the `/v1` prefix; Gemini paths also work under `/v1/`.
 Apart from the Gemini API, comet does not translate between protocols. Copilot serves each model on specific endpoints: GPT models on

@@ -2,12 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"runtime"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -172,64 +170,6 @@ func (s *server) featureStats() map[string]uint64 {
 		"captures_saved":           st.capturesSaved.Load(),
 		"captures_dropped":         st.capturesDropped.Load(),
 	}
-}
-
-// serveMetrics writes a handful of Prometheus text-format metrics by hand.
-func (s *server) serveMetrics(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	b := make([]byte, 0, 4096)
-	line := func(format string, a ...any) { b = fmt.Appendf(b, format+"\n", a...) }
-	fs := s.featureStats()
-	fk := make([]string, 0, len(fs))
-	for k := range fs {
-		fk = append(fk, k)
-	}
-	sort.Strings(fk)
-	line("# TYPE comet_feature_total counter")
-	for _, k := range fk {
-		line(`comet_feature_total{event=%q} %d`, k, fs[k])
-	}
-	line("# TYPE comet_requests_total counter")
-	req := s.stats.requests.snapshot()
-	keys := make([]string, 0, len(req))
-	for k := range req {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		var ep, st string
-		fmt.Sscanf(k, "%s %s", &ep, &st)
-		line(`comet_requests_total{endpoint=%q,status=%q} %d`, ep, st, req[k])
-	}
-	line("# TYPE comet_stream_cuts_total counter")
-	cuts := s.stats.streamCuts.snapshot()
-	keys = keys[:0]
-	for k := range cuts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		var ep, reason string
-		fmt.Sscanf(k, "%s %s", &ep, &reason)
-		line(`comet_stream_cuts_total{endpoint=%q,reason=%q} %d`, ep, reason, cuts[k])
-	}
-	line("# TYPE comet_upstream_attempts_total counter")
-	for k, v := range s.stats.attempts.snapshot() {
-		line(`comet_upstream_attempts_total{result=%q} %d`, k, v)
-	}
-	line("# TYPE comet_token_refresh_total counter")
-	for k, v := range s.stats.tokenRefresh.snapshot() {
-		line(`comet_token_refresh_total{result=%q} %d`, k, v)
-	}
-	line("# TYPE comet_inflight gauge")
-	line("comet_inflight %d", s.stats.inflight.Load())
-	line("# TYPE comet_accounts gauge")
-	line("comet_accounts %d", s.clients.count())
-	line("# TYPE comet_body_budget_bytes gauge")
-	line("comet_body_budget_bytes %d", s.bud.inUse())
-	line("# TYPE comet_stream_bytes_total counter")
-	line("comet_stream_bytes_total %d", s.stats.streamBytes.Load())
-	_, _ = w.Write(b)
 }
 
 // --- logging: hand-written logfmt, one Write per line ---
