@@ -88,16 +88,14 @@ func (s *server) routeGemini(w http.ResponseWriter, r *http.Request, path string
 		s.writeError(w, epGemini, 400, "", "missing model")
 		return true
 	}
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	default:
-		w.Header().Set("Retry-After", "1")
-		s.writeError(w, epGemini, 503, "", "too many concurrent requests")
+	gep := epGemini
+	if act == gemCount {
+		gep = epGeminiCount // counted and logged as handleGeminiCount does
+	}
+	if ca, ok = s.enter(w, r, ca, gep, false); !ok {
 		return true
 	}
-	s.stats.inflight.Add(1)
-	defer s.stats.inflight.Add(-1)
+	defer s.leave(ca)
 	if act == gemCount {
 		s.handleGeminiCount(w, r) // an estimate: needs no account
 		return true

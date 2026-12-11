@@ -20,7 +20,11 @@ func TestSoak(t *testing.T) {
 	}
 	conc, _ := strconv.Atoi(os.Getenv("COMET_SOAK_CONC"))
 	limit, _ := strconv.Atoi(os.Getenv("COMET_SOAK_LIMIT_MB"))
-	h := newHarness(t, []string{"gho_a"}, func(c *Config) { c.Log = "off"; c.Keepalive = time.Second })
+	h := newHarness(t, []string{"gho_a"}, func(c *Config) {
+		c.Log = "off"
+		c.Keepalive = time.Second
+		c.AcctConc = 0 // every stream is one token's: the soak measures COMET_SOAK_CONC of them
+	})
 	logMode.Store("off")
 	defer logMode.Store("access")
 	chunks := make([]string, 50)

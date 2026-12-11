@@ -32,7 +32,7 @@ GitHub Copilot 反向代理：用一个静态二进制，把 Copilot 以 OpenAI�
 | 代理开销 | 端到端基准测试中（小的流式对话请求，走回环 HTTP，客户端、comet、假上游在同一进程里，每个核同时 16 个请求），三方合计每个请求约用 0.5 ms CPU。这是吞吐量数字，随核数增长：1 核每 0.52–0.55 ms 完成一个请求，2 核 0.29–0.32 ms，4 核 0.17–0.18 ms。其中 comet 自己的份额不到 0.5 ms |
 | Gemini 翻译 | 请求翻译最好情况约 4.2 GB/s（5 MB 请求体，几乎全是一张内联图片），工具结果是大段结构化 JSON 的历史约 0.17 GB/s；响应转换时，每个流式文本事件 0 次内存分配 |
 | 流式 | 收到就立即刷出；上游走 HTTP/2 长连接，不开压缩；保活 ping 只在事件边界发送。chat、Responses、Messages 的流被上游中途断掉时，以该协议的错误事件结束（一个字节都还没发时回 HTTP 错误），而不是以正常结尾让客户端当成完整回答。例外：要多个 choice 的 chat 流，任何一个 choice 有结束原因就算完整；结尾是从行首和最后 2 KiB 判断的，最后一个事件写法特别时可能被当成完整。Gemini 流另有自己的结尾处理 |
-| 内存安全 | 请求体有全局内存预算，缓冲区池化，并发数有上限；下载、视频、附件都有大小限制 |
+| 内存安全 | 请求体有全局内存预算，缓冲区池化，并发数有上限（每个账号也有，一个客户端占不满全部名额）；下载、视频、附件都有大小限制 |
 
 可以自己复现：`go test -run '^$' -bench . ./...` 和 `scripts/soak.sh`。
 
@@ -67,7 +67,7 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
   - 所有 token 都先直接用，和 Copilot 自己的 CLI 一样：调 `copilot_internal/user` 确认订阅并取账号的 `endpoints.api`，token 本身当 Bearer。细粒度 PAT（`github_pat_`）和任何应用签发的 OAuth token 都这样用，包括 GitHub CLI 的（`gh auth token`）。
   - OAuth token（`gho_`、`ghu_`）直接用时如果 Copilot 回 401，就改为换成 Copilot 短时 token，并在过期前刷新。
   - 新 token 的第一个请求会等凭据和模型目录；之后都缓存在内存里，一小时不用就丢弃。在 systemd 下，各实例还通过 `/run/comet`（tmpfs，`COMET_SHARED_DIR`）共享这些缓存：文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密，没有 token 本身就打不开。token 被直接当 Bearer 用时，文件里也存着它，同样用由它派生的密钥加密；除此之外它不写入任何地方，也不进日志。
-  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。只在同一账号上重试三种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400。
+  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。comet 自己的限制也会回错误：服务端满了回 503（`COMET_MAX_CONCURRENCY`、`COMET_BODY_BUDGET`），一个 token 已有 `COMET_ACCOUNT_CONCURRENCY`（128）个请求在处理时回 429 和 `Retry-After: 1`；访问日志里这种 429 带 `tries=0`，和 Copilot 的 429 区分得开。只在同一账号上重试三种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400。
   - 能连上 comet 的人都能用自己的 token 使用它，开了 `COMET_FETCH_URLS` 之类的功能还能让 comet 代为下载链接。只对信任的客户端开放，或者在前面放一个做鉴权的代理。
 - **可观测**：`/healthz` 不需要 token，退出过程中返回 503；`/stats`（JSON）和 `/metrics`（Prometheus）不需要 token，也不含账号信息，给的是同一批数（运行时、GC、打开的描述符、各项计数），指标列表见[监控](docs/configuration.zh-CN.md#监控)。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
 - **部署**：

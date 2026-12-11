@@ -66,7 +66,7 @@ GitHub token, and comet uses that token's Copilot subscription.
 | Proxy overhead | about 0.5 ms of CPU per request for client, comet and upstream together, in the end-to-end benchmark (a small streaming chat request over loopback HTTP, all three in one process, 16 requests in flight per core). That is a throughput figure and it grows with cores: one request completes every 0.52–0.55 ms on 1 core, 0.29–0.32 ms on 2, 0.17–0.18 ms on 4. comet's own share is below the 0.5 ms |
 | Gemini translation | about 4.2 GB/s for request translation at best (a 5 MB body that is mostly one inline image), about 0.17 GB/s for tool history with large structured tool results; 0 allocations per streamed text event when converting the response |
 | Streaming | responses are flushed as they arrive. Upstream uses HTTP/2 keep-alive without compression; keepalive pings are sent only at event boundaries. A chat, Responses or messages stream upstream cuts short ends with the protocol's error event (or an HTTP error if nothing was sent yet), not with a clean end the client would take for a complete answer. Exceptions: a chat stream asking for several choices counts as complete once any choice has a finish reason, and the end is judged from line starts and the last 2 KiB, so an unusually shaped last event may be taken as complete. Gemini streams have their own end handling |
-| Memory safety | a global budget for request bodies, pooled buffers, a concurrency cap, and size limits on every download, video and attachment |
+| Memory safety | a global budget for request bodies, pooled buffers, a concurrency cap (and one per account, so one client cannot take every slot), and size limits on every download, video and attachment |
 
 Run them yourself with `go test -run '^$' -bench . ./...` and `scripts/soak.sh`.
 
@@ -163,6 +163,10 @@ itself; it is written nowhere else, and never logged.
 
 Each request goes to its own token's account only, so there is no failover.
 Copilot's errors (402 quota, 429 with `Retry-After`, 5xx) go back to the client.
+comet's own limits answer too: 503 when the server is full
+(`COMET_MAX_CONCURRENCY`, `COMET_BODY_BUDGET`), and 429 with `Retry-After: 1`
+when one token already has `COMET_ACCOUNT_CONCURRENCY` (128) requests in
+progress; the access log tells that 429 from Copilot's (`tries=0`).
 comet retries on the same account in three cases: an OAuth 401 (it switches to,
 or repeats, the exchange first), a stale encrypted reasoning item, and a 400
 caused by an image.

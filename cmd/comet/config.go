@@ -39,6 +39,7 @@ type Config struct {
 	MaxBody       int64
 	BodyBudget    int64
 	MaxConc       int
+	AcctConc      int // requests one account (client token) may have in progress at once; 0: no limit
 	HeaderTimeout time.Duration
 	ReqTimeout    time.Duration
 	IdleTimeout   time.Duration
@@ -392,6 +393,7 @@ func loadConfig(args []string) (*Config, error) {
 		MaxBody:          envSize("COMET_MAX_BODY", 16<<20),
 		BodyBudget:       envSize("COMET_BODY_BUDGET", 128<<20),
 		MaxConc:          envInt("COMET_MAX_CONCURRENCY", 512),
+		AcctConc:         envInt("COMET_ACCOUNT_CONCURRENCY", 128),
 		HeaderTimeout:    envDur("COMET_HEADER_TIMEOUT", 10*time.Minute),
 		ReqTimeout:       envDur("COMET_REQUEST_TIMEOUT", 15*time.Minute),
 		IdleTimeout:      envDur("COMET_STREAM_IDLE_TIMEOUT", 5*time.Minute),
@@ -463,6 +465,9 @@ func loadConfig(args []string) (*Config, error) {
 	}
 	if c.MaxConc < 1 {
 		c.MaxConc = 1
+	}
+	if c.AcctConc < 0 {
+		c.AcctConc = 0
 	}
 	if c.LogMaxSize > 0 && c.LogMaxSize < 1<<20 {
 		c.LogMaxSize = 1 << 20

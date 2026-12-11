@@ -160,18 +160,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			// under the concurrency limit and counted like the POST
-			// endpoints below; the refusal in this endpoint's own shape
-			select {
-			case s.sem <- struct{}{}:
-				defer func() { <-s.sem }()
-			default:
-				w.Header().Set("Retry-After", "1")
-				writeJSON(w, 503, []byte(`{"error":{"message":"too many concurrent requests","type":"invalid_request_error"}}`))
+			// under the concurrency limits and counted like the POST
+			// endpoints below; the refusals in this endpoint's own shape
+			if ca, ok = s.enter(w, r, ca, epChat, true); !ok {
 				return
 			}
-			s.stats.inflight.Add(1)
-			defer s.stats.inflight.Add(-1)
+			defer s.leave(ca)
 			sw := &statusWriter{ResponseWriter: w}
 			s.serveAlphaSearch(sw, r, ca)
 			s.stats.requests.add("alpha_search " + strconv.Itoa(sw.status))
@@ -188,16 +182,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	default:
-		w.Header().Set("Retry-After", "1")
-		s.writeError(w, ep, 503, "overloaded_error", "too many concurrent requests")
+	if ca, ok = s.enter(w, r, ca, ep, false); !ok {
 		return
 	}
-	s.stats.inflight.Add(1)
-	defer s.stats.inflight.Add(-1)
+	defer s.leave(ca)
 	if ep == epCount {
 		s.handleCount(w, r) // an estimate: needs no account
 		return
@@ -207,6 +195,88 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.handleGenerate(w, r, ca, ep)
+}
+
+// enter admits a request, whose account admit found, under the concurrency
+// limits: first the account's (COMET_ACCOUNT_CONCURRENCY, answered 429, see
+// refuseAccount), then the global one (COMET_MAX_CONCURRENCY, a slot of
+// s.sem, answered 503), so a request the account's limit refuses never holds
+// a global slot. On true the request holds both and counts in inflight until
+// the caller's deferred leave, with the account enter returns (hold's: it
+// may not be ca); on false the answer has been written. These two are the
+// only places s.sem is taken and given back (TestSemOnlyInEnter), so no
+// endpoint can take a global slot without its account's count. alpha says
+// the request is POST /v1/alpha/search, which has its own error shape; ep is
+// the endpoint whose shape the others get. Served, it takes no lock and
+// allocates nothing: an atomic add, a load and a compare on the account (see
+// hold), the channel send, and inflight's add.
+func (s *server) enter(w http.ResponseWriter, r *http.Request, ca *clientAcct, ep endpoint, alpha bool) (*clientAcct, bool) {
+	ca, n := s.clients.hold(ca)
+	if lim := s.cfg.AcctConc; lim > 0 && int(n) > lim {
+		ca.active.Add(-1)
+		s.refuseAccount(w, r, ca, ep, alpha, lim)
+		return nil, false
+	}
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		ca.active.Add(-1)
+		w.Header().Set("Retry-After", "1")
+		if alpha {
+			writeJSON(w, 503, []byte(`{"error":{"message":"too many concurrent requests","type":"invalid_request_error"}}`))
+		} else {
+			s.writeError(w, ep, 503, "overloaded_error", "too many concurrent requests")
+		}
+		return nil, false
+	}
+	s.stats.inflight.Add(1)
+	return ca, true
+}
+
+// leave gives back what enter took; deferred, so it runs when the handler
+// returns, a stream's end included, and when it panics.
+func (s *server) leave(ca *clientAcct) {
+	s.stats.inflight.Add(-1)
+	<-s.sem
+	ca.active.Add(-1)
+}
+
+// refuseAccount answers a request over its account's concurrency limit: 429
+// with Retry-After: 1 in the entry protocol's shape, which clients treat as
+// rate limiting: Anthropic's rate_limit_error, Gemini's RESOURCE_EXHAUSTED,
+// and the body OpenAI sends for its request rate limit (type requests, code
+// rate_limit_exceeded; OpenAI's SDKs retry any 429 by its status, and the
+// code is not insufficient_quota, which clients take as final). Counted as
+// account_conc_refused and per endpoint and status like the requests the
+// handlers answer, and logged with an access line, so these are told apart
+// from Copilot's own 429s: the line has tries=0 and err="account concurrency
+// limit".
+func (s *server) refuseAccount(w http.ResponseWriter, r *http.Request, ca *clientAcct, ep endpoint, alpha bool, lim int) {
+	s.stats.acctRefused.Add(1)
+	msg := "this account already has " + strconv.Itoa(lim) + " requests in progress, the most comet serves at once for one account; retry when one of them ends"
+	w.Header().Set("Retry-After", "1")
+	le := logEntry{ep: ep.String(), acct: ca.a.id, status: 429, err: "account concurrency limit"}
+	if le.id = r.Header.Get("X-Request-Id"); le.id == "" {
+		le.id = newUUID()
+	}
+	switch {
+	case alpha:
+		le.ep = "alpha_search"
+		writeJSON(w, 429, []byte(`{"error":{"message":`+string(quoteJSON(msg))+`,"type":"invalid_request_error"}}`))
+	case ep == epGemini || ep == epGeminiCount || ep == epMessages || ep == epCount:
+		s.writeError(w, ep, 429, "rate_limit_error", msg) // the type is not used for Gemini
+	default:
+		b := []byte(`{"error":{"message":`)
+		b = append(b, quoteJSON(msg)...)
+		b = append(b, `,"type":"requests","param":null,"code":"rate_limit_exceeded"}}`...)
+		writeJSON(w, 429, b)
+	}
+	s.logAccess(&le)
+	if alpha {
+		s.stats.requests.add("alpha_search 429")
+	} else {
+		s.stats.observe(ep, &le)
+	}
 }
 
 // statusWriter records the status a handler answers with, for a handler that
