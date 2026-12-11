@@ -1,7 +1,7 @@
 package main
 
 // What the tools of Gemini requests translate to, kept by their bytes
-// (DESIGN.md 13.19). An agent sends the same tools array on every turn, and
+// (DESIGN.md 11.14). An agent sends the same tools array on every turn, and
 // counting its values (readGemini) and parsing, cleaning and writing its
 // schemas is most of what translating such a request costs: 50 realistic
 // declarations (81 KB) took 5 ms and allocated 1.4 MB, 200 (315 KB) 23 ms

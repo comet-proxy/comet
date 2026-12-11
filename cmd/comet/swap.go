@@ -3,8 +3,9 @@ package main
 // comet swap: zero-downtime upgrade with systemd instances that run in pairs.
 //
 // deploy/comet@.service instances share comet.socket. Two run at once, comet@a
-// and comet@b, and the kernel spreads new connections over both, so when one
-// crashes or hangs the other keeps serving while systemd restarts it.
+// and comet@b, and either may take a new connection (in practice one takes
+// nearly all of them and the other stands by), so when one crashes or hangs
+// the other keeps serving while systemd restarts it.
 //
 // swap starts the other pair (c and d when a/b run, and back), which runs the
 // binary now on disk; systemd's start returns only after each new process

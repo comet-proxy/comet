@@ -40,7 +40,7 @@
 ### 非目标
 - 不接任何其它上游，不做多 provider 抽象。
 - 不做通用协议互转。唯一例外是 Gemini 兼容层，见第 11 节。
-- 不做管理界面、数据库、计费、用户体系、按 key 限流。
+- 不做管理界面、数据库、计费、用户体系、按 key 限流。唯一按账号的限制是并发上限（`COMET_ACCOUNT_CONCURRENCY`，见 6.5）：它只保证一个客户端占不满全部并发名额，不限速率，也不是配额。
 - 不做号池：不在多个账号之间分配请求、不跨账号换号、不做冷却。上游的 402、429 等错误原样交给客户端。
 - 不终结 TLS；公网暴露由前置的 Caddy、nginx 或 CDN 负责。
 - 不代理 Copilot 的补全（`/v1/engines/...`）、图像生成、WebSocket Responses。
@@ -103,6 +103,14 @@ comet 没有自己的鉴权，也没有服务端的账号。每个客户端把�
 - Anthropic 端点：`{"type":"error","error":{"type":"...","message":"..."}}`
 
 上游返回的错误体原样转发，不改写。
+
+**错误文本不带内部信息**（`clienterr.go`）。comet 替客户端向 Copilot 或 GitHub 发请求失败时，Go 的网络错误里有本机的 IP 和端口、上游的地址，配了 `HTTPS_PROXY` 时还有代理的地址；文件和子进程的错误里有路径和命令行。comet 面向多个各带自己 token 的客户端，这些都不交给客户端：
+- 客户端拿到的是按失败类别给的固定措辞（`clientErrText`）：经代理连不上、超时、域名解析失败、连不上、TLS 握手失败、连接中断，其余归为「请求失败」，并说明对方是 GitHub 还是 Copilot。状态码不变。
+- comet 自己拼的、不含地址的文本可以原样给：固定的原因（`publicMsg`），以及 GitHub 或 Copilot 对客户端自己的 token 的应答，即状态码加错误体的前 200 字节（`statusError`），那是客户端自己的数据。
+- 完整的错误只进日志（访问日志的 `err`，或事件行）。
+- 适用于 dispatch 和 `admit` 的 502、`/copilot_internal/user`、联网搜索、Gemini 流内的错误事件、`fileData` 下载失败和视频转换失败的提示；流被截断时的措辞同理（5.8 的 `cutWords`）。
+
+**账号并发超限的 429**（6.5）：带 `Retry-After: 1`，形状取各协议表示限流的那一种：OpenAI 端点是 `{"error":{"message":"...","type":"requests","param":null,"code":"rate_limit_exceeded"}}`，Anthropic 端点的 `type` 是 `rate_limit_error`，Gemini 入口是 `RESOURCE_EXHAUSTED`（11.10），`/v1/alpha/search` 用它自己的形状。它与 Copilot 自己的 429 在访问日志里可以区分：`tries=0`，`err="account concurrency limit"`，`/stats` 的 `features.account_conc_refused` 另有计数。
 
 
 ### 2.6 图片端点（`imagesapi.go`）
@@ -268,7 +276,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 | 触发 | 处理 |
 |---|---|
 | 取凭据时 GitHub 回 401/403/404 | 丢弃缓存的凭据，回客户端 401（见 2.4） |
-| 取凭据时网络错误或 5xx | 回 502 |
+| 取凭据时网络错误或 5xx | 回 502，文本见 2.5 |
 | 推理 401，OAuth 账号 | 丢弃缓存的 Copilot token，强制重换后重试一次；再 401 则把上游 401 交给客户端 |
 | 推理 401，PAT 账号 | 丢弃缓存的凭据，把上游 401 交给客户端 |
 | 推理 401 且响应体含 `does not belong to this connection` | 不是凭据问题，剥离后重发一次，见 5.4 |
@@ -276,7 +284,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 | 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试 |
 | 400 且错误码是 `model_not_supported` | 原样交给客户端 |
 | 其它 4xx（400、404、413、422 等） | 请求本身的问题，原样返回客户端，不重试；可选抽样见 12.8 |
-| 连接错误、首字节超时 | 回 502 |
+| 连接错误、首字节超时 | 回 502，文本是固定措辞，不带网络错误原文（2.5） |
 | 客户端取消 | 不计失败，日志记 499 |
 
 402 表示月度高级额度用完；允许超额的账号高级额度为负时，高级模型仍回 200，不出现 402。
@@ -635,7 +643,12 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 - `net/http` 自带的 `http.Server`，`MaxHeaderBytes` 64KB，`IdleTimeout` 120 秒，不设 `WriteTimeout`（流式响应由每次写的期限控制）。
 - 同时支持 HTTP/1.1 和明文 HTTP/2（`Server.Protocols` 打开 `UnencryptedHTTP2`），前置代理用 h2c 回源时一条连接即可承载全部流。
-- 并发上限 `COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现（`s.sem`）；超过立即回 503，带 `Retry-After: 1`，消息 `too many concurrent requests`。覆盖全部 POST 端点：chat、responses（含 compact）、messages、两个 count_tokens、embeddings、Gemini 的 `generateContent`、`streamGenerateContent`、`countTokens`，以及 `/v1/alpha/search`（见 12.3）；拿到名额的请求计入 `stats.inflight`。GET 端点（模型列表、`/copilot_internal/user`、`/healthz`、`/stats`、`/metrics`）不占名额。名额在 `admit` 之后才拿，新 token 的首次检查另有上限（见 4.1）。
+- 两道并发上限，由 `server.enter` 依次检查，`leave` 在处理函数返回时（流结束、出错、客户端取消、panic）归还：
+  - **每账号**：`COMET_ACCOUNT_CONCURRENCY`，默认 128，`0` 关闭。一个账号（一个客户端 token）在途的请求数记在 `clientAcct.active` 上，超过就回 429（形状见 2.5），不占全局名额。它保证一个客户端占不满全局名额，别人不至于全拿 503。两个实例各数各的。请求体预算（6.2）仍是全局的。
+  - **全局**：`COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现（`s.sem`）；超过立即回 503，带 `Retry-After: 1`，消息 `too many concurrent requests`。这个 503 不写访问日志，也不计数。
+  - 两者覆盖同一批请求，即全部 POST 端点：chat、responses（含 compact）、messages、两个 count_tokens、embeddings、图片端点、Gemini 的 `generateContent`、`streamGenerateContent`、`countTokens`，以及 `/v1/alpha/search`（见 12.3）；拿到名额的请求计入 `stats.inflight`。GET 端点（模型列表、`/copilot_internal/user`、`/healthz`、`/stats`、`/metrics`）不占名额。名额在 `admit` 之后才拿，新 token 的首次检查另有上限（见 4.1）。`s.sem` 只在 `enter` 和 `leave` 里出现（`TestSemOnlyInEnter`），所以不会有端点占了全局名额却没记到账号上。
+  - 放行的请求在这里不加锁、不分配：一次原子加、一次读、一次比较。被拒的请求在减回去之前短暂计入 `active`，所以瞬时可能读到 N+1，放行的不会超过 N。
+  - `active` 覆盖请求的整个生命期，比 `account.inflight` 宽：后者只覆盖等上游和转发应答的那段（以及首次检查），不含读入和处理请求体。淘汰和清扫因此也看 `active`：有请求在途的账号留在缓存里，否则同一个 token 的下一个请求会新建一个账号，一个 token 就有了两个计数。`admit` 找到账号与 `hold` 记数之间的空隙用 `dropped` 标记关上：`dropLocked` 先置标记再读 `active`，不为 0 就撤销并留下账号；`hold` 先加 `active` 再读标记，读到就退回、等淘汰结束，改记到这个 token 现在缓存的账号上（所以 `enter` 返回的账号可能不是 `admit` 给的那个）。两边的写和读是顺序一致的，要么淘汰看到请求，要么请求看到标记。
 - 路由用一个 `switch` 匹配路径，不用 `ServeMux` 的模式匹配，热路径上少一次分配。
 
 ### 6.6 热路径上不分配的地方
@@ -860,8 +873,14 @@ chat、messages、responses 请求的标记扫描在 `scanRequest` 的顶层扫�
 comet 不提供 pprof：`net/http/pprof` 一被导入就把处理函数注册到 `http.DefaultServeMux`；在 unix socket 上另开它，要一个新的配置项、第二个监听器，以及对 socket 所在目录的属主与权限检查（同一台机器上的两个实例还要各用各的路径）。
 
 ### 7.3 `/metrics`
-不需要 token。手写 Prometheus 文本格式，几个指标族，一个函数拼字符串即可，不引入客户端库。
-`comet_feature_total{event}`（`/stats` 的 `features`）、`comet_requests_total{endpoint,status}`、`comet_stream_cuts_total{endpoint,reason}`（5.8）、`comet_upstream_attempts_total{result}`、`comet_token_refresh_total{result}`、`comet_inflight`、`comet_accounts`（缓存的客户端账号数）、`comet_body_budget_bytes`、`comet_stream_bytes_total`。
+不需要 token。手写 Prometheus 文本格式（0.0.4），不引入客户端库（`metrics.go`）。内容与 `/stats` 一致：运行时的数取自 `/stats` 的同一份保留采样（`runtimeSnapshot`，7.2），抓取不停世界，也不比 `/stats` 采样得更勤。每个族先 `# HELP` 再 `# TYPE`，族不交错，带标签的按标签排序，标签值按格式转义，输出的缓冲取自池。
+
+含义与标准 Go、process 采集器的指标相同的用标准名，现成的面板可以直接用：`go_info`、`go_goroutines`、`go_sched_gomaxprocs_threads`、`go_gc_gogc_percent`、`go_gc_gomemlimit_bytes`（关闭或没有限制时为 `+Inf`）、`go_memstats_{heap_alloc,heap_inuse,next_gc,sys}_bytes`、`go_memstats_heap_objects`、`go_memstats_alloc_bytes_total`、`go_memstats_mallocs_total`、`go_gc_heap_live_bytes`、`go_gc_duration_seconds`（summary：0.5、0.9、0.99、1 分位是启动以来单次暂停的分位，`_count` 是 GC 轮数，`_sum` 由运行时直方图按桶中点估算；标准采集器给的是最近若干轮每轮的暂停，HELP 里写明了差别）、`go_memstats_gc_cpu_fraction`、`process_start_time_seconds`、`process_open_fds`（数不出时不输出）、`process_max_fds`（不限时为 `+Inf`）。`/stats` 里表示「没有上限」的 -1 在这里一律是 `+Inf`。
+
+其余以 `comet_` 开头：`comet_requests_total{endpoint,status}`、`comet_stream_cuts_total{endpoint,reason}`（5.8）、`comet_upstream_attempts_total{result}`、`comet_token_refresh_total{result}`、`comet_feature_total{event}`（`/stats` 的 `features`）、`comet_retries_total`、`comet_inflight`、`comet_accounts`（缓存的客户端账号数）、`comet_body_budget_bytes`、`comet_stream_bytes_total`、`comet_tool_schema_cache_{hits,misses,evictions}_total`、`comet_tool_schema_cache_{entries,bytes}`（11.14）、`comet_gc_cpu_busy_ratio`、`comet_build_info{version}`、`comet_client_info{user_agent,version,source,api_version,api_source,auto_update}`（8.5 的客户端身份）。
+
+不输出的只有 `alloc_bytes_per_second`、`alloc_rate_seconds`（用 `rate()` 算）、`sample_age_seconds` 和顶层的 `goroutines`（`go_goroutines` 是采样里的那个）。`TestMetricsMatchStats` 逐个检查 `/stats` 的数在 `/metrics` 里同值，或者在不输出的名单里，所以给 `/stats` 加数字时要么导出，要么列进名单。`TestMetricsFormat` 用一个严格的解析器检查整个输出。
+
 不做直方图，延迟看访问日志。
 
 ### 7.4 访问日志
@@ -885,6 +904,13 @@ ts=2026-12-03T10:00:00Z id=4f1c... ep=chat model=gpt-x up_model=gpt-y acct=ab12c
 ## 8. 配置
 
 没有配置文件，也不需要任何 token 或 key 文件。配置只有环境变量和一个标志 `-listen`。systemd 下用 `EnvironmentFile` 即可。优先级：标志高于环境变量，环境变量高于默认值。下面的表列出决定架构的变量；日志文件（`COMET_LOG_FILE` 等）、各可选功能（上下文报错与预检、Word、图片、视频、SVG、`fileData` 下载、联网搜索）、失败请求抽样的细项和 `install.sh` 的变量，完整的列表和默认值见 `docs/configuration.zh-CN.md`。
+
+**写错的配置会报出来，但不拦启动**（`config.go`）。每个变量都经 `env`、`envBool`、`envInt`、`envDur`、`envSize` 这几个函数读：
+- 解析不了的值记一条告警并用默认值。开关认 `1/true/yes/on` 和 `0/false/no/off`（不分大小写），别的值不当作关，所以写错一个字母不会把默认开启的功能关掉。
+- `serve` 启动时，环境里每个 comet 不认识的 `COMET_*` 名字告警一次，有相近的已知名字（两处编辑以内）就一并提示；早先版本读过、现在不用的名字（`envRetired`）提示「不再使用」。告警不回显变量的值。
+- 已知的名字是这几个函数读过的名字（运行时记下，所以在 `loadConfig` 里新加的变量自动算已知），加上 `envOtherNames`：之后才读的，以及 `install.sh` 和脚本用的。`TestEnvNamesKnown` 扫描非测试源码里的 `"COMET_…"` 字符串，有不在两者之中的就失败。
+- 告警先留着，等日志就绪后由 `reportConfig` 写出：一条 `config warning` 事件（`var=`、`detail=`），`COMET_LOG=off` 时也写；设了 `COMET_LOG_FILE` 时另往 stderr 写一行，这样 journal 里也看得到。启动之后才读的变量（如 `COMET_UPDATE_CHECK`）的告警立即写出。
+- 告警从不让启动失败：配置里一个笔误不该把一次重启变成停机。`version`、`update`、`swap` 不读这些变量，不产生告警。
 
 ### 8.1 最小启动
 
@@ -924,7 +950,8 @@ COMET_LISTEN=0.0.0.0:8787 comet
 |---|---|---|
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限 |
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
-| `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限 |
+| `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限，所有账号合计（503） |
+| `COMET_ACCOUNT_CONCURRENCY` | `128` | 一个账号（一个客户端 token）在途请求的上限（429），`0` 关闭；不小于 `COMET_MAX_CONCURRENCY` 时不起作用；每个实例各数各的，见 6.5 |
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等上游响应头的上限（12.7） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限，按上游数据计 |
@@ -987,8 +1014,9 @@ comet/
     sdlisten_linux.go sdlisten_other.go  # systemd 传入 socket 的监听器（共享描述保持非阻塞；Linux 以外用 net.FileListener），见 9.9
     capture.go              # 失败请求抽样，见 12.8
     logfile.go              # COMET_LOG_FILE：按大小轮转的日志文件，SIGHUP 重新打开
-    config.go               # Config 结构，环境变量与标志解析
-    server.go               # 路由、并发与预算限制、错误输出
+    config.go               # Config 结构，环境变量与标志解析，配置告警（第 8 节）
+    server.go               # 路由、并发上限（enter、leave，见 6.5）、错误输出
+    clienterr.go            # 交给客户端的错误文本：固定措辞，不带地址和路径，见 2.5
     proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
     headers.go              # 上游请求头
     clientver.go            # Copilot CLI 版本自动跟随，见 8.5
@@ -1016,7 +1044,8 @@ comet/
     clients.go              # 客户端 token 到账号的缓存、admit、每账号目录加载、maintain，见第 4 节
     models.go               # 单个账号的模型目录与 /v1/models；相同的列表在账号间共用一份，见 4.2
     count.go                # count_tokens 本地估算
-    stats.go                # 计数器、/healthz、/stats、/metrics、访问日志
+    stats.go                # 计数器、/healthz、/stats、访问日志
+    metrics.go              # /metrics（Prometheus 文本格式），见 7.3
     runtimestats.go         # /stats 的 runtime 一节（runtime/metrics，采样保留 1 秒），见 7.2
     fds_linux.go fds_other.go  # 打开的文件描述符数，只在 Linux 上数
     bufpool.go              # 分级缓冲池、bodyBuf、预算
@@ -1036,6 +1065,10 @@ comet/
     gemini_large_test.go    # 长会话与大 schema 的请求翻译得与不受 11.13 的上限影响的参照逐字相同（参照记录的哈希）
     gemini_toolcache_test.go toolcache_bench_test.go  # 11.14：用不用缓存的译文逐字相同（含上限）、上界与淘汰、并发；BenchmarkGeminiTools
     runtimestats_test.go    # 7.2 的 runtime 一节：与 MemStats 一致、不停世界、采样保留；BenchmarkServeStats
+    metrics_test.go         # 7.3：严格的格式解析、与 /stats 逐项同值、不停世界、与 /stats 共用采样；BenchmarkServeMetrics
+    clienterr_test.go       # 2.5：连不上 Copilot 或 GitHub 时应答里没有地址，日志里有；GitHub 的状态码照给
+    config_env_test.go      # 第 8 节：坏值用默认值并告警、未知与停用的 COMET_ 名字、TestEnvNamesKnown
+    acctconc_test.go        # 6.5：每账号并发上限在各协议上的 429、名额归还、先于全局名额、淘汰不动在途账号、TestSemOnlyInEnter
     fds_linux_test.go       # 打开的描述符数与 /proc/self/fd 的项一致，描述符用完时也数得出
     sdlisten_linux_test.go  # TestSDListener：别的进程把共享描述切成阻塞时，监听器照常 accept 和关闭，见 9.9
     markers_test.go markers_bench_test.go  # 标记扫描与逐字保留的三个独立预筛（参照实现）的比对；BenchmarkScanRequestReal 等，见 6.7、6.8
@@ -1058,11 +1091,14 @@ comet/
   install.sh              # 安装与升级（systemd 单元、双实例、swap），见 9.9
   scripts/soak.sh
   scripts/qgo.sh                    # 共用开发机上排队运行 go 命令
+  scripts/changelog-section.sh      # 取出 CHANGELOG.md 里一个版本的小节，发布时作正文，见 9.6
+  staticcheck.conf                  # staticcheck 的设置，见 9.4
   scripts/client_identity.py        # 从 CLI 的 npm 包提取客户端身份，见 8.5
   scripts/test_client_identity.py   # 它的单元测试（合成的包，不联网）
   scripts/client-identity-smoke.sh  # 用一个身份对真实 Copilot 做冒烟测试
   .github/workflows/ci.yml
   .github/workflows/release.yml
+  .github/workflows/weekly.yml           # 每周：全部检查、govulncheck、模糊测试，见 9.4
   .github/workflows/client-identity.yml  # 每天发布客户端身份到 client-identity 分支
   README.md
   README.zh-CN.md
@@ -1114,13 +1150,15 @@ comet/
 
 时间相关的逻辑通过注入的 `now func() time.Time` 测试，不 `sleep`。
 
-### 9.4 CI（`.github/workflows/ci.yml`）
+### 9.4 CI（`.github/workflows/ci.yml`、`weekly.yml`）
 
-- 触发：push 与 pull request。
-- 步骤：`git grep` 检查仓库里（`_test.go` 除外）没有像 GitHub token 的字符串；`shellcheck`（`install.sh` 按 POSIX sh，以及 `scripts/*.sh`）；`python3 -m unittest`（`scripts/test_*.py`）；`gofmt -l` 无输出；`go vet ./...`；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x ./...`（只确认基准能跑）。
+- 触发：任何分支的 push、pull request，以及 `workflow_call`：发布（9.6）和每周的运行通过它跑同一批检查，检查的清单只在 `ci.yml` 里有一份。标签的 push 不直接触发它（由 `release.yml` 调用），所以一个 `v*` 标签不会被检查两遍。
+- 步骤：`git grep` 检查仓库里（`_test.go` 除外）没有像 GitHub token 的字符串；`shellcheck`（`install.sh` 按 POSIX sh，以及 `scripts/*.sh`）；`python3 -m unittest`（`scripts/test_*.py`）；`gofmt -l` 无输出；`go vet ./...`；`staticcheck`（`go run` 固定的版本，不进 `go.mod`；`staticcheck.conf` 关掉 ST1013，因为 comet 的状态码一律写数字）；`go test ./...`；`go test -race ./...`；`go test -run=^$ -bench=. -benchtime=1x ./...`（只确认基准能跑）。
 - 构建矩阵：`linux` 与 `darwin`，各 `amd64` 与 `arm64`，`CGO_ENABLED=0 go build -trimpath`。
 - 静态链接守卫：linux 构建后用 `file` 断言产物是 statically linked。
-- 只用 `actions/checkout` 与 `actions/setup-go`（Go 版本 `stable`）。
+- `govulncheck` 不在每次 push 时跑：标准库新公布一条漏洞会让所有分支同时变红。调用方传 `govulncheck: true` 时才跑，即发布和每周的运行。
+- `weekly.yml`（每周一，也可手动触发）：在 main 上跑上面全部检查加 `govulncheck`，所以新的漏洞公告或新的稳定版 Go 带来的问题不用等到有人 push 才发现；另外把每个 `Fuzz*` 目标各模糊测试 30 秒（每次 push 的 CI 只跑它们的种子语料）。失败的输入作为 `fuzz-crashers` 产物上传，加进 `testdata/fuzz/` 就成了种子。仓库 60 天没有活动时 GitHub 会停掉定时运行。
+- 所有工作流里的 action 都按提交 SHA 固定，版本号写在行尾注释里；Go 版本用 `stable`。检出时不保留凭据（`persist-credentials: false`），顶层权限只读。
 
 ### 9.5 客户端身份（`.github/workflows/client-identity.yml`）
 
@@ -1128,15 +1166,18 @@ comet/
 
 ### 9.6 发布（`.github/workflows/release.yml`）
 
-不用 goreleaser。打 `v*` 标签时触发，矩阵同上，每个目标执行：
+不用 goreleaser。打 `v*` 标签时触发，四个作业：
+
+- `notes`：`scripts/changelog-section.sh` 取出 `CHANGELOG.md` 里这个版本的小节（`## [X.Y.Z] - 日期` 到下一个 `## ` 或文末的链接定义之间），文末有这个版本的比较链接时附上一行 `**Full Changelog**`。没有这个小节或小节为空时几秒内失败，什么都不发布。
+- `checks`：与 `notes` 同时开始，对打标签的那个提交跑 `ci.yml` 的全部检查加 `govulncheck`（9.4）。
+- `build`：两者都通过后才开始。矩阵同 CI，每个目标执行下面的命令，连同 `README.md`、`LICENSE` 打成 `comet_<tag>_<os>_<arch>.tar.gz`，生成 `SHA256SUMS`；再检查 linux/amd64 的产物 `comet version` 报的就是这个标签（`comet update` 靠它判断装上的是不是要装的版本）。
+- `publish`：唯一有 `contents: write` 的作业，不编译任何代码，只把 `build` 的产物用 `gh release create --verify-tag --notes-file` 发布，正文就是 `notes` 取出的那一节。
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o comet ./cmd/comet
 ```
 
-连同 `README.md`、`LICENSE` 打成 `comet_<tag>_<os>_<arch>.tar.gz`，生成 `SHA256SUMS`，用 `gh release create --generate-notes` 上传。
-
-打标签之前，先在 `CHANGELOG.md` 和 `CHANGELOG.zh-CN.md` 里把 `[Unreleased]` 的内容移进这个版本的小节（带日期），并更新文末的比较链接。
+打标签之前，先在 `CHANGELOG.md` 和 `CHANGELOG.zh-CN.md` 里把 `[Unreleased]` 的内容移进这个版本的小节（带日期），并更新文末的比较链接。发布失败时修好原因，重新打标签。
 
 ### 9.7 Dockerfile
 

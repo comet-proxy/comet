@@ -1,7 +1,7 @@
 package main
 
 // Copilot chat completions response -> Gemini GenerateContentResponse
-// (DESIGN.md 13.8). Text deltas are copied as raw string literals.
+// (DESIGN.md 11.8). Text deltas are copied as raw string literals.
 
 import (
 	"bytes"

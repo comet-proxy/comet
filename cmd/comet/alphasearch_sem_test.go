@@ -8,7 +8,7 @@ import (
 )
 
 // POST /v1/alpha/search runs under COMET_MAX_CONCURRENCY and is counted like
-// the other POST endpoints (DESIGN.md 6.5, 14.3).
+// the other POST endpoints (DESIGN.md 6.5, 12.3).
 
 // With every slot taken the search is refused at once, before its body is
 // read or anything is searched: 503 with Retry-After: 1, in the endpoint's

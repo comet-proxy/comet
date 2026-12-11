@@ -2,7 +2,7 @@ package main
 
 // toolCache (gemini_toolcache.go): translating with the cache gives what
 // translating without it gives, byte for byte, the limits of DESIGN.md
-// 13.18 included; the cache stays within its bounds and drops the least
+// 11.13 included; the cache stays within its bounds and drops the least
 // recently used entries first. The cache and its counters are global and
 // these tests count hits or fill and empty it: none of them is parallel.
 
@@ -299,7 +299,7 @@ func TestToolCacheMatchesFresh(t *testing.T) {
 	}
 
 	// a graph that takes all of gemSchemaWork on a Gemini upstream (DESIGN.md
-	// 13.18), padded to be cached: refused, and not kept
+	// 11.13), padded to be cached: refused, and not kept
 	g := `{"type":"string"}`
 	for range 18 {
 		g = `{"items":` + g + `,"anyOf":[{},{}]}`
@@ -342,7 +342,7 @@ func TestToolCacheMatchesFresh(t *testing.T) {
 }
 
 // A hit is charged what the tools took of the request's schema budgets
-// (DESIGN.md 13.18): a responseSchema that only fits in what the tools left
+// (DESIGN.md 11.13): a responseSchema that only fits in what the tools left
 // is refused with the cache as without it, and tools that took more bytes
 // than this request may write are translated again and refused, though a
 // request with more room kept them.

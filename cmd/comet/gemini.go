@@ -1,6 +1,6 @@
 package main
 
-// Gemini API entry points (DESIGN.md 13.2, 13.4, 13.10, 13.12).
+// Gemini API entry points (DESIGN.md 11.2, 11.4, 11.10, 11.12).
 
 import (
 	"bytes"
@@ -185,7 +185,7 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *client
 		return
 	}
 
-	// the top level and the limits on what translating builds (DESIGN 13.18),
+	// the top level and the limits on what translating builds (DESIGN 11.13),
 	// before any work on the body
 	g, gerr := readGemini(bb.b)
 	if gerr != nil {

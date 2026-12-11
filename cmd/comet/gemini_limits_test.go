@@ -1,6 +1,6 @@
 package main
 
-// The limits of DESIGN.md 13.18: the counts readGemini makes before
+// The limits of DESIGN.md 11.13: the counts readGemini makes before
 // translating, the translator's memory and work at and past them, and the
 // changes that keep its loops linear.
 
@@ -712,7 +712,7 @@ func TestGeminiTranslateAllocAtLimits(t *testing.T) {
 }
 
 // A chat the SDKs' chat helpers kept chunk by chunk (one model content of
-// one text part per streamed chunk; DESIGN.md 13.18): 100,000 chunks are
+// one text part per streamed chunk; DESIGN.md 11.13): 100,000 chunks are
 // well within the limit, and translate as one message.
 func TestGeminiChatHistoryChunks(t *testing.T) {
 	const chunks = 100000
