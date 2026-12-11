@@ -874,8 +874,8 @@ func TestGeminiAuthModelsCount(t *testing.T) {
 	if st, out = get("/v1/models?key=gho_aaa", nil); st != 200 || !strings.HasPrefix(out, `{"models":`) {
 		t.Fatalf("/v1/models with key: %s", out)
 	}
-	if st, out = get("/v1/models", map[string]string{"Authorization": "Bearer gho_aaa"}); !strings.HasPrefix(out, `{"object":"list"`) {
-		t.Fatalf("/v1/models openai: %s", out)
+	if st, out = get("/v1/models", map[string]string{"Authorization": "Bearer gho_aaa"}); st != 200 || !strings.HasPrefix(out, `{"object":"list"`) {
+		t.Fatalf("/v1/models openai: %d %s", st, out)
 	}
 	if st, _ = get("/v1beta/models/gemini-x", map[string]string{"x-goog-api-key": "gho_aaa"}); st != 200 {
 		t.Fatal("single model")
