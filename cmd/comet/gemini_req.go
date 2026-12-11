@@ -1,6 +1,6 @@
 package main
 
-// Gemini generateContent request -> Copilot /chat/completions (DESIGN.md 13.5).
+// Gemini generateContent request -> Copilot /chat/completions (DESIGN.md 11.5).
 // Large values (text, base64 image data, signatures) are copied as raw JSON
 // string interiors and never decoded; only small structured parts are.
 
@@ -592,7 +592,7 @@ func (t *gtr) system(sp span) {
 
 // contents walks the conversation; returns the initiator.
 //
-// Single descent (DESIGN 13.5): each content element is read once, entering
+// Single descent (DESIGN 11.5): each content element is read once, entering
 // its parts, their functionCall / functionResponse / inlineData objects and
 // the response object, instead of skipping each value and reading it again
 // one level down. What is read is collected first (readContent) and only
@@ -987,7 +987,7 @@ func (t *gtr) fillPending() {
 	q.reset()
 }
 
-// pair finds the pending call a functionResponse answers (DESIGN 13.5.5):
+// pair finds the pending call a functionResponse answers (DESIGN 11.5.5):
 // the first one, in order, by id; else the first by name without a client
 // id (with an id given) or by name (without one); else the first one.
 func (t *gtr) pair(id, name string) (pendCall, bool) {

@@ -3,7 +3,7 @@ package main
 // A large request of the kind a long agent session sends (thousands of
 // parts, parallel calls answered out of order, a hundred tools with
 // OpenAPI-style schemas) must translate exactly as before the limits of
-// DESIGN.md 13.18 and the changes that came with them (parts read past the
+// DESIGN.md 11.13 and the changes that came with them (parts read past the
 // first 64 of a content, the indexed pending calls, the name suffixes, the
 // linear propertyOrdering and prefixItems rules). The hash below is of the
 // records of the translator before those changes.

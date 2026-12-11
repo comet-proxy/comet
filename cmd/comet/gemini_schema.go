@@ -1,6 +1,6 @@
 package main
 
-// Tool / response schema cleaning for the Gemini layer (DESIGN.md 13.7).
+// Tool / response schema cleaning for the Gemini layer (DESIGN.md 11.7).
 // Schemas are parsed into a small order-preserving tree, because Gemini
 // generates structured output in property order and encoding/json maps would
 // sort keys. Rules run over the whole tree until nothing changes.

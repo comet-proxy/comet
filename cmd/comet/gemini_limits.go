@@ -1,6 +1,6 @@
 package main
 
-// Limits on what the Gemini translator builds per request (DESIGN.md 13.18).
+// Limits on what the Gemini translator builds per request (DESIGN.md 11.13).
 //
 // The translator materialises something per element: a message per content
 // (unless it continues a model turn), per part what it becomes (a slice
@@ -20,7 +20,7 @@ const (
 	// functionCall, functionResponse, inlineData or fileData member (either
 	// spelling); the parts of a functionResponse weigh as parts, those of
 	// systemInstruction as a user turn's. A unit stands for at most about
-	// 45 bytes the translator holds (DESIGN.md 13.18 has the measurements):
+	// 45 bytes the translator holds (DESIGN.md 11.13 has the measurements):
 	// a text part of a model turn is a slice entry, of a user turn a content
 	// part; a message is a chat message; a call its record, its pending
 	// entry, its names and a placeholder result. So a long streamed answer
@@ -52,7 +52,7 @@ const (
 	// gemSchemaOutBase: writing the schemas may take the size of tools and
 	// generationConfig plus this many bytes per request. Cleaning a tree
 	// writes about its size (large tool sets 0.7 to 1.1 times; DESIGN.md
-	// 13.18), a graph each path: a multiple of the size would let a body of
+	// 11.13), a graph each path: a multiple of the size would let a body of
 	// schema write that multiple of the body limit, and a larger base would
 	// let a small body write more.
 	gemSchemaOutBase = 1 << 20
@@ -419,7 +419,7 @@ func heavyPartKey(k []byte) bool {
 // bracket counting does, except a bare token holding '"', '{' or '[': there
 // skipValue on the token stops at a delimiter while bracket counting starts
 // a string or a container, and from there the two may part (DESIGN.md
-// 13.5). A bare token is a run from a value position up to one of , } ]
+// 11.5). A bare token is a run from a value position up to one of , } ]
 // or whitespace, ':' included (only the colon right after a key is
 // structural); when such a run meets '"', '{' or '[', odd is set, the rest
 // is bracket counting only (skipContentsOdd) and the weight is not used

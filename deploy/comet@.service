@@ -3,9 +3,10 @@ Description=comet - GitHub Copilot reverse proxy (instance %i)
 Documentation=https://github.com/comet-proxy/comet
 Requires=comet.socket
 After=network-online.target comet.socket
-# Two instances, comet@a and comet@b, run at once on comet.socket: the kernel
-# spreads connections over both, so one that crashes or hangs (see WatchdogSec)
-# is restarted while the other serves. Upgrades start the other pair, comet@c
+# Two instances, comet@a and comet@b, run at once on comet.socket: either may
+# take a new connection (in practice one takes nearly all and the other stands
+# by), so one that crashes or hangs (see WatchdogSec) is restarted while the
+# other serves. Upgrades start the other pair, comet@c
 # and comet@d, on the new binary and let the old pair drain: `comet swap`, run
 # by `comet update` and install.sh. The socket needs Service=comet@a.service,
 # which install.sh sets in /etc/systemd/system/comet.socket.d/instances.conf.

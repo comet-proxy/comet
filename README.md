@@ -123,7 +123,7 @@ token's catalog does not list gets a 404 in the SDK's own shape (`model_not_foun
 Point Gemini clients at `http://host:8787`. The GitHub token goes in
 `x-goog-api-key`, in `?key=`, or in any of the usual headers. Requests are translated to Copilot's
 `/chat/completions`; streaming works in both SSE (`alt=sse`) and JSON-array form.
-DESIGN.md section 13 has the full mapping.
+DESIGN.md section 11 has the full mapping.
 
 - Any model that Copilot serves on chat works. Models served only on `/responses`
   (GPT-5 family) get a 400.
@@ -269,7 +269,7 @@ Maintainers: the `client-identity` workflow (`.github/workflows/client-identity.
 needs the repository secret `COPILOT_SMOKE_TOKEN`, a GitHub token with Copilot
 access, for its smoke test, and it writes the `client-identity` branch: do not
 protect that branch, and edit it only to roll an identity back. See DESIGN.md 8.5
-and 9.4.1.
+and 9.5.
 
 ## Acknowledgements
 
