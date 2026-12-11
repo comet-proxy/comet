@@ -49,6 +49,57 @@ type clientAcct struct {
 	reject  atomic.Bool  // GitHub refused the token (401, 403, 404) when it last gave a verdict; only an acceptance clears it
 	vouched atomic.Bool  // GitHub has answered 200 for the token: a credential came, or copilot_internal/user
 	userMu  sync.Mutex   // serveCopilotUser: one call at a time while the token is not verified
+
+	// active counts the token's requests that hold a concurrency slot, for
+	// their whole life (server.enter to server.leave), checked against
+	// COMET_ACCOUNT_CONCURRENCY; counted with the limit off too, as it keeps
+	// the account in the cache. account.inflight is narrower: it covers a
+	// request only while it waits for upstream or relays its answer (and a
+	// first-time check), not while its body is read and prepared.
+	active atomic.Int32
+	// dropped is set by dropLocked when it takes the account out of the
+	// cache (for a moment also when it then finds the account active and
+	// keeps it): hold does not count a request on a dropped account, so a
+	// token never has two counters (see hold).
+	dropped atomic.Bool
+}
+
+// hold counts a request in the token's active and returns the account it is
+// counted on, which the caller uses from then on, and the count with it.
+// Usually that is ca: one atomic add and one load. When eviction has dropped
+// ca since admit found it (or is deciding whether to), the request is not
+// counted there: hold waits for the eviction to end and counts it on the
+// account cached for the token now, so a token in the cache and an evicted
+// copy of it never both count requests. dropLocked's store of dropped and
+// load of active, and hold's add and load here, are sequentially consistent:
+// either eviction sees the request and keeps the account, or hold sees the
+// mark and moves.
+func (c *clientAccounts) hold(ca *clientAcct) (*clientAcct, int32) {
+	for {
+		n := ca.active.Add(1)
+		if !ca.dropped.Load() {
+			return ca, n
+		}
+		ca.active.Add(-1)
+		c.mu.Lock() // the eviction that set the mark has ended
+		c.mu.Unlock()
+		if cur := c.get(ca.a.gh); cur != nil {
+			ca = cur // the cached account, or a new one; ca itself if it was kept
+		}
+	}
+}
+
+// dropLocked takes k's account ca out of the cache unless a request is
+// counted on it (see hold); it reports whether it did. Called under mu.
+func (c *clientAccounts) dropLocked(k string, ca *clientAcct) bool {
+	ca.dropped.Store(true)
+	if ca.active.Load() != 0 {
+		ca.dropped.Store(false)
+		return false
+	}
+	c.m.Delete(k)
+	c.n.Add(-1)
+	return true
 }
 
 // clientAccounts caches one account per token, so the exchanged Copilot
@@ -69,6 +120,7 @@ type clientAccounts struct {
 
 type evictEnt struct {
 	k        string
+	ca       *clientAcct
 	verified bool // see clientAcct.verified
 	used     int64
 }
@@ -138,7 +190,7 @@ func (c *clientAccounts) get(token string) *clientAcct {
 // before, but from one group: the accounts not verified while any of them is
 // idle, the verified ones only when none is. So new tokens evict each other
 // and leave real users' accounts alone, even when fewer than n of them are
-// idle (some are being checked). Accounts in flight are never dropped. It
+// idle (some are being checked). Accounts in flight or active are never dropped. It
 // runs under mu, which only other misses wait for; lookups of cached tokens
 // go on meanwhile. Each account's inflight, state and lastUsed are read
 // once; ties in lastUsed at the cut are broken arbitrarily, as before.
@@ -146,8 +198,8 @@ func (c *clientAccounts) evictLocked(n int) {
 	all, unverified := c.buf[:0], 0
 	c.m.Range(func(k, v any) bool {
 		ca := v.(*clientAcct)
-		if a := ca.a; a.inflight.Load() == 0 {
-			e := evictEnt{k.(string), ca.verified(), a.lastUsed.Load()}
+		if a := ca.a; a.inflight.Load() == 0 && ca.active.Load() == 0 {
+			e := evictEnt{k.(string), ca, ca.verified(), a.lastUsed.Load()}
 			if !e.verified {
 				unverified++
 			}
@@ -164,10 +216,9 @@ func (c *clientAccounts) evictLocked(n int) {
 		es = es[:n]
 	}
 	for _, e := range es {
-		c.m.Delete(e.k)
-		c.n.Add(-1)
+		c.dropLocked(e.k, e.ca)
 	}
-	clear(all) // keep no tokens alive in the scratch
+	clear(all) // keep no tokens or accounts alive in the scratch
 	c.buf = all[:0]
 }
 
@@ -182,14 +233,14 @@ func (c *clientAccounts) list() []*clientAcct {
 	return out
 }
 
-// sweep drops accounts unused for clientIdle.
+// sweep drops accounts unused for clientIdle, unless in flight or active.
 func (c *clientAccounts) sweep(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.m.Range(func(k, v any) bool {
-		if a := v.(*clientAcct).a; a.inflight.Load() == 0 && now.UnixNano()-a.lastUsed.Load() > int64(clientIdle) {
-			c.m.Delete(k)
-			c.n.Add(-1)
+		ca := v.(*clientAcct)
+		if a := ca.a; a.inflight.Load() == 0 && now.UnixNano()-a.lastUsed.Load() > int64(clientIdle) {
+			c.dropLocked(k.(string), ca)
 		}
 		return true
 	})

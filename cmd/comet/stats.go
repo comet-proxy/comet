@@ -78,6 +78,7 @@ type stats struct {
 	searchCalls     atomic.Uint64
 	searchErrors    atomic.Uint64
 	alphaSearches   atomic.Uint64
+	acctRefused     atomic.Uint64 // requests over COMET_ACCOUNT_CONCURRENCY, answered 429 by comet
 	truncated       atomic.Uint64 // answers that stopped at the output limit
 	capturesSaved   atomic.Uint64
 	capturesDropped atomic.Uint64 // over the hourly sample or the write queue
@@ -168,6 +169,7 @@ func (s *server) featureStats() map[string]uint64 {
 		"search_calls":             st.searchCalls.Load(),
 		"search_errors":            st.searchErrors.Load(),
 		"alpha_searches":           st.alphaSearches.Load(),
+		"account_conc_refused":     st.acctRefused.Load(),
 		"truncated_outputs":        st.truncated.Load(),
 		"captures_saved":           st.capturesSaved.Load(),
 		"captures_dropped":         st.capturesDropped.Load(),
