@@ -79,9 +79,14 @@ func (s *server) serveCopilotUser(w http.ResponseWriter, r *http.Request) {
 	}
 	st, ct, body, err := s.askCopilotUser(r.Context(), ca, gh, held)
 	if err != nil {
-		msg := err.Error()
+		// the error may name comet's or a proxy's address: the log has it,
+		// the client gets its class
+		if r.Context().Err() == nil {
+			logEvent("copilot_internal/user failed", "acct", ca.a.id, "status", strconv.Itoa(st), "err", err.Error())
+		}
+		msg := "cannot build the request to GitHub"
 		if st == 502 {
-			msg = "GitHub: " + msg
+			msg = "GitHub: " + clientErrText(err)
 		}
 		s.writeError(w, epChat, st, "api_error", msg)
 		return
@@ -113,11 +118,11 @@ func (s *server) askCopilotUser(ctx context.Context, ca *clientAcct, gh string, 
 	setGitHubHeaders(req.Header, gh, s.cfg)
 	resp, err := s.gh.hc.Do(req)
 	if err != nil {
-		return 502, "", nil, err
+		return 502, "", nil, &reachError{"GitHub", err}
 	}
 	defer resp.Body.Close()
 	if body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err != nil {
-		return 502, "", nil, err
+		return 502, "", nil, &reachError{"GitHub", err}
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:

@@ -137,6 +137,10 @@ func TestPublicIPAndFetchGuard(t *testing.T) {
 	if !strings.Contains(up, "could not be downloaded") || strings.Contains(up, "SECRET") || strings.Contains(up, "secret") {
 		t.Fatalf("upstream: %s", up)
 	}
+	// the reason, not the dial error naming the address the host resolved to
+	if !strings.Contains(up, "could not be downloaded: address not allowed") || strings.Contains(up, "dial tcp") {
+		t.Fatalf("upstream: %s", up)
+	}
 	if strings.Contains(h.logs.String(), "SECRET") {
 		t.Fatal("signed query leaked into logs")
 	}

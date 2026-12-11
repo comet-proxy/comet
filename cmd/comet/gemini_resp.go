@@ -929,7 +929,8 @@ func (t *gemStream) flush(err error) []byte {
 	case err == errIdle:
 		t.fail(504, "upstream stream idle timeout")
 	case err != nil:
-		t.fail(502, "upstream stream failed: "+err.Error())
+		// the read error may name comet's own address: le.err keeps it
+		t.fail(502, "upstream stream failed: "+netWords(err, "Copilot"))
 	default:
 		t.finishStream(false)
 	}

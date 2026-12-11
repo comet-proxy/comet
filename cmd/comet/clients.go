@@ -295,7 +295,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 		s.logAccess(&le)
 	default: // as dispatch answers a credential that fails there
 		s.stats.tokenRefresh.add("error")
-		s.writeError(w, ep, 502, "api_error", "Copilot request failed: "+err.Error())
+		s.writeError(w, ep, 502, "api_error", "Copilot request failed: "+clientErrText(err)) // le.err has the detail
 		le.status, le.err, le.dur = 502, err.Error(), time.Since(start)
 		s.logAccess(&le)
 	}
