@@ -183,7 +183,7 @@ func (s *server) fetchParts(ctx, svgCtx context.Context, uri, declared string, m
 	if err == nil {
 		mu.Lock()
 		if *total+int64(len(data)) > fetchMaxTotal {
-			err = errors.New("per-request download limit reached")
+			err = publicMsg("per-request download limit reached")
 		} else {
 			*total += int64(len(data))
 		}
@@ -192,7 +192,7 @@ func (s *server) fetchParts(ctx, svgCtx context.Context, uri, declared string, m
 	if err != nil {
 		s.stats.urlsFailed.Add(1)
 		logEvent("fetch failed", "url", clip([]byte(redactURL(uri)), 200), "err", err.Error())
-		return noteParts("[file " + redactURL(uri) + " could not be downloaded: " + err.Error() + "]")
+		return noteParts("[file " + redactURL(uri) + " could not be downloaded: " + fetchErrText(err) + "]")
 	}
 	s.stats.urlsFetched.Add(1)
 	return s.downloadedParts(ctx, svgCtx, data, sniffMime(data, declared, ctype, uri), filepath.Base(redactURL(uri)))
@@ -332,10 +332,10 @@ var fetchClient = &http.Client{
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
-			return errors.New("too many redirects")
+			return publicMsg("too many redirects")
 		}
 		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-			return errors.New("redirect to a non-http URL")
+			return publicMsg("redirect to a non-http URL")
 		}
 		return nil
 	},
@@ -344,7 +344,7 @@ var fetchClient = &http.Client{
 func fetchURL(ctx context.Context, uri string, maxBytes int64, bud *budget) (*bodyBuf, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
-		return nil, "", errors.New("invalid URL") // the error would quote the URL, query included
+		return nil, "", publicMsg("invalid URL") // the error would quote the URL, query included
 	}
 	req.Header.Set("User-Agent", "comet/"+version)
 	resp, err := fetchClient.Do(req)
@@ -357,18 +357,33 @@ func fetchURL(ctx context.Context, uri string, maxBytes int64, bud *budget) (*bo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, "", publicMsg("HTTP " + strconv.Itoa(resp.StatusCode))
 	}
 	bb, err := readBody(ctx, resp.Body, resp.ContentLength, maxBytes, bud, 5*time.Second)
 	switch {
 	case errors.Is(err, errTooLarge):
-		return nil, "", fmt.Errorf("file larger than %d bytes", maxBytes)
+		return nil, "", publicMsg(fmt.Sprintf("file larger than %d bytes", maxBytes))
 	case errors.Is(err, errBudget):
-		return nil, "", errors.New("server busy")
+		return nil, "", publicMsg("server busy")
 	case err != nil:
 		return nil, "", err
 	}
 	return bb, resp.Header.Get("Content-Type"), nil
+}
+
+// fetchErrText is what the model (and so the client) is told about a failed
+// download: the reasons comet composed, or the class of a network error,
+// which would name comet's own address, the resolver's, or the private
+// address a refused host resolved to.
+func fetchErrText(err error) string {
+	if errors.Is(err, errBlockedAddr) {
+		return errBlockedAddr.Error()
+	}
+	var pe publicError
+	if errors.As(err, &pe) {
+		return pe.publicText()
+	}
+	return netWords(err, "the server")
 }
 
 // --- video contact sheets (ffmpeg) ---
@@ -390,7 +405,8 @@ func (s *server) videoParts(ctx context.Context, data []byte, mt string) []cpart
 	if err != nil {
 		s.stats.videoFailed.Add(1)
 		logEvent("video conversion failed", "mime", mt, "bytes", strconv.Itoa(len(data)), "err", err.Error())
-		return noteParts("[video (" + mt + ") could not be converted to frames: " + err.Error() + "]")
+		// the error may hold a temporary path or ffmpeg's output: the log has it
+		return noteParts("[video (" + mt + ") could not be converted to frames: " + publicTextOr(err, "conversion failed") + "]")
 	}
 	s.stats.videoConverted.Add(1)
 	return parts
@@ -398,10 +414,10 @@ func (s *server) videoParts(ctx context.Context, data []byte, mt string) []cpart
 
 func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpart, error) {
 	if len(data) > videoMaxInput {
-		return nil, fmt.Errorf("video larger than %d bytes", videoMaxInput)
+		return nil, publicMsg(fmt.Sprintf("video larger than %d bytes", videoMaxInput))
 	}
 	if looksLikeMediaScript(data) {
-		return nil, errors.New("not a video file")
+		return nil, publicMsg("not a video file")
 	}
 	select {
 	case videoSem <- struct{}{}:
@@ -437,7 +453,7 @@ func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpa
 			}
 		}
 	} else if errors.Is(err, exec.ErrNotFound) {
-		return nil, errors.New("ffprobe not found (COMET_FFPROBE)")
+		return nil, publicMsg("ffprobe not found (COMET_FFPROBE)")
 	}
 	sheets := s.cfg.VideoSheets
 	fps := 1.0
@@ -460,7 +476,7 @@ func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpa
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return nil, errors.New("ffmpeg not found (COMET_FFMPEG)")
+			return nil, publicMsg("ffmpeg not found (COMET_FFMPEG)")
 		}
 		src := ""
 		if pixFmt != "" {
@@ -470,12 +486,14 @@ func (s *server) videoSheets(ctx context.Context, data []byte, mt string) ([]cpa
 			}
 			src += ")"
 		}
-		return nil, fmt.Errorf("ffmpeg%s: %v: %s", src, err, clip(bytes.TrimSpace(stderr.Bytes()), 200))
+		// ffmpeg's output names the temporary file: the client gets the exit
+		// and the source format only
+		return nil, &withPublic{"ffmpeg failed" + src, fmt.Errorf("ffmpeg%s: %v: %s", src, err, clip(bytes.TrimSpace(stderr.Bytes()), 200))}
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "sheet*.jpg"))
 	sort.Strings(files)
 	if len(files) == 0 {
-		return nil, errors.New("no frames decoded")
+		return nil, publicMsg("no frames decoded")
 	}
 	every := 1 / fps
 	note := fmt.Sprintf("[video (%s", mt)

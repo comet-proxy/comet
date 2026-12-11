@@ -2,7 +2,9 @@
 
 [English](configuration.md) · [README](../README.zh-CN.md)
 
-所有配置都通过环境变量设置。命令行参数只有 `-listen`，覆盖 `COMET_LISTEN`。不需要配置 token 或 key：每个客户端自带 GitHub token（见 README 的“凭据”）。大小可以写 `KiB`、`MiB`、`GiB`（`K`、`M`、`G` 等价）；时长用 Go 写法，比如 `90s`、`15m`。启动日志会列出当前开启的可选功能。
+所有配置都通过环境变量设置。命令行参数只有 `-listen`，覆盖 `COMET_LISTEN`。不需要配置 token 或 key：每个客户端自带 GitHub token（见 README 的“凭据”）。大小可以写 `KiB`、`MiB`、`GiB`（`K`、`M`、`G` 等价）；时长用 Go 写法，比如 `90s`、`15m`；开关取 `1`/`true`/`yes`/`on` 或 `0`/`false`/`no`/`off`（不分大小写）。启动日志会列出当前开启的可选功能。
+
+无法解析的值不会被当成“关”：comet 输出一条 `config warning`，注明变量名，并使用默认值。`comet serve` 启动时还会对每个它不认识的 `COMET_*` 变量各警告一次，比如拼写错误（`COMET_KEEPALIVES`，会附上最接近的已知变量名）或旧版本才读取的变量。警告从不让 comet 停止运行；即使 `COMET_LOG=off` 也会输出：写入日志，设了 `COMET_LOG_FILE` 时还会同时写到 stderr，所以在 systemd 下无论哪种情况都能在 journal 里看到。未知变量的警告不会带出变量的值。
 
 ## 变量
 

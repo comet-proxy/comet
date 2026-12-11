@@ -144,7 +144,7 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 		if resp.StatusCode == 401 && !reauthed && a.reauth(s.gh) {
 			continue
 		}
-		return nil, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(bytes.TrimSpace(b), 200))
+		return nil, nil, &statusError{who: "Copilot", status: resp.StatusCode, body: clip(bytes.TrimSpace(b), 200)}
 	}
 }
 
@@ -168,7 +168,7 @@ func parseSearchResponse(b []byte) (*searchResult, error) {
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
+		return nil, &withPublic{"search result is not JSON", err}
 	}
 	res := &searchResult{Tokens: out.Usage.TotalTokens}
 	if res.Tokens == 0 {
@@ -192,7 +192,7 @@ func parseSearchResponse(b []byte) (*searchResult, error) {
 	}
 	res.Summary = strings.TrimSpace(text.String())
 	if res.Summary == "" {
-		return nil, errors.New("empty search result")
+		return nil, publicMsg("empty search result")
 	}
 	return res, nil
 }
@@ -413,7 +413,8 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request, ca *cl
 	res, err := s.webSearch(r.Context(), ca.a, prompt, size, sess)
 	if err != nil {
 		s.stats.searchErrors.Add(1)
-		fail(502, "web search failed: "+err.Error())
+		fail(502, "web search failed: "+clientErrText(err))
+		le.err = "web search failed: " + err.Error() // the detail, which may name addresses
 		return
 	}
 	out := map[string]any{"output": res.Summary}
@@ -600,7 +601,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		}
 		if ferr != nil {
 			le.err = ferr.Error()
-			f.fail(502, "follow-up request after web search failed: "+ferr.Error())
+			f.fail(502, "follow-up request after web search failed: "+clientErrText(ferr))
 			if clientStream {
 				_ = st.write(f.out, true)
 			} else {

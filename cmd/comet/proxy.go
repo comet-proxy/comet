@@ -288,7 +288,7 @@ retry:
 			return
 		}
 		le.status = 502
-		s.writeError(w, ri.ep, 502, "api_error", "Copilot request failed: "+err.Error())
+		s.writeError(w, ri.ep, 502, "api_error", "Copilot request failed: "+clientErrText(err)) // le.err has the detail
 		return
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -420,14 +420,14 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 	if timer != nil && !timer.Stop() && err == nil && timedOut.Load() {
 		// headers arrived exactly as the timer fired; treat as timeout
 		resp.Body.Close()
-		err = errors.New("upstream header timeout")
+		err = errHeaderTimeout
 	}
 	// No replay after this point: readers the transport dropped go now.
 	sent.done(err == nil)
 	if err != nil {
 		cancel()
 		if ctx.Err() == nil && timedOut.Load() {
-			err = errors.New("upstream header timeout")
+			err = errHeaderTimeout
 		}
 		return nil, nil, err
 	}

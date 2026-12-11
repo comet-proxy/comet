@@ -110,21 +110,22 @@ func (c *githubClient) get(ctx context.Context, path, gh string, out any) error 
 	setGitHubHeaders(req.Header, gh, c.cfg)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return err
+		return &reachError{"GitHub", err}
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, clip(bytes.TrimSpace(body), 200))
+		// what GitHub said about the client's own token: the client may see it
+		err := &statusError{who: "GitHub", path: path, status: resp.StatusCode, body: clip(bytes.TrimSpace(body), 200)}
 		switch resp.StatusCode {
 		case 401, 403, 404:
-			return fmt.Errorf("%w: %v", errCredRejected, err)
+			return fmt.Errorf("%w: %w", errCredRejected, err)
 		}
 		return err
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		// the body may hold a credential (the token endpoint): never echo it
-		return fmt.Errorf("%s: unexpected response (%d bytes): %v", path, len(body), err)
+		return publicMsg(fmt.Sprintf("%s: unexpected response from GitHub (%d bytes): %v", path, len(body), err))
 	}
 	return nil
 }
@@ -150,7 +151,7 @@ func (c *githubClient) exchangeToken(ctx context.Context, gh string) (tokenResp,
 	var tr tokenResp
 	err := c.get(ctx, "/copilot_internal/v2/token", gh, &tr)
 	if err == nil && tr.Token == "" {
-		err = errors.New("token exchange: empty token")
+		err = publicMsg("token exchange: empty token")
 	}
 	return tr, err
 }
