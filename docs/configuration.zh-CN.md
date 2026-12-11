@@ -116,3 +116,34 @@ UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 c
 - 用量是各轮之和，搜索模型消耗的 token 计入 `promptTokenCount`。
 - Codex 的 `POST /v1/alpha/search` 也用同样的方式搜索。
 - 如果客户端自己声明了名为 `web_search` 的函数，comet 注入的那个改名为 `comet_web_search`。
+
+## 监控
+
+`GET /stats`（JSON）和 `GET /metrics`（Prometheus 文本格式 0.0.4）都不需要 token，也不含任何账号的数据。两者给的是同一批数：运行时的数取自同一份采样，采样不停世界，保留 1 秒，所以频繁轮询哪个都很便宜，两边也对得上。含义与 Prometheus 标准 Go 和 process 采集器的某个指标完全相同的，用那个指标的名字，现成的仪表盘可以直接用；其余的以 `comet_` 开头。“没有上限”（`/stats` 里的 `-1`）在 `/metrics` 里是 `+Inf`。没有延迟直方图：访问日志里有 `ttfb_ms` 和 `dur_ms`。
+
+| 指标 | 类型 | `/stats` | 含义 |
+|---|---|---|---|
+| `comet_requests_total{endpoint,status}` | counter | `requests` | 已回复的请求 |
+| `comet_upstream_attempts_total{result}` | counter | `attempts` | 发往上游的请求 |
+| `comet_retries_total` | counter | `retries` | 同一账号上第一次之后的重试 |
+| `comet_token_refresh_total{result}` | counter | `token_refresh` | Copilot token 的换取 |
+| `comet_stream_cuts_total{endpoint,reason}` | counter | `stream_cuts` | 没有以最后一个事件结束的流 |
+| `comet_stream_bytes_total` | counter | `stream_bytes` | 转发的流式字节数 |
+| `comet_feature_total{event}` | counter | `features` | 可选功能的计数 |
+| `comet_inflight`、`comet_accounts`、`comet_body_budget_bytes` | gauge | `inflight`、`accounts`、`body_budget_use` | 在途请求；缓存的客户端账号数；占用的请求体字节 |
+| `comet_tool_schema_cache_{hits,misses,evictions}_total` | counter | `tool_schema_cache` | Gemini 工具 schema 缓存 |
+| `comet_tool_schema_cache_entries`、`comet_tool_schema_cache_bytes` | gauge | `tool_schema_cache` | 缓存的大小 |
+| `comet_build_info{version}` | gauge（1） | `version` | |
+| `comet_client_info{user_agent,version,source,api_version,api_source,auto_update}` | gauge（1） | `client` | 正在用的 Copilot CLI 身份 |
+| `go_info{version}` | gauge（1） | `runtime.go_version` | |
+| `go_goroutines`、`go_sched_gomaxprocs_threads` | gauge | `runtime.goroutines`、`gomaxprocs` | |
+| `go_gc_gogc_percent`、`go_gc_gomemlimit_bytes` | gauge | `gogc_percent`、`gomemlimit_bytes` | `+Inf`：GC 关闭、没有限制 |
+| `go_memstats_heap_alloc_bytes`、`_heap_inuse_bytes`、`_heap_objects`、`_next_gc_bytes`、`_sys_bytes` | gauge | `heap_objects_bytes`（`heap_alloc`）、`heap_inuse_bytes`、`heap_objects`、`heap_goal_bytes`、`memory_total_bytes`（`sys`） | |
+| `go_memstats_alloc_bytes_total`、`go_memstats_mallocs_total` | counter | `alloc_bytes_total`、`alloc_objects_total` | |
+| `go_gc_heap_live_bytes` | gauge | `heap_live_bytes` | |
+| `go_gc_duration_seconds` | summary | `gc_pause_seconds`、`gc_cycles` | 启动以来单次 GC 暂停的 0.5、0.9、0.99、1 分位；`_count` 是 GC 轮数，`_sum` 是暂停的总时长，由运行时的直方图估算 |
+| `go_memstats_gc_cpu_fraction`、`comet_gc_cpu_busy_ratio` | gauge | `gc_cpu_fraction`、`gc_cpu_fraction_busy` | GC 占可用 CPU 时间的比例；占实际用掉的 CPU 时间的比例 |
+| `process_start_time_seconds` | gauge | `uptime_seconds` | |
+| `process_open_fds`、`process_max_fds` | gauge | `open_fds`、`fd_limit` | 只在 Linux 上有；数不出打开的描述符时不输出 `process_open_fds` |
+
+`/metrics` 里没有的：`alloc_bytes_per_second` 和 `alloc_rate_seconds`（用 `rate(go_memstats_alloc_bytes_total[…])`）、`sample_age_seconds`，以及顶层的 `goroutines`（轮询时现读；`go_goroutines` 是采样里的那个）。

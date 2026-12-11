@@ -69,7 +69,7 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
   - 新 token 的第一个请求会等凭据和模型目录；之后都缓存在内存里，一小时不用就丢弃。在 systemd 下，各实例还通过 `/run/comet`（tmpfs，`COMET_SHARED_DIR`）共享这些缓存：文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密，没有 token 本身就打不开。token 被直接当 Bearer 用时，文件里也存着它，同样用由它派生的密钥加密；除此之外它不写入任何地方，也不进日志。
   - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。只在同一账号上重试三种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400。
   - 能连上 comet 的人都能用自己的 token 使用它，开了 `COMET_FETCH_URLS` 之类的功能还能让 comet 代为下载链接。只对信任的客户端开放，或者在前面放一个做鉴权的代理。
-- **可观测**：`/healthz` 不需要 token，退出过程中返回 503；`/stats` 和 `/metrics` 不需要 token，也不含账号信息。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
+- **可观测**：`/healthz` 不需要 token，退出过程中返回 503；`/stats`（JSON）和 `/metrics`（Prometheus）不需要 token，也不含账号信息，给的是同一批数（运行时、GC、打开的描述符、各项计数），指标列表见[监控](docs/configuration.zh-CN.md#监控)。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
 - **部署**：
   - `install.sh` 从 GitHub Release 下载对应平台的二进制并校验 SHA256；加 `--systemd` 还会装好并启动 systemd 单元，默认是两个实例。
   - `deploy/` 下提供 socket 激活单元和 Dockerfile。单实例重启时不拒绝连接，但新请求要等旧进程把流跑完（最长 `COMET_DRAIN_TIMEOUT`）；不想等就用下面的双实例。

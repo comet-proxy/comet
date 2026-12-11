@@ -1,12 +1,12 @@
 package main
 
-// The runtime section of /stats (DESIGN.md 7.2): goroutines, heap, GC and
-// the settings in effect, from runtime/metrics, which reads them without
-// stopping the world (runtime.ReadMemStats stops it, for every poll). A
-// sample is kept for runtimeSampleEvery: pollers that come sooner get it
-// again, so frequent polling costs a lock and a copy, and counting the open
-// file descriptors (a directory read, linear in their number) runs at most
-// once a runtimeSampleEvery.
+// The runtime section of /stats (DESIGN.md 7.2), also in /metrics (7.3):
+// goroutines, heap, GC and the settings in effect, from runtime/metrics,
+// which reads them without stopping the world (runtime.ReadMemStats stops
+// it, for every poll). A sample is kept for runtimeSampleEvery: pollers of
+// either that come sooner get it again, so frequent polling costs a lock
+// and a copy, and counting the open file descriptors (a directory read,
+// linear in their number) runs at most once a runtimeSampleEvery.
 
 import (
 	"math"
@@ -92,6 +92,8 @@ type runtimeStats struct {
 	FDLimit int64 `json:"fd_limit,omitempty"` // Linux: RLIMIT_NOFILE, soft; -1: none (exactJSON)
 
 	SampleAgeSeconds float64 `json:"sample_age_seconds"`
+
+	gcPauseSum float64 // the pauses' total, estimated (/metrics: go_gc_duration_seconds_sum)
 }
 
 // exactJSON is n, or -1 when it is 2^53 or more: a JSON number past 2^53
@@ -181,6 +183,7 @@ func runtimeSnapshot(now time.Time) runtimeStats {
 	}
 	if v := r.samples[rmGCPauses].Value; v.Kind() == metrics.KindFloat64Histogram {
 		s.GCPauseSeconds = pauseQuantiles(v.Float64Histogram())
+		s.gcPauseSum = pauseSum(v.Float64Histogram())
 	}
 	// the CPU classes are brought up to date at the end of each cycle
 	if total := f(rmCPUTotal); total > 0 {
@@ -230,4 +233,27 @@ func pauseQuantiles(h *metrics.Float64Histogram) gcPauseQts {
 		}
 	}
 	return qs
+}
+
+// pauseSum estimates the total of the pauses in h: each bucket's count at
+// its midpoint (the lower bound for an unbounded one). The runtime's
+// buckets are 4 to a power of two, so each pause counts within an eighth of
+// what it took, and the errors of many partly cancel.
+func pauseSum(h *metrics.Float64Histogram) float64 {
+	var sum float64
+	for i, c := range h.Counts {
+		if c == 0 {
+			continue
+		}
+		lo, hi := h.Buckets[i], h.Buckets[i+1]
+		switch {
+		case math.IsInf(hi, 1):
+			sum += float64(c) * lo
+		case math.IsInf(lo, -1):
+			sum += float64(c) * hi
+		default:
+			sum += float64(c) * (lo + hi) / 2
+		}
+	}
+	return sum
 }
