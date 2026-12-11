@@ -279,6 +279,11 @@ func logEvent(msg string, kv ...string) {
 	if logMode.Load() == "off" {
 		return
 	}
+	writeEvent(msg, kv...)
+}
+
+// writeEvent writes an event line whatever COMET_LOG says.
+func writeEvent(msg string, kv ...string) {
 	bp := logBufs.Get().(*[]byte)
 	b := (*bp)[:0]
 	b = append(b, "ts="...)

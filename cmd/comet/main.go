@@ -78,13 +78,19 @@ func listen(addr string) (net.Listener, bool, error) {
 func runServe(args []string) error {
 	cfg, err := loadConfig(args)
 	if err != nil {
+		if cfg != nil {
+			reportConfig(cfg, os.Environ())
+		}
 		return err
 	}
 	logMode.Store(cfg.Log)
 	lf, err := setupLogFile(cfg)
 	if err != nil {
+		reportConfig(cfg, os.Environ()) // to stderr: the file did not open
 		return fmt.Errorf("COMET_LOG_FILE: %w", err)
 	}
+	// the warnings go where the log goes, so after setupLogFile
+	reportConfig(cfg, os.Environ())
 	if lf != nil {
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)

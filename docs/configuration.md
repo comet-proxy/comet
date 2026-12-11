@@ -5,8 +5,18 @@
 Everything is set with environment variables. The only flag is `-listen`, which
 overrides `COMET_LISTEN`. There are no tokens or keys to configure: each client
 sends its own GitHub token (see the README's "Tokens" section). Sizes accept `KiB`/`MiB`/`GiB` (`K`/`M`/`G` mean the same);
-durations use Go syntax (`90s`, `15m`). At startup comet logs the optional
+durations use Go syntax (`90s`, `15m`); switches take `1`/`true`/`yes`/`on` or
+`0`/`false`/`no`/`off` (any case). At startup comet logs the optional
 features that are on.
+
+A value comet cannot parse is not taken as "off": comet logs a `config warning`
+naming the variable and uses the default. At startup `comet serve` also warns
+once for each `COMET_*` variable it does not know, such as a typo
+(`COMET_KEEPALIVES`, with the closest known name) or a variable an older release
+read. Warnings never stop comet, and are logged even with `COMET_LOG=off`: in the
+log, and with `COMET_LOG_FILE` also on stderr, so they reach the journal under
+systemd either way. Variable values are never repeated in an unknown-variable
+warning.
 
 ## Variables
 
