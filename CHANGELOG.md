@@ -7,6 +7,8 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
 No configuration changes are needed. One client token can now have at most 128 requests in progress at once (`COMET_ACCOUNT_CONCURRENCY`; `0` restores the old behaviour), and settings comet cannot parse are now reported instead of being taken as "off" (see Changed).
 
 ### Added
@@ -481,7 +483,8 @@ First release: a GitHub Copilot reverse proxy in one static binary.
 - `install.sh`: downloads a release for linux/darwin amd64/arm64, verifies
   `SHA256SUMS`, and with `--systemd` sets up the units.
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/comet-proxy/comet/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/comet-proxy/comet/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/comet-proxy/comet/compare/v0.7.8...v0.7.9

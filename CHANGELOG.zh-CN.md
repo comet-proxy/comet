@@ -7,6 +7,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
 不需要改配置。一个客户端 token 现在最多同时有 128 个请求在途（`COMET_ACCOUNT_CONCURRENCY`，设为 `0` 恢复原来的行为）；comet 解析不了的配置值现在会报出来，不再被当作"关"（见"变更"）。
 
 ### 新增
@@ -403,7 +405,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 - `install.sh`：下载 linux/darwin amd64/arm64 的发布包，校验 `SHA256SUMS`，加 `--systemd`
   时装好单元。
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/comet-proxy/comet/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/comet-proxy/comet/compare/v0.7.9...v0.8.0
 [0.7.9]: https://github.com/comet-proxy/comet/compare/v0.7.8...v0.7.9
