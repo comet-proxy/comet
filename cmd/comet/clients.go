@@ -81,7 +81,9 @@ func (c *clientAccounts) hold(ca *clientAcct) (*clientAcct, int32) {
 			return ca, n
 		}
 		ca.active.Add(-1)
-		c.mu.Lock() // the eviction that set the mark has ended
+		// wait for the eviction that set the mark: it runs under mu
+		c.mu.Lock()
+		//lint:ignore SA2001 taken only to wait for the holder
 		c.mu.Unlock()
 		if cur := c.get(ca.a.gh); cur != nil {
 			ca = cur // the cached account, or a new one; ca itself if it was kept

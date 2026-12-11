@@ -436,7 +436,7 @@ func checkMetricsMatchStats(t *testing.T, h *harness, doc map[string]any, got pr
 			continue // below
 		case same[path] != "":
 			series = same[path]
-		case fam != nil && len(fam) == 3:
+		case len(fam) == 3:
 			a, b, _ := strings.Cut(key, " ")
 			series = promKey(fam[0], fam[1], a, fam[2], b)
 		case fam != nil:
