@@ -929,13 +929,6 @@ func shrinkCachedIn(slot *imgSlot, b64 string, side int, onlySmaller bool) (v st
 	return v, v != "", false
 }
 
-// shrinkImage: long side at most side, JPEG, transparency on white; through
-// djpeg / cjpeg when available (imgtool.go).
-func shrinkImage(b64 string, side int, onlySmaller bool) (string, bool) {
-	v, ok, _ := shrinkImageWith(imgToolsCur.Load(), b64, side, onlySmaller)
-	return v, ok
-}
-
 // boxResize averages source pixels per target pixel (downscaling only).
 func boxResize(src *image.RGBA, nw, nh int) *image.RGBA {
 	w, h := src.Bounds().Dx(), src.Bounds().Dy()

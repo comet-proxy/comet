@@ -32,12 +32,9 @@ func checkSkipString(t testing.TB, b []byte) bool {
 
 func TestSkipStringEdgeCases(t *testing.T) {
 	t.Parallel()
-	var cases []string
-	for _, s := range []string{
+	cases := []string{
 		``, `"`, `""`, `"a"`, `"\"`, `"\""`, `"\\"`, `"\\\"`, `"\\\""`, `"\\\\"`, `"a\`, `"a\\`, `"\`, `"abc`,
 		`"\"\"\""`, `"\\\\\\\"x"`, `x"`, `"a"b"`, `"""`, `"\\"\"`,
-	} {
-		cases = append(cases, s)
 	}
 	// a closing quote, an escaped one, or none, at every distance from the
 	// opening quote and from the end of the buffer, with backslash runs of

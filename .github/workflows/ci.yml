@@ -1,15 +1,27 @@
 name: ci
+# Also the gate of release.yml (on a tag) and of weekly.yml, through
+# workflow_call: the list of checks lives here only. Tag pushes do not start
+# this workflow directly (release.yml calls it), so they are not checked twice.
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
+    inputs:
+      govulncheck:
+        description: also run govulncheck (not on every push, see the job)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
       - name: no secrets
@@ -22,6 +34,10 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
+      # pinned; settings in staticcheck.conf. A new Go release may need a newer
+      # staticcheck: bump the version here when it fails on that.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
       - run: go test ./...
       - run: go test -race ./...
       - run: go test -run='^$' -bench=. -benchtime=1x ./...
@@ -32,8 +48,10 @@ jobs:
         goos: [linux, darwin]
         goarch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
       - run: CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags "-s -w" -o comet ./cmd/comet
@@ -42,3 +60,17 @@ jobs:
         run: |
           file comet
           file comet | grep -q 'statically linked' || { echo "comet must build as a static binary"; exit 1; }
+  # Known vulnerabilities in the code paths comet uses, standard library
+  # included. Only when a caller asks (release.yml, weekly.yml): on every push,
+  # a newly published Go advisory would turn every branch red at once.
+  govulncheck:
+    if: inputs.govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

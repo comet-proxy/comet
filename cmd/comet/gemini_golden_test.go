@@ -441,7 +441,7 @@ func TestGeminiGolden(t *testing.T) {
 				continue // mutants: two option sets are enough
 			}
 			rec := gemGoldenRun(c, set)
-			if rec != gemGoldenRun(c, set) || rec != gemGoldenRun(c, set) {
+			if again, third := gemGoldenRun(c, set), gemGoldenRun(c, set); rec != again || rec != third {
 				// map iteration order leaks into the output (tools with
 				// several keys in one object): not comparable
 				rec = c.name + "\t" + set.name + "\tnondeterministic"
