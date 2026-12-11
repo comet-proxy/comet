@@ -7,6 +7,50 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+不需要改配置。一个客户端 token 现在最多同时有 128 个请求在途（`COMET_ACCOUNT_CONCURRENCY`，设为 `0` 恢复原来的行为）；comet 解析不了的配置值现在会报出来，不再被当作"关"（见"变更"）。
+
+### 新增
+
+- `/metrics` 与 `/stats` 的内容一致：运行时一节（goroutine、堆、分配、GC 暂停与 CPU
+  占比、GOMAXPROCS、GOMEMLIMIT、GOGC、打开的文件描述符及其上限）、重试次数、Gemini
+  工具 schema 缓存、版本（`comet_build_info`）和正在使用的 Copilot CLI 身份
+  （`comet_client_info`）。含义与 Prometheus 标准 Go、process 采集器相同的数字沿用标准名
+  （`go_goroutines`、`go_memstats_*`、`go_gc_duration_seconds`、`process_open_fds` 等），
+  现成的面板可以直接用；"没有上限"是 `+Inf`。抓取不停世界。指标清单见
+  docs/configuration.zh-CN.md。
+
+### 变更
+
+- 一个账号（一个客户端 token）最多同时有 `COMET_ACCOUNT_CONCURRENCY`（默认 128）个请求
+  在途，一个客户端不再能占满 `COMET_MAX_CONCURRENCY` 的全部名额、让其他人都拿到 503。
+  超出的请求得到 429 和 `Retry-After: 1`，形状是各协议表示限流的那一种（OpenAI
+  `rate_limit_exceeded`、Anthropic `rate_limit_error`、Gemini `RESOURCE_EXHAUSTED`），
+  不占全局名额。被拒的请求计入 `account_conc_refused`，访问日志里是 `tries=0
+  err="account concurrency limit"`。设为 `0` 关闭；每个实例各数各的。请求体预算仍由所有
+  账号共用。
+- 开关设成 comet 不认识的值（`COMET_IMAGE_SHRINK=ture`）不再把功能关掉：和写错的数字、
+  时长、大小一样，记一条 `config warning` 并用默认值。开关认 `1`/`true`/`yes`/`on` 和
+  `0`/`false`/`no`/`off`，不分大小写。
+- 启动时，comet 不认识的每个 `COMET_*` 变量告警一次：笔误（`COMET_KEEPALIVES`，并提示
+  最接近的已知名字），或 0.7.0 之前的版本才读的变量。告警不会让 comet 停下；
+  `COMET_LOG=off` 时也会记，设了 `COMET_LOG_FILE` 时同时写到 stderr，所以 journal 里
+  看得到。
+- `/metrics` 的每个指标族都有 `# HELP` 行，序列的顺序固定，标签值按文本格式转义。已有的
+  指标名和标签不变。
+- GitHub release 的正文取自 `CHANGELOG.md` 里该版本的小节；打标签的提交通过全部检查之后
+  才发布。
+
+### 修复
+
+- comet 连不上 Copilot 或 GitHub 时，发给客户端的错误里可能带有本机的 IP 和端口、上游
+  的地址或 `HTTPS_PROXY` 的地址。现在客户端拿到的是固定的措辞，比如 "could not connect
+  to Copilot"、"timed out waiting for Copilot's response headers"、"GitHub answered
+  HTTP 503 to /copilot_internal/user: ..."；完整的错误仍在访问日志里。
+  `GET /copilot_internal/user`（它的失败现在也记日志）、联网搜索、Gemini 流，以及
+  `fileData` URL 或视频用不了时留下的提示同样处理。
+- 有请求在途的账号可能在请求读入或处理请求体时被移出账号缓存（超过 1024 个 token，或
+  空闲清扫），这个 token 的下一个请求于是用上了第二个账号。
+
 ## [0.8.1] - 2026-12-10
 
 不需要改配置。从源码安装改用 `cmd/comet` 路径（见"变更"）；发布的二进制和 `install.sh` 不受影响。

@@ -7,6 +7,60 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+No configuration changes are needed. One client token can now have at most 128 requests in progress at once (`COMET_ACCOUNT_CONCURRENCY`; `0` restores the old behaviour), and settings comet cannot parse are now reported instead of being taken as "off" (see Changed).
+
+### Added
+
+- `/metrics` shows what `/stats` shows: the runtime section (goroutines, heap,
+  allocations, GC pauses and CPU fraction, GOMAXPROCS, GOMEMLIMIT and GOGC, open
+  file descriptors and their limit), retries, the Gemini tool schema cache, the
+  version (`comet_build_info`) and the Copilot CLI identity in use
+  (`comet_client_info`). Figures that mean what the standard Prometheus Go and
+  process collectors export have their names (`go_goroutines`, `go_memstats_*`,
+  `go_gc_duration_seconds`, `process_open_fds`, ...), so their dashboards work;
+  "no limit" is `+Inf`. A scrape does not stop the world. The metric list is in
+  docs/configuration.md.
+
+### Changed
+
+- One account (one client token) can have at most `COMET_ACCOUNT_CONCURRENCY`
+  (default 128) requests in progress at once, so one client can no longer take
+  every slot of `COMET_MAX_CONCURRENCY` and leave everyone else with 503. The
+  next request gets 429 with `Retry-After: 1` in the protocol's rate-limit shape
+  (OpenAI `rate_limit_exceeded`, Anthropic `rate_limit_error`, Gemini
+  `RESOURCE_EXHAUSTED`) and takes no global slot. Refusals are counted as
+  `account_conc_refused` and logged with `tries=0 err="account concurrency
+  limit"`. `0` turns it off; each instance counts on its own. The request body
+  budget is still shared by all accounts.
+- A switch set to a value comet does not recognise (`COMET_IMAGE_SHRINK=ture`)
+  no longer turns the feature off: like a bad number, duration or size, it is
+  logged as a `config warning` and the default is used. Switches take
+  `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`, in any case.
+- At startup comet warns once for each `COMET_*` variable it does not know: a
+  typo (`COMET_KEEPALIVES`, with the closest known name) or one that releases
+  before 0.7.0 read. Warnings never stop comet; they are logged even with
+  `COMET_LOG=off`, and with `COMET_LOG_FILE` they also go to stderr, so they
+  reach the journal.
+- `/metrics` has a `# HELP` line for every family, its series in a stable order,
+  and label values escaped as the text format has it. Existing metric names and
+  labels are unchanged.
+- GitHub release notes are the version's section of `CHANGELOG.md`, and a
+  release is published only after the full checks pass on the tagged commit.
+
+### Fixed
+
+- When comet could not reach Copilot or GitHub, the error it sent the client
+  could contain the host's own IP and port, the upstream's address or the
+  `HTTPS_PROXY` address. Clients now get fixed wording such as "could not connect
+  to Copilot", "timed out waiting for Copilot's response headers" or "GitHub
+  answered HTTP 503 to /copilot_internal/user: ..."; the access log still has the
+  full error. The same goes for `GET /copilot_internal/user` (whose failures are
+  now logged), web search, Gemini streams, and the note left for a `fileData` URL
+  or a video that could not be used.
+- An account with a request in progress could be dropped from the account cache
+  (past 1024 tokens, or by the idle sweep) while the request read or prepared its
+  body; the token's next request then used a second account.
+
 ## [0.8.1] - 2026-12-10
 
 No configuration changes are needed. Installing from source now uses the `cmd/comet` path (see Changed); release binaries and `install.sh` are unaffected.
