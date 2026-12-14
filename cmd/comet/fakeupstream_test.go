@@ -232,6 +232,7 @@ func newHarnessOn(t *testing.T, f *fake, tokens []string, mod func(*Config)) *ha
 	cfg.APIBase = f.srv.URL
 	cfg.GitHubAPI = f.srv.URL
 	cfg.Keepalive = 0
+	cfg.UpstreamConns = 1 // tests reach into the one transport; upconns_test.go uses more
 	if mod != nil {
 		mod(cfg)
 	}

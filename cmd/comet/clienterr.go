@@ -122,7 +122,7 @@ func netWords(err error, who string) string {
 	case isTLSError(err):
 		return "TLS handshake with " + who + " failed"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET),
-		errors.Is(err, syscall.EPIPE), errors.As(err, &op):
+		errors.Is(err, syscall.EPIPE), errors.As(err, &op), connBroke(err):
 		return "connection to " + who + " broke"
 	}
 	return "request to " + who + " failed"

@@ -57,9 +57,10 @@ func newH2Harness(t *testing.T, mod func(*Config), o h2Opts) *harness {
 	h := newHarnessOn(t, f, []string{"gho_aaa"}, mod)
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
-	tr := h.s.upstream.Transport.(*http.Transport)
-	tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-	t.Cleanup(tr.CloseIdleConnections)
+	for _, tr := range upstreamTransports(h.s) {
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+		t.Cleanup(tr.CloseIdleConnections)
+	}
 	return h
 }
 

@@ -164,12 +164,12 @@ itself; it is written nowhere else, and never logged.
 Each request goes to its own token's account only, so there is no failover.
 Copilot's errors (402 quota, 429 with `Retry-After`, 5xx) go back to the client.
 comet's own limits answer too: 503 when the server is full
-(`COMET_MAX_CONCURRENCY`, `COMET_BODY_BUDGET`), and 429 with `Retry-After: 1`
-when one token already has `COMET_ACCOUNT_CONCURRENCY` (128) requests in
-progress; the access log tells that 429 from Copilot's (`tries=0`).
-comet retries on the same account in three cases: an OAuth 401 (it switches to,
-or repeats, the exchange first), a stale encrypted reasoning item, and a 400
-caused by an image.
+(`COMET_MAX_CONCURRENCY`, `COMET_BODY_BUDGET`), and, if
+`COMET_ACCOUNT_CONCURRENCY` is set (off by default), 429 with `Retry-After: 1`
+when one token already has that many requests in progress; the access log tells that 429 from Copilot's (`tries=0`).
+comet retries on the same account in four cases: an OAuth 401 (it switches to,
+or repeats, the exchange first), a stale encrypted reasoning item, a 400 caused
+by an image, and a connection that broke before any response headers.
 comet sends `X-Initiator: agent` when the last turn is a tool result rather than
 user input, matching what Copilot's own clients send.
 

@@ -384,7 +384,7 @@ func TestAccountConcurrencyConfig(t *testing.T) {
 	for _, c := range []struct {
 		env  string
 		want int
-	}{{"", 128}, {"0", 0}, {"7", 7}, {"-3", 0}, {"100000", 100000}} {
+	}{{"", 0}, {"0", 0}, {"7", 7}, {"-3", 0}, {"100000", 100000}} {
 		t.Setenv("COMET_ACCOUNT_CONCURRENCY", c.env)
 		cfg, err := loadConfig(nil)
 		if err != nil {

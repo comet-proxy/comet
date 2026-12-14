@@ -125,14 +125,22 @@ func (s *server) webSearch(ctx context.Context, a *account, prompt, contextSize 
 
 // sendSide sends a request made by comet itself (a search, or the next round
 // after one) and returns a 2xx response; on 401 it exchanges the token again
-// once. With own set, sendSide releases bb.
+// once, and when the connection broke it sends the request again once. With own set, sendSide releases bb.
 func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, own bool) (*http.Response, context.CancelFunc, error) {
 	if own {
 		defer bb.release()
 	}
-	for reauthed := false; ; reauthed = true {
-		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed)
+	reauthed, resent := false, false
+	var waited time.Duration
+	for {
+		sentAt := time.Now()
+		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed, waited)
 		if err != nil {
+			if ctx.Err() == nil && !resent && s.mayResend(ri, err, time.Since(sentAt)) {
+				resent, waited = true, time.Since(sentAt)
+				s.noteResend(ri, err, waited)
+				continue
+			}
 			return nil, nil, err
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -142,6 +150,7 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 		resp.Body.Close()
 		cancel()
 		if resp.StatusCode == 401 && !reauthed && a.reauth(s.gh) {
+			reauthed = true
 			continue
 		}
 		return nil, nil, &statusError{who: "Copilot", status: resp.StatusCode, body: clip(bytes.TrimSpace(b), 200)}
