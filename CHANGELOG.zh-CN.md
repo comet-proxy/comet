@@ -7,6 +7,10 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-14
+
+不需要改配置。一个 token 不再限制最多 128 个请求在途；自己设过 `COMET_ACCOUNT_CONCURRENCY` 的，仍按设的值。
+
 ### 新增
 
 - 发往 Copilot 的请求分摊到 `COMET_UPSTREAM_CONNS`（默认 4）条 HTTP/2 连接上，不再都走
@@ -420,7 +424,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 - `install.sh`：下载 linux/darwin amd64/arm64 的发布包，校验 `SHA256SUMS`，加 `--systemd`
   时装好单元。
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/comet-proxy/comet/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/comet-proxy/comet/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/comet-proxy/comet/compare/v0.7.9...v0.8.0
