@@ -51,7 +51,7 @@ func newUpstreamTransport() *http.Transport {
 }
 
 func newServer(cfg *Config) *server {
-	tr := newUpstreamTransport()
+	tr := newUpstream(cfg.UpstreamConns)
 	s := &server{
 		cfg:      cfg,
 		upstream: &http.Client{Transport: tr},

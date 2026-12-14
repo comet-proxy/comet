@@ -40,6 +40,7 @@ type Config struct {
 	BodyBudget    int64
 	MaxConc       int
 	AcctConc      int // requests one account (client token) may have in progress at once; 0: no limit
+	UpstreamConns int // HTTP/2 connections to Copilot that requests are spread over (upconns.go)
 	HeaderTimeout time.Duration
 	ReqTimeout    time.Duration
 	IdleTimeout   time.Duration
@@ -394,6 +395,7 @@ func loadConfig(args []string) (*Config, error) {
 		BodyBudget:       envSize("COMET_BODY_BUDGET", 128<<20),
 		MaxConc:          envInt("COMET_MAX_CONCURRENCY", 512),
 		AcctConc:         envInt("COMET_ACCOUNT_CONCURRENCY", 128),
+		UpstreamConns:    envInt("COMET_UPSTREAM_CONNS", 4),
 		HeaderTimeout:    envDur("COMET_HEADER_TIMEOUT", 10*time.Minute),
 		ReqTimeout:       envDur("COMET_REQUEST_TIMEOUT", 15*time.Minute),
 		IdleTimeout:      envDur("COMET_STREAM_IDLE_TIMEOUT", 5*time.Minute),

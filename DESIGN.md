@@ -284,7 +284,8 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 | 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试 |
 | 400 且错误码是 `model_not_supported` | 原样交给客户端 |
 | 其它 4xx（400、404、413、422 等） | 请求本身的问题，原样返回客户端，不重试；可选抽样见 12.8 |
-| 连接错误、首字节超时 | 回 502，文本是固定措辞，不带网络错误原文（2.5） |
+| 等响应头时连接断了（`connBroke`：读写错误、EOF、HTTP/2 探活失败） | 同一份字节重发一次，计入 `attempts` 的 `conn_broke`；再断就回 502。已经等了响应头时限的一半以上时不重发，`/images` 不重发（可能已经生成并计费） |
+| 连不上、首字节超时 | 回 502，文本是固定措辞，不带网络错误原文（2.5） |
 | 客户端取消 | 不计失败，日志记 499 |
 
 402 表示月度高级额度用完；允许超额的账号高级额度为负时，高级模型仍回 200，不出现 402。
@@ -500,7 +501,7 @@ type streamState struct {
 ### 5.7 重试、超时、取消
 
 - 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，错误只能在流里报告（5.8），不再重试。
-- 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗，见 4.4），没有跨账号换号。
+- 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗、连接断了，见 4.4），没有跨账号换号。
 - 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连接错误与首字节超时回 502。
 - 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。处理函数的引用留到 `Do` 返回之后，Transport 拿了却没用上的重放在这次尝试结束时关掉，见 6.2。
 
@@ -613,7 +614,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 ### 6.3 上游 Transport
 
-所有账号共用一个 `http.Transport`，因为上游主机只有几个，HTTP/2 连接可以跨账号复用（鉴权在每个请求的头里）。
+所有账号共用 `COMET_UPSTREAM_CONNS`（默认 4）个 `http.Transport`（`upconns.go`），HTTP/2 连接可以跨账号复用（鉴权在每个请求的头里）。一个 Transport 在到达对端的流数上限之前把同一主机的请求都放在一条 HTTP/2 连接上，连接一断，上面的请求一起失败（线上一次 47～78 个）；分到几个 Transport，断一条只影响一部分。每个请求给在途最少的那个，一样多时给排在前面的，所以一次只有一个请求时始终用同一条热连接。在途算到响应体关闭为止。设为 `1` 就是单个 Transport。每个 Transport 的设置：
 
 | 字段 | 值 | 原因 |
 |---|---|---|
@@ -951,6 +952,7 @@ COMET_LISTEN=0.0.0.0:8787 comet
 | `COMET_MAX_BODY` | `16MiB` | 单个请求体上限 |
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限，所有账号合计（503） |
+| `COMET_UPSTREAM_CONNS` | `4` | 到 Copilot 的 HTTP/2 连接数（最多 64），请求分摊在上面，见 6.3 |
 | `COMET_ACCOUNT_CONCURRENCY` | `128` | 一个账号（一个客户端 token）在途请求的上限（429），`0` 关闭；不小于 `COMET_MAX_CONCURRENCY` 时不起作用；每个实例各数各的，见 6.5 |
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等上游响应头的上限（12.7） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
@@ -1018,6 +1020,7 @@ comet/
     server.go               # 路由、并发上限（enter、leave，见 6.5）、错误输出
     clienterr.go            # 交给客户端的错误文本：固定措辞，不带地址和路径，见 2.5
     proxy.go                # handleGenerate（转发之前的工作在 prepareGenerate）、dispatch、attempt、同账号重试
+    upconns.go              # 请求分摊到几条上游连接；判断连接断了（重发用），见 6.3、4.4
     headers.go              # 上游请求头
     clientver.go            # Copilot CLI 版本自动跟随，见 8.5
     body.go                 # scanRequest、各项改写、会话键、initiator

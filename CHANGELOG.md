@@ -7,6 +7,19 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Requests to Copilot are spread over `COMET_UPSTREAM_CONNS` (default 4) HTTP/2
+  connections instead of one. When a connection died, every request on it
+  failed at once. `1` restores the old behaviour.
+
+### Changed
+
+- A request whose connection to Copilot breaks before any response headers
+  arrive is sent once more instead of being answered 502. The client has
+  received no part of an answer at that point. Image requests are not sent
+  again. `comet_upstream_attempts_total{result="conn_broke"}` counts them.
+
 ## [0.9.0] - 2026-12-11
 
 No configuration changes are needed. One client token can now have at most 128 requests in progress at once (`COMET_ACCOUNT_CONCURRENCY`; `0` restores the old behaviour), and settings comet cannot parse are now reported instead of being taken as "off" (see Changed).

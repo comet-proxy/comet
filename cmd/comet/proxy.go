@@ -258,7 +258,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 	}
 
 	a := ri.acct.a
-	strippedStale, cleaned, reauthed := false, false, false
+	strippedStale, cleaned, reauthed, resent := false, false, false, false
 	upEp := ri.ep
 	if ri.gem != nil {
 		upEp = epChat
@@ -270,6 +270,7 @@ retry:
 	if cw != nil {
 		cw.wait(true)
 	}
+	sentAt := time.Now()
 	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
 	if cw != nil {
 		cw.wait(false)
@@ -279,6 +280,11 @@ retry:
 			le.status = 499
 			le.err = "client canceled"
 			return
+		}
+		if !resent && s.mayResend(ri, err, time.Since(sentAt)) {
+			resent = true
+			s.stats.attempts.add("conn_broke")
+			goto retry
 		}
 		s.stats.attempts.add("error")
 		le.err = err.Error()
@@ -375,6 +381,20 @@ func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *fai
 		jsonErrorType(f)
 	}
 	s.writeFailure(w, f)
+}
+
+// mayResend reports whether a request whose attempt failed with err, after
+// waiting this long for response headers, is worth sending once more: the
+// connection it was on broke. The client has had no part of an answer, and
+// the bytes are still held. Not once half the time allowed for the headers
+// has passed, so that the wait stays near that limit; and not for images,
+// which Copilot may have made, and charged for, already.
+func (s *server) mayResend(ri *reqInfo, err error, waited time.Duration) bool {
+	limit := s.cfg.HeaderTimeout
+	if !ri.stream {
+		limit = s.cfg.ReqTimeout
+	}
+	return ri.ep != epImages && (limit <= 0 || waited < limit/2) && connBroke(err)
 }
 
 // attempt sends the request with one account and waits for response headers.
