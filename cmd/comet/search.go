@@ -131,13 +131,14 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 		defer bb.release()
 	}
 	reauthed, resent := false, false
+	var waited time.Duration
 	for {
 		sentAt := time.Now()
-		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed)
+		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed, waited)
 		if err != nil {
 			if ctx.Err() == nil && !resent && s.mayResend(ri, err, time.Since(sentAt)) {
-				resent = true
-				s.stats.attempts.add("conn_broke")
+				resent, waited = true, time.Since(sentAt)
+				s.noteResend(ri, err, waited)
 				continue
 			}
 			return nil, nil, err

@@ -284,7 +284,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 | 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试 |
 | 400 且错误码是 `model_not_supported` | 原样交给客户端 |
 | 其它 4xx（400、404、413、422 等） | 请求本身的问题，原样返回客户端，不重试；可选抽样见 12.8 |
-| 等响应头时连接断了（`connBroke`：读写错误、EOF、HTTP/2 探活失败） | 同一份字节重发一次，计入 `attempts` 的 `conn_broke`；再断就回 502。已经等了响应头时限的一半以上时不重发，`/images` 不重发（可能已经生成并计费） |
+| 等响应头时连接断了（`connBroke`：读写错误、EOF、HTTP/2 探活失败） | 同一份字节重发一次，计入 `attempts` 的 `conn_broke`；再断就回 502。两次合计不超过响应头时限，已经等了一半以上时不重发。`/images` 不重发（可能已经生成并计费）；其他请求也可能已经被 Copilot 处理过、重发再计一次费，和客户端收到 502 后自己重试一样 |
 | 连不上、首字节超时 | 回 502，文本是固定措辞，不带网络错误原文（2.5） |
 | 客户端取消 | 不计失败，日志记 499 |
 
@@ -502,7 +502,7 @@ type streamState struct {
 
 - 重试只发生在向客户端写出第一个字节之前。响应头一旦写出，错误只能在流里报告（5.8），不再重试。
 - 只在客户端自己的账号上重试，每种原因最多一次（OAuth 401 重换 token、旧 reasoning 剥离、图片清洗、连接断了，见 4.4），没有跨账号换号。
-- 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连接错误与首字节超时回 502。
+- 失败时返回上游响应的状态码和响应体（错误体最多缓存 64KB）；连不上、重发后又断了、首字节超时回 502。
 - 请求体的重放：上游请求设置 `GetBody`，这样 HTTP/2 的 GOAWAY 和连接复用失败时 Transport 能自己重发。处理函数的引用留到 `Do` 返回之后，Transport 拿了却没用上的重放在这次尝试结束时关掉，见 6.2。
 
 | 超时 | 默认 | 说明 |
@@ -574,7 +574,7 @@ comet 的保证：
 
    例外是有意的：开着 `COMET_WEB_SEARCH` 时，带搜索工具的 Gemini 请求在每一轮的流期间都留着它的请求体，因为下一轮的请求体要从这些字节拼出来（`nextRoundBody`，12.3）。
 
-   重发要求字节在可能重发的整段时间里都在。Transport 只在 `Do` 返回之前用 `GetBody` 要新的 reader（HTTP/2 收到 GOAWAY 或 REFUSED_STREAM、复用的连接已经断了、307/308）；同账号重试（重换 token、剥离 reasoning、清洗图片，4.4）也都在 `Do` 返回之后、处理函数放掉引用之前。所以某个 reader 读完放掉自己的引用时，处理函数的引用还在，重放拿到的是同样的字节。`reader()` 在计数已经归零时返回错误而不是把它加回 1，最后一个引用没了就再也拿不到 reader。Transport 可能在另一个 goroutine 里关掉正在读的 reader（HTTP/2 会），读和关用一把锁串起来；关掉之后再读返回错误，不会读到已经还给池的缓冲。
+   重发要求字节在可能重发的整段时间里都在。Transport 只在 `Do` 返回之前用 `GetBody` 要新的 reader（HTTP/2 收到 GOAWAY 或 REFUSED_STREAM、复用的连接已经断了、307/308）；同账号重试（重换 token、剥离 reasoning、清洗图片、连接断了，4.4）也都在 `Do` 返回之后、处理函数放掉引用之前。所以某个 reader 读完放掉自己的引用时，处理函数的引用还在，重放拿到的是同样的字节。`reader()` 在计数已经归零时返回错误而不是把它加回 1，最后一个引用没了就再也拿不到 reader。Transport 可能在另一个 goroutine 里关掉正在读的 reader（HTTP/2 会），读和关用一把锁串起来；关掉之后再读返回错误，不会读到已经还给池的缓冲。
 
    被丢下的重放：HTTP/2 Transport 从 `GetBody` 拿到 reader 之后，如果没有连接可用（GOAWAY 让唯一的连接作废，net/http 会再要一个 reader 去拨新连接），或者在退避等待时请求的 context 结束，就把这个 reader 扔掉，既不读也不 `Close`。它的引用若不放，那份请求体的额度就永远丢掉，每次 GOAWAY 撞上在途请求都会漏一份。所以一次尝试交出去的 reader 都记在 `sends` 里，`Do` 返回后，除了被应答的那个请求的 reader（最后交出去的那个，Transport 可能还在发它），其余全部关掉；`Do` 出错时全部关掉。
 
@@ -631,7 +631,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 
 `Transport.HTTP2` 字段需要 Go 1.24 及以上，`go.mod` 写 `go 1.25`。这样不需要 `golang.org/x/net/http2`。
 
-换 token 用另一个小 `http.Client`（同一个 Transport，整体超时 20 秒）。
+换 token 用另一个小 `http.Client`（同一组 Transport，整体超时 20 秒）。
 
 ### 6.4 不做压缩
 

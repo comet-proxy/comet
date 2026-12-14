@@ -259,6 +259,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 
 	a := ri.acct.a
 	strippedStale, cleaned, reauthed, resent := false, false, false, false
+	var waited time.Duration // by the attempt whose connection broke
 	upEp := ri.ep
 	if ri.gem != nil {
 		upEp = epChat
@@ -271,7 +272,7 @@ retry:
 		cw.wait(true)
 	}
 	sentAt := time.Now()
-	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed)
+	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed, waited)
 	if cw != nil {
 		cw.wait(false)
 	}
@@ -282,8 +283,8 @@ retry:
 			return
 		}
 		if !resent && s.mayResend(ri, err, time.Since(sentAt)) {
-			resent = true
-			s.stats.attempts.add("conn_broke")
+			resent, waited = true, time.Since(sentAt)
+			s.noteResend(ri, err, waited)
 			goto retry
 		}
 		s.stats.attempts.add("error")
@@ -387,14 +388,26 @@ func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *fai
 // waiting this long for response headers, is worth sending once more: the
 // connection it was on broke. The client has had no part of an answer, and
 // the bytes are still held. Not once half the time allowed for the headers
-// has passed, so that the wait stays near that limit; and not for images,
+// has passed: the second attempt gets only the rest of it. And not for images,
 // which Copilot may have made, and charged for, already.
 func (s *server) mayResend(ri *reqInfo, err error, waited time.Duration) bool {
-	limit := s.cfg.HeaderTimeout
-	if !ri.stream {
-		limit = s.cfg.ReqTimeout
-	}
+	limit := s.headerLimit(ri)
 	return ri.ep != epImages && (limit <= 0 || waited < limit/2) && connBroke(err)
+}
+
+// noteResend counts and logs a resend: the access line of a request that
+// then succeeds says only tries=2.
+func (s *server) noteResend(ri *reqInfo, err error, waited time.Duration) {
+	s.stats.attempts.add("conn_broke")
+	logEvent("connection broke, request resent", "model", ri.upModel, "waited_ms", strconv.FormatInt(waited.Milliseconds(), 10), "err", err.Error())
+}
+
+// headerLimit is how long ri may wait for response headers; 0: no limit.
+func (s *server) headerLimit(ri *reqInfo) time.Duration {
+	if ri.stream {
+		return s.cfg.HeaderTimeout
+	}
+	return s.cfg.ReqTimeout
 }
 
 // attempt sends the request with one account and waits for response headers.
@@ -402,8 +415,9 @@ func (s *server) mayResend(ri *reqInfo, err error, waited time.Duration) bool {
 // caller holds a reference on bb for the whole call: the transport may ask
 // for the body again (GetBody) until it returns, so the caller may let go of
 // it only after that (dispatch: at a 2xx). Each copy handed to the transport
-// holds a reference of its own until it is sent or closed.
-func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, force bool) (*http.Response, context.CancelFunc, error) {
+// holds a reference of its own until it is sent or closed. waited is what an
+// earlier attempt used up of the time allowed for the headers.
+func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, force bool, waited time.Duration) (*http.Response, context.CancelFunc, error) {
 	a.inflight.Add(1)
 	defer a.inflight.Add(-1)
 	cr, err := a.credential(ctx, s.gh, force)
@@ -417,14 +431,11 @@ func (s *server) attempt(ctx context.Context, a *account, ri *reqInfo, bb *bodyB
 		return nil, nil, err
 	}
 	actx, cancel := context.WithCancel(ctx)
-	timeout := s.cfg.HeaderTimeout
-	if !ri.stream {
-		timeout = s.cfg.ReqTimeout
-	}
+	timeout := s.headerLimit(ri)
 	var timedOut atomic.Bool
 	var timer *time.Timer
 	if timeout > 0 {
-		timer = time.AfterFunc(timeout, func() { timedOut.Store(true); cancel() })
+		timer = time.AfterFunc(timeout-waited, func() { timedOut.Store(true); cancel() })
 	}
 	sent := &sends{bb: bb}
 	var resp *http.Response

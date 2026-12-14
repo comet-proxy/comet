@@ -21,8 +21,9 @@ All notable changes to comet are listed here, newest first. The format follows
   every slot of `COMET_MAX_CONCURRENCY`.
 - A request whose connection to Copilot breaks before any response headers
   arrive is sent once more instead of being answered 502. The client has
-  received no part of an answer at that point. Image requests are not sent
-  again. `comet_upstream_attempts_total{result="conn_broke"}` counts them.
+  received no part of an answer at that point. If Copilot had already processed
+  the first copy it may count both, as when a client retries a 502. Image
+  requests are not sent again. `comet_upstream_attempts_total{result="conn_broke"}` counts them.
 
 ## [0.9.0] - 2026-12-11
 
