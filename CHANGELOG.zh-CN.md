@@ -14,6 +14,9 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ### 变更
 
+- `COMET_ACCOUNT_CONCURRENCY` 默认改为 `0`（不限制），0.9.0 里是 128。前面是网关、所有人的
+  请求共用一个 token 时，这个上限会给正常流量回 429。要防止一个客户端占满
+  `COMET_MAX_CONCURRENCY` 的名额时再设。
 - 还没收到响应头、到 Copilot 的连接就断了的请求，现在会重发一次，不再直接回 502。这时
   客户端还没收到任何回答。图片请求不重发。次数见
   `comet_upstream_attempts_total{result="conn_broke"}`。

@@ -40,7 +40,7 @@
 ### 非目标
 - 不接任何其它上游，不做多 provider 抽象。
 - 不做通用协议互转。唯一例外是 Gemini 兼容层，见第 11 节。
-- 不做管理界面、数据库、计费、用户体系、按 key 限流。唯一按账号的限制是并发上限（`COMET_ACCOUNT_CONCURRENCY`，见 6.5）：它只保证一个客户端占不满全部并发名额，不限速率，也不是配额。
+- 不做管理界面、数据库、计费、用户体系、按 key 限流。唯一按账号的限制是并发上限（`COMET_ACCOUNT_CONCURRENCY`，默认关闭，见 6.5）：它只保证一个客户端占不满全部并发名额，不限速率，也不是配额。
 - 不做号池：不在多个账号之间分配请求、不跨账号换号、不做冷却。上游的 402、429 等错误原样交给客户端。
 - 不终结 TLS；公网暴露由前置的 Caddy、nginx 或 CDN 负责。
 - 不代理 Copilot 的补全（`/v1/engines/...`）、图像生成、WebSocket Responses。
@@ -645,7 +645,7 @@ func (b *bodyBuf) swap(nb []byte) *bodyBuf  // 重试用：新 bodyBuf 持有 nb
 - `net/http` 自带的 `http.Server`，`MaxHeaderBytes` 64KB，`IdleTimeout` 120 秒，不设 `WriteTimeout`（流式响应由每次写的期限控制）。
 - 同时支持 HTTP/1.1 和明文 HTTP/2（`Server.Protocols` 打开 `UnencryptedHTTP2`），前置代理用 h2c 回源时一条连接即可承载全部流。
 - 两道并发上限，由 `server.enter` 依次检查，`leave` 在处理函数返回时（流结束、出错、客户端取消、panic）归还：
-  - **每账号**：`COMET_ACCOUNT_CONCURRENCY`，默认 128，`0` 关闭。一个账号（一个客户端 token）在途的请求数记在 `clientAcct.active` 上，超过就回 429（形状见 2.5），不占全局名额。它保证一个客户端占不满全局名额，别人不至于全拿 503。两个实例各数各的。请求体预算（6.2）仍是全局的。
+  - **每账号**：`COMET_ACCOUNT_CONCURRENCY`，默认 `0`（不限制；v0.9.0 默认 128，但前面是网关时一个 token 就是所有人，会误伤）。一个账号（一个客户端 token）在途的请求数记在 `clientAcct.active` 上，超过就回 429（形状见 2.5），不占全局名额。它保证一个客户端占不满全局名额，别人不至于全拿 503。两个实例各数各的。请求体预算（6.2）仍是全局的。
   - **全局**：`COMET_MAX_CONCURRENCY`，默认 512，用带缓冲的 channel 实现（`s.sem`）；超过立即回 503，带 `Retry-After: 1`，消息 `too many concurrent requests`。这个 503 不写访问日志，也不计数。
   - 两者覆盖同一批请求，即全部 POST 端点：chat、responses（含 compact）、messages、两个 count_tokens、embeddings、图片端点、Gemini 的 `generateContent`、`streamGenerateContent`、`countTokens`，以及 `/v1/alpha/search`（见 12.3）；拿到名额的请求计入 `stats.inflight`。GET 端点（模型列表、`/copilot_internal/user`、`/healthz`、`/stats`、`/metrics`）不占名额。名额在 `admit` 之后才拿，新 token 的首次检查另有上限（见 4.1）。`s.sem` 只在 `enter` 和 `leave` 里出现（`TestSemOnlyInEnter`），所以不会有端点占了全局名额却没记到账号上。
   - 放行的请求在这里不加锁、不分配：一次原子加、一次读、一次比较。被拒的请求在减回去之前短暂计入 `active`，所以瞬时可能读到 N+1，放行的不会超过 N。
@@ -953,7 +953,7 @@ COMET_LISTEN=0.0.0.0:8787 comet
 | `COMET_BODY_BUDGET` | `128MiB` | 在途请求体总量上限 |
 | `COMET_MAX_CONCURRENCY` | `512` | 并发请求上限，所有账号合计（503） |
 | `COMET_UPSTREAM_CONNS` | `4` | 到 Copilot 的 HTTP/2 连接数（最多 64），请求分摊在上面，见 6.3 |
-| `COMET_ACCOUNT_CONCURRENCY` | `128` | 一个账号（一个客户端 token）在途请求的上限（429），`0` 关闭；不小于 `COMET_MAX_CONCURRENCY` 时不起作用；每个实例各数各的，见 6.5 |
+| `COMET_ACCOUNT_CONCURRENCY` | `0` | 一个账号（一个客户端 token）在途请求的上限（429），`0` 不限制；不小于 `COMET_MAX_CONCURRENCY` 时不起作用；每个实例各数各的，见 6.5 |
 | `COMET_HEADER_TIMEOUT` | `10m` | 流式请求等上游响应头的上限（12.7） |
 | `COMET_REQUEST_TIMEOUT` | `15m` | 非流式请求等上游响应头的上限 |
 | `COMET_STREAM_IDLE_TIMEOUT` | `5m` | 流空闲上限，按上游数据计 |

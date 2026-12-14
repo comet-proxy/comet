@@ -67,7 +67,7 @@ comet           # 监听 127.0.0.1:8787（对外服务用 COMET_LISTEN=0.0.0.0:8
   - 所有 token 都先直接用，和 Copilot 自己的 CLI 一样：调 `copilot_internal/user` 确认订阅并取账号的 `endpoints.api`，token 本身当 Bearer。细粒度 PAT（`github_pat_`）和任何应用签发的 OAuth token 都这样用，包括 GitHub CLI 的（`gh auth token`）。
   - OAuth token（`gho_`、`ghu_`）直接用时如果 Copilot 回 401，就改为换成 Copilot 短时 token，并在过期前刷新。
   - 新 token 的第一个请求会等凭据和模型目录；之后都缓存在内存里，一小时不用就丢弃。在 systemd 下，各实例还通过 `/run/comet`（tmpfs，`COMET_SHARED_DIR`）共享这些缓存：文件名是 GitHub token 的哈希，内容用由 token 派生的密钥加密，没有 token 本身就打不开。token 被直接当 Bearer 用时，文件里也存着它，同样用由它派生的密钥加密；除此之外它不写入任何地方，也不进日志。
-  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。comet 自己的限制也会回错误：服务端满了回 503（`COMET_MAX_CONCURRENCY`、`COMET_BODY_BUDGET`），一个 token 已有 `COMET_ACCOUNT_CONCURRENCY`（128）个请求在处理时回 429 和 `Retry-After: 1`；访问日志里这种 429 带 `tries=0`，和 Copilot 的 429 区分得开。只在同一账号上重试三种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400。
+  - 请求只走它自己 token 的账号，不换号。Copilot 的错误（402 额度、带 `Retry-After` 的 429、5xx）原样返回给客户端。comet 自己的限制也会回错误：服务端满了回 503（`COMET_MAX_CONCURRENCY`、`COMET_BODY_BUDGET`），设了 `COMET_ACCOUNT_CONCURRENCY`（默认关闭）时，一个 token 已有这么多请求在处理就回 429 和 `Retry-After: 1`；访问日志里这种 429 带 `tries=0`，和 Copilot 的 429 区分得开。只在同一账号上重试四种情况：OAuth 的 401（先改为换 token，或重新换一次）、过期的加密推理内容、图片导致的 400、还没收到响应头连接就断了。
   - 能连上 comet 的人都能用自己的 token 使用它，开了 `COMET_FETCH_URLS` 之类的功能还能让 comet 代为下载链接。只对信任的客户端开放，或者在前面放一个做鉴权的代理。
 - **可观测**：`/healthz` 不需要 token，退出过程中返回 503；`/stats`（JSON）和 `/metrics`（Prometheus）不需要 token，也不含账号信息，给的是同一批数（运行时、GC、打开的描述符、各项计数），指标列表见[监控](docs/configuration.zh-CN.md#监控)。日志是 logfmt 格式，可以写文件并按大小轮转，任何地方都不会出现 token。访问日志带 token 用量、结束原因和请求设定的输出上限，能看出回答是否被截断；可选开启失败请求抽样（`COMET_CAPTURE_DIR`），保存 Copilot 拒绝的请求体，方便复现。
 - **部署**：

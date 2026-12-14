@@ -15,6 +15,10 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ### Changed
 
+- `COMET_ACCOUNT_CONCURRENCY` is now `0` (no limit) by default; it was 128 in
+  0.9.0. Behind a gateway that sends everyone's requests with one token, the
+  limit answered 429 to ordinary traffic. Set it to keep one client from taking
+  every slot of `COMET_MAX_CONCURRENCY`.
 - A request whose connection to Copilot breaks before any response headers
   arrive is sent once more instead of being answered 502. The client has
   received no part of an answer at that point. Image requests are not sent
