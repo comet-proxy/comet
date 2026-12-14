@@ -1267,7 +1267,8 @@ README 里写明：本项目使用的是 Copilot 的内部接口和官方客户�
 
 | 事实 | 来源 |
 |---|---|
-| Copilot chat 在 assistant 消息上返回 `reasoning_opaque`，等价于 Gemini 的 `thoughtSignature`。流式时它与 `tool_calls` 在同一个 delta 里，Gemini 模型不流 `reasoning_text`；非流式时在 `message` 上 | 线上运行事实 |
+| Copilot chat 在 assistant 消息上返回 `reasoning_opaque`，等价于 Gemini 的 `thoughtSignature`。流式时有工具调用就与 `tool_calls` 在同一个 delta 里，只有正文时在最后；非流式时在 `message` 上 | 线上运行事实 |
+| Gemini 模型只要思考了就流 `reasoning_text`，没思考就没有：这时 `reasoning_opaque` 只有约 700 字符，`completion_tokens` 与正文相当。`low` 时 gemini-4-argon、gemini-4-carbon 多半不思考（13 次里分别 0 次、1 次有），gemini-4-argon 不指定强度时也是（5 次都没有）；同一请求重复发，结果可以不同。两种情况下首个 delta 都在 2 到 9 秒内到达 | 2026-12 直连实测（短提示词、无工具） |
 | 下一轮把真实 opaque 原样放回 assistant 消息，Copilot 会使用它（`prompt_tokens` 上升），但仅限同一账号；外来或伪造的 opaque 被静默忽略（200） | 同上 |
 | OpenAI 到 Gemini 方向丢掉 `reasoning_opaque` 是 Astra-Gate 出过的 bug。旧版本的 `ChatResponseDecoder.cs` 只把它当 `EncryptedContent`，`GeminiResponseEncoder` 只认 `Origin == Gemini` 的签名 | Astra-Gate `Protocol/Chat/ChatResponseDecoder.cs`、`Protocol/Gemini/GeminiResponseEncoder.cs` |
 | Gemini 的 `parameters` 是 OpenAPI 子集（类型名大写、`nullable`、`propertyOrdering`）；大写类型名原样发给 Copilot 的 Gemini 模型会 400 `invalid request body` | Astra-Gate `GeminiSchemas.cs` |
@@ -1605,7 +1606,7 @@ Gemini 的 `functionCall.id` 是可选的，很多客户端不带，而 chat 要
 **`reasoning_text`**：
 
 - delta 或 message 上的 `reasoning_text` 非空，且请求开了 `includeThoughts`：输出 `{"text":"...","thought":true}`。否则丢弃。
-- Copilot 的 Gemini 模型不发它，这条主要服务于经 chat 暴露的其它模型。
+- Copilot 的 Gemini 模型思考时会发它（见 11.1）。请求没开 `includeThoughts` 时，客户端在整个思考期间收不到内容，首字要等到正文或第一个完整的工具调用。
 - 历史里的 thought 文本不回传上游。
 
 **已知限制**（写进 README）：
@@ -1778,7 +1779,7 @@ func (t *gemStream) flush(err error) []byte
 | `candidatesTokenCount` | `completion_tokens - reasoning_tokens`；`reasoning_tokens` 大于 `completion_tokens` 时取 `completion_tokens` |
 | `totalTokenCount` | `total_tokens`；缺失时 `prompt_tokens + completion_tokens` |
 
-这里假定 `completion_tokens` 已包含 `reasoning_tokens`，未经验证：Copilot 的 Gemini 模型的 usage 不带 `reasoning_tokens` 明细，这时 `candidatesTokenCount` 就是 `completion_tokens`。
+`completion_tokens` 已包含思考用的 token（实测思考过的回答，它远大于正文的 token 数）。Copilot 的 Gemini 模型的 usage 不带 `reasoning_tokens` 明细，这时 `candidatesTokenCount` 就是 `completion_tokens`，含思考。
 
 #### 11.8.2 流式状态机
 
