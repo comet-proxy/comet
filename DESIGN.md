@@ -1488,7 +1488,7 @@ func appendUnquoted(dst, lit []byte) ([]byte, bool)                   // JSON �
 尾部修正，取自 内部 Gemini 代理 `openai.go` 的 `fixOpenAITextAndTail`：
 
 - 整段对话（system 不算）没有任何非空文字时，给最后一条 user 消息追加 `{"type":"text","text":"."}`。否则上游回 `Request must contain at least one non-empty message`。
-- 上游模型名以 `gemini` 开头，且最后一条是不带调用的 assistant 时，追加 `{"role":"user","content":"Continue."}`。其它模型不追加，Claude 把末尾 assistant 当作预填。
+- 上游模型名以 `gemini` 开头，且最后一条是不带调用的 assistant 时，追加 `{"role":"user","content":"Continue."}`。其它模型不追加，Claude 把末尾 assistant 当作预填。这只管客户端自己发来的历史；流续写（12.10）在这之后才把 prefill 作为末尾 assistant 追加，实测 Copilot 的 Gemini 模型会从它接着写，那里有意不加 `Continue.`。
 - 内容为空的消息整条跳过。
 
 `initiator` 按 Gemini 原始输入判定，不看翻译结果：最后一个 content 是 user 且不含 `functionResponse` 时为 `user`，否则为 `agent`。追加的 `Continue.` 不改变这个判定。
@@ -2347,3 +2347,17 @@ Copilot 实测的限制：
 ### 12.9 日志轮转
 
 `COMET_LOG_FILE` 指定日志文件后，写入前检查大小，超过 `COMET_LOG_MAX_SIZE` 就轮转（`.1` 改名为 `.2`，依此类推），只保留 `COMET_LOG_MAX_FILES` 份。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。
+
+### 12.10 流续写（streamcont.go、gemini_cont.go）
+
+`COMET_STREAM_CONTINUE`，默认关。Copilot 会在请求开始后约 10 分 31 秒用 `RST_STREAM CANCEL` 掐掉长的 Gemini 流（没有文档；也有更长的流没事，所以不写死时间），连接偶尔也会在流中间丢。这时客户端已经收了很多正文，重发会重复，连接重发（`mayResend`）只管还没有响应头的时候。
+
+- **做法**：把译文的 chat 请求再发一次，`messages` 末尾加一条 `{"role":"assistant","content":已发出的正文}`（prefill），续写经同一个 gemStream 接进客户端的流。实测（2026-12-15）Copilot 的 gemini-4-carbon、gemini-4-neon、gemini-4-hydrogen 都从这一轮接着写；续写开头从不带空白，prefill 末尾的空白被忽略。
+- **分层**：streamcont.go 与协议无关：已发出的文字、接缝（`seamCut`、`seamJoin`、`seamSep`、`seamRestarted`）、token 估算、用量改写、续写请求体（`chatContinueBody`：追加 assistant 消息，`max_tokens`/`max_completion_tokens` 减去已发出内容的偏低估算，不低于 min(原值, 1024)）。gemini_cont.go 是 gemStream 上的钩子和 `continueGemini` 循环。chat、messages 以后可以复用，现在不开：没有证据表明 Copilot 掐它们，也没验证过 prefill。
+- **断流**：gemStream 打开状态下的读错误、没有结束信号的 EOF、服务端一类的流内错误对象（code ≥ 500 或 server_error 等），在关着功能时直接 `fail`；开着时调 `broke`，能续写就进 `gsBreak`（不写错误，丢掉没完整的调用、这一段的 finish 和 usage），`serveGemini` 看到 `gsBreak` 交给 `continueGemini`。空闲超时不续写，只有已发出完整调用时按正常结束收尾。
+- **不续写**（`refuse`，按顺序）：deny（模型不在名单、请求体超过 `COMET_STREAM_CONTINUE_MAX_BODY`（默认 2 MiB）、chat 体有非 text 的 `response_format`、留着的续写请求体合计会超过 `COMET_STREAM_CONTINUE_BUDGET`（默认 `COMET_BODY_BUDGET` 的 1/4，`budget`）、正文解不开）；客户端走了；已发出完整调用 → `fn_call_end`：补 STOP 结束块，上游没报用量时用偏低估算（`estimateTokensLow` 的 prompt + 已发正文和调用参数）；没有非空白正文；已续写 2 次；超过 `COMET_STREAM_CONTINUE_MAX_AGE`。排空期间（`s.draining`）不发新的续写。续写没有添任何可见正文或调用就结束（`empty`）不算结束，发原来的错误。搜索请求、非流式客户端根本不建续写状态。deny 的请求和关着时输出逐字节相同（`TestStreamContinueOffUnchanged`）。
+- **请求体**：能续写的请求，`dispatch` 不在 2xx 时放掉 bodyBuf，而交给 `serveGemini` 留到流结束（与 12.3 搜索相同，计入预算）。续写请求体先按上限申请预算再拷贝（同 `nextRoundBody`），发不出去时隔 1 秒再试（算一次续写），经 `sendSide` 发：401 重换 token、连接断了重发一次。`X-Initiator` 设为 `agent`。等响应头期间 `withPings` 保活。
+- **接缝**：prefill 停在最后一个空白之前（或中日文字符之间、退最多 3 个字），之后已发出的 overlap 要由续写重写出来，不看空白比较，对上就丢掉 overlap 只转发新的；对不上时这次续写一个字都没转发，`stopUp` 取消它，整段正文当 prefill 再发一次（同一次续写，不计数），分隔靠猜。续写开头 24 个非空白字符与正文开头相同即判为从头重答，放弃并发原来的错误。续写等待对上期间文字扣着；遇到完整调用、finish、`[DONE]`、EOF 时按 final 判定。续写的 reasoning_text 不转发，`reasoning_opaque` 照常由 gemStream 挂到结束块或第一个调用上。responseId / modelVersion 本来就只取第一条流的。
+- **流内错误对象**断流时 `stopUp` 取消还开着的上游响应；每次续写 relay 前清掉上一次空闲计时留下的 `st.idle`。
+- **用量**：续写报的用量原样存着，到正常结束（`contFinish`）或 `fn_call_end` 时才改写，这时接缝已定、overlap 已扣。偏低估算：ASCII 6 字节一个 token（一段空白算一个字节），其它字母文字 5 个字符，韩文 3 个，中日文 2 个。见 streamcont.go 文件头：prompt 减 prefill 的偏高估算，cached 不超过新 prompt、不跟着减，candidates = 已发正文的偏低估算（再取续写「字节/token」比例算出的更小值）+ 续写的 candidates − 被丢掉的 overlap 的偏高估算，thoughts 照收，total 随之调整。
+- **观测**：访问日志 `cont=`（事件，逗号分隔，最多 8 个），`/stats` 的 `stream_continue`、`/metrics` 的 `comet_stream_continue_total{endpoint,event}`；每个续写请求一行 `stream continuation` 事件日志（n、cause、mode、prefill/overlap 字节数、等待时间）。

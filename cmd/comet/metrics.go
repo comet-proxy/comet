@@ -54,6 +54,8 @@ func (s *server) writeMetrics(p *promWriter, rt *runtimeStats) {
 	p.vec("comet_requests_total", "Requests answered, by endpoint and HTTP status.", &st.requests, "endpoint", "status")
 	p.vec("comet_stream_cuts_total", "Passthrough streams that ended before their last event, by endpoint and reason.",
 		&st.streamCuts, "endpoint", "reason")
+	p.vec("comet_stream_continue_total", "Stream continuation after Copilot cut a stream, by endpoint and event.",
+		&st.streamConts, "endpoint", "event")
 	p.vec("comet_upstream_attempts_total", "Requests sent upstream, by result.", &st.attempts, "result", "")
 	p.vec("comet_token_refresh_total", "Copilot token exchanges, by result.", &st.tokenRefresh, "result", "")
 	p.gaugeInt("comet_inflight", "Requests being served.", st.inflight.Load())

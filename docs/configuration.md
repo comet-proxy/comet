@@ -48,7 +48,7 @@ warning.
 
 | Variable | Default | |
 |---|---|---|
-| `COMET_LOG` | `access` | `access`, `error` or `off` (logfmt). An access line has `status`, `tries`, `ttfb_ms` (upstream headers), `dur_ms`, bytes, and from the response `in_tok`, `out_tok`, `cached_tok`, `reason_tok` and `finish` (the finish / stop reason, e.g. `length`, `max_tokens`, `incomplete`, `MAX_TOKENS`), plus `max_out`, the output limit the request set. `finish` next to `max_out` shows whether an answer was cut at its limit; `/stats` counts those as `truncated_outputs`. A chat, Responses or messages stream that ended before its last event, so that comet added an error, has `cut` (`eof`, `reset`, `idle`, `no_events`); `/stats` counts those as `stream_cuts`. A request comet refuses itself for `COMET_ACCOUNT_CONCURRENCY` has `status=429 tries=0 err="account concurrency limit"` |
+| `COMET_LOG` | `access` | `access`, `error` or `off` (logfmt). An access line has `status`, `tries`, `ttfb_ms` (upstream headers), `dur_ms`, bytes, and from the response `in_tok`, `out_tok`, `cached_tok`, `reason_tok` and `finish` (the finish / stop reason, e.g. `length`, `max_tokens`, `incomplete`, `MAX_TOKENS`), plus `max_out`, the output limit the request set. `finish` next to `max_out` shows whether an answer was cut at its limit; `/stats` counts those as `truncated_outputs`. A chat, Responses or messages stream that ended before its last event, so that comet added an error, has `cut` (`eof`, `reset`, `idle`, `no_events`); `/stats` counts those as `stream_cuts`. A Gemini stream with `COMET_STREAM_CONTINUE` on that broke has `cont` (stream continuation events). A request comet refuses itself for `COMET_ACCOUNT_CONCURRENCY` has `status=429 tries=0 err="account concurrency limit"` |
 | `COMET_LOG_FILE` | – | write logs to this file instead of stderr (stderr goes to journald under systemd) |
 | `COMET_LOG_MAX_SIZE` | `64MiB` | rotate when the file would exceed this (minimum 1 MiB) |
 | `COMET_LOG_MAX_FILES` | `5` | rotated files kept (`comet.log.1` … `.5`); older ones are deleted, so the logs never use more than about (files+1) x size. `SIGHUP` reopens the file for an external logrotate. With two instances (`comet@a`, `comet@b`) use the journal or a file per instance: two processes must not rotate the same file. |
@@ -97,6 +97,16 @@ warning.
 | `COMET_SEARCH_TIMEOUT` | `60s` | per search |
 | `COMET_SEARCH_CONTEXT_SIZE` | `low` | `web_search` `search_context_size`: `low`, `medium` or `high` |
 | `COMET_SEARCH_REASONING_EFFORT` | `low` | search model's reasoning effort |
+
+**Stream continuation**
+
+| Variable | Default | |
+|---|---|---|
+| `COMET_STREAM_CONTINUE` | `0` | Gemini: when Copilot cuts a stream after text went out, continue it in the same client stream (see below) |
+| `COMET_STREAM_CONTINUE_MODELS` | `gemini-4-carbon,gemini-4-neon,gemini-4-hydrogen` | upstream models it is on for, comma separated; `*` for all |
+| `COMET_STREAM_CONTINUE_MAX_AGE` | `25m` | no continuation for a stream older than this; `0`: no limit |
+| `COMET_STREAM_CONTINUE_MAX_BODY` | `2MiB` | no continuation for a larger translated request body (it is held, against `COMET_BODY_BUDGET`, for the whole stream) |
+| `COMET_STREAM_CONTINUE_BUDGET` | `COMET_BODY_BUDGET`/4 | request body bytes all streams together may hold for continuation; a stream that would go over it is not continued |
 
 **Upstream identity** (override when the built-in values age)
 
@@ -153,6 +163,7 @@ would otherwise fail. The other features are off.
 | SVG images | always / `COMET_SVG_RENDER` | text on / render off | Copilot takes raster images only, so on the Gemini endpoint an `image/svg+xml` part (inline, in a tool result, or downloaded) is never sent as an image. A small SVG (up to 32 KiB, UTF-8, no embedded raster images, not mostly path data) is sent as its markup, which models read well. With `COMET_SVG_RENDER` any other SVG is rendered to a PNG with ffmpeg's librsvg decoder, on white, long side 1024 px with the aspect of its `viewBox` (or absolute `width`/`height`). Each render runs under a 1.2 GB address-space limit and a 10 s timeout, at most 2 at once and 15 s per request, so filter chains or huge embedded images fail fast instead of taking gigabytes; external references (files, URLs) are not loaded. An SVG that is neither is handled like other unsupported content (a note with `COMET_STRIP_PARTS`). |
 | Download `fileData` URLs | `COMET_FETCH_URLS` | off | `fileData` parts with an http(s) URL are downloaded and treated as inline data: images, video (with video frames), docx, and text/JSON. This makes comet fetch addresses chosen by clients, so it is opt-in. Private, loopback, link-local and CGNAT addresses are blocked at connect time (this also covers redirects and DNS rebinding). Limits: `COMET_FETCH_MAX_BYTES` per file, 10 files and 64 MiB per request. Query strings never appear in logs or notes. |
 | Web search | `COMET_WEB_SEARCH` | off | See below. Each search is an extra Copilot request, which costs quota and time. |
+| Stream continuation | `COMET_STREAM_CONTINUE` | off | See below. Holds each eligible request body for the whole stream, and a continuation is an extra Copilot request. |
 | Failed-request capture | `COMET_CAPTURE_DIR` | off | The files hold whole prompts, which may be private, so writing them to disk is your call. Request headers (API keys, tokens) and query strings are never saved. Samples are rate-limited per kind of failure, so a client retrying a broken request in a loop leaves a few files, and the directory is capped by count and size. Work happens only on the failure path, in a background writer; a full queue drops the sample. For Gemini requests the saved body is the translated chat request, which is what Copilot rejected. Multipart image edits are not captured (the files are JSON). |
 
 ### Web search
@@ -169,6 +180,62 @@ sum of all rounds, and the search model's tokens are added to `promptTokenCount`
 The same search also answers Codex's `POST /v1/alpha/search`. If the client
 declares its own `web_search` function, comet's function is named
 `comet_web_search`.
+
+### Stream continuation
+
+Copilot resets long Gemini streams (HTTP/2 `RST_STREAM CANCEL`), and connections
+to it are sometimes lost mid-stream. Measured on one production deployment
+(2026-12-15): the cuts come about 10 min 31 s after the request
+starts, all within tens of milliseconds of that, and are not documented. The client
+had then received about 10 minutes and about 14k tokens of answer, and got an
+error instead of the rest. With `COMET_STREAM_CONTINUE=1`, comet sends the request
+again with the text already sent as a trailing assistant message (a prefill), and
+splices what the model writes next into the same stream: the client sees one
+uninterrupted answer.
+
+- **Measured** (the same algorithm on that deployment, first hour): every cut stream
+  with visible text was rescued, none failed. The continuation started streaming
+  6 to 26 s after the cut (at most 57 s), so the client waits seconds more instead
+  of retrying for another 10 minutes.
+- **Cost.** Without it the client redoes the whole request: the first attempt's
+  prompt (about 87k tokens on average in that sample) and the about 14k output
+  tokens already generated are wasted, and regenerating about 19k tokens takes
+  about 10 minutes again, so the retry is likely cut too. With it, only the rest of
+  the output (about 5k tokens) is generated. The extra cost is sending the prompt
+  plus the sent text once more as input, once per continuation.
+- **Billing.** The client is billed as for one uninterrupted request: the cut
+  stream reports no usage, and the continuation's is rewritten with estimated
+  counts (prompt minus a high estimate of the prefill, cached capped at that,
+  candidates a low estimate of the text sent before plus the continuation's own).
+  The continuation's `maxOutputTokens` is reduced by a low estimate of what was
+  sent, but not below 1024, so the whole answer can run somewhat past the
+  client's `maxOutputTokens`.
+- **Function calls.** A stream that had sent complete function calls and then broke
+  (a Copilot cut, or nothing for `COMET_STREAM_IDLE_TIMEOUT` after the calls) now
+  ends as a normal completed turn (`finishReason` `STOP`) instead of an error. A
+  call not yet complete is dropped.
+- **The seam.** The prefill stops at the last word boundary; the model must write
+  the rest of that word again, which comet checks and drops. When it rephrases
+  instead (about 7 of 18 attempts in that sample), one more continuation is sent
+  with the whole text as the prefill; all of those completed the answer. A
+  continuation that starts the answer again, or ends without adding anything, is
+  not used: the client gets the original error.
+- **Why in comet.** No extra hop or latency, and every comet client benefits.
+
+Continuation reasoning is not forwarded; `responseId` and `modelVersion` stay those
+of the first stream. Not continued: structured output (`responseMimeType` JSON),
+web search requests, non-streaming requests, models outside
+`COMET_STREAM_CONTINUE_MODELS` (the default lists the ones prefill continuation was
+verified on), streams older than `COMET_STREAM_CONTINUE_MAX_AGE`, a client that is
+gone, more than 2 cuts per request, and bodies over `COMET_STREAM_CONTINUE_BUDGET`.
+No new continuation starts while comet drains for shutdown; a continued stream
+lives longer than one request, so `COMET_DRAIN_TIMEOUT` should cover
+`COMET_STREAM_CONTINUE_MAX_AGE` if such streams are to finish. Continuation requests are agent turns
+(`X-Initiator: agent`). Chat and messages streams are not continued: there is no
+evidence that Copilot cuts them or that a prefill works there. The access line has
+`cont` (what happened, e.g. `joined_overlap`, `mismatch,joined_exact`,
+`fn_call_end`, `restart`, `empty`, `limit`, `model`, `budget`), and `/stats` `stream_continue` counts
+the same events (`sent` for each continuation request).
 
 ## Monitoring
 
@@ -188,6 +255,7 @@ histograms: the access log has `ttfb_ms` and `dur_ms`.
 | `comet_retries_total` | counter | `retries` | tries past the first, same account |
 | `comet_token_refresh_total{result}` | counter | `token_refresh` | Copilot token exchanges |
 | `comet_stream_cuts_total{endpoint,reason}` | counter | `stream_cuts` | streams that ended before their last event |
+| `comet_stream_continue_total{endpoint,event}` | counter | `stream_continue` | stream continuation events |
 | `comet_stream_bytes_total` | counter | `stream_bytes` | streamed bytes relayed |
 | `comet_feature_total{event}` | counter | `features` | optional-feature events |
 | `comet_inflight`, `comet_accounts`, `comet_body_budget_bytes` | gauge | `inflight`, `accounts`, `body_budget_use` | requests being served; client accounts cached; request body bytes held |

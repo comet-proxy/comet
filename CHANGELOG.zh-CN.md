@@ -7,6 +7,15 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+### 新增
+
+- `COMET_STREAM_CONTINUE`（默认关）：Copilot 在已经发出正文之后掐断 Gemini 流时（约 10.5 分钟处的
+  `RST_STREAM`，或连接断开），comet 让模型从已发出的正文接着写，接进同一条流，按一次没断的请求计费。
+  已经发出完整函数调用之后断了的流按正常结束的一轮收尾。对 `COMET_STREAM_CONTINUE_MODELS` 开启（默认是
+  实测过的 Gemini 模型），请求体不超过 `COMET_STREAM_CONTINUE_MAX_BODY`（2 MiB），合计不超过
+  `COMET_STREAM_CONTINUE_BUDGET`；访问日志的 `cont=`、`/stats` 的 `stream_continue`、`/metrics` 的
+  `comet_stream_continue_total`。见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#流续写)。
+
 ## [0.10.0] - 2026-12-14
 
 不需要改配置。一个 token 不再限制最多 128 个请求在途；自己设过 `COMET_ACCOUNT_CONCURRENCY` 的，仍按设的值。
