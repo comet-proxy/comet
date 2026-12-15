@@ -316,6 +316,9 @@ func (s *server) logAccess(le *logEntry) {
 	if le.cut != "" {
 		b = appendKV(b, "cut", le.cut)
 	}
+	if le.ghReq != "" {
+		b = appendKV(b, "gh_req", le.ghReq)
+	}
 	if le.cont != "" {
 		b = appendKV(b, "cont", le.cont)
 	}

@@ -25,7 +25,8 @@ package main
 // COMET_STREAM_CONTINUE_MAX_BODY (the body is held for the whole stream),
 // streams older than COMET_STREAM_CONTINUE_MAX_AGE, a client that is gone,
 // and more than contMax breaks. Each continuation request goes through
-// sendSide: a fresh token on 401, one resend when its connection broke.
+// sendSide: a fresh token on 401, one resend when its connection broke, one
+// retry after a short pause on a gateway failure (gatewayFailure).
 
 import (
 	"context"
