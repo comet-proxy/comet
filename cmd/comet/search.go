@@ -125,19 +125,20 @@ func (s *server) webSearch(ctx context.Context, a *account, prompt, contextSize 
 
 // sendSide sends a request made by comet itself (a search, or the next round
 // after one) and returns a 2xx response; on 401 it exchanges the token again
-// once, and when the connection broke it sends the request again once. With own set, sendSide releases bb.
+// once, when the connection broke it sends the request again once, and so on a
+// gateway failure (gatewayFailure). With own set, sendSide releases bb.
 func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *bodyBuf, in http.Header, own bool) (*http.Response, context.CancelFunc, error) {
 	if own {
 		defer bb.release()
 	}
-	reauthed, resent := false, false
+	reauthed, resent, gwRetried := false, false, false
 	var waited time.Duration
 	for {
 		sentAt := time.Now()
 		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed, waited)
 		if err != nil {
-			if ctx.Err() == nil && !resent && s.mayResend(ri, err, time.Since(sentAt)) {
-				resent, waited = true, time.Since(sentAt)
+			if ctx.Err() == nil && !resent && s.mayResend(ri, err, waited+time.Since(sentAt)) {
+				resent, waited = true, waited+time.Since(sentAt)
 				s.noteResend(ri, err, waited)
 				continue
 			}
@@ -153,7 +154,16 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 			reauthed = true
 			continue
 		}
-		return nil, nil, &statusError{who: "Copilot", status: resp.StatusCode, body: clip(bytes.TrimSpace(b), 200)}
+		se := &statusError{who: "Copilot", status: resp.StatusCode, body: clip(bytes.TrimSpace(b), 200)}
+		if gatewayFailure(resp.StatusCode, b) {
+			if !gwRetried && s.mayRetryGateway(ctx, ri, waited+time.Since(sentAt)) {
+				gwRetried, waited = true, waited+time.Since(sentAt)
+				s.noteGatewayRetry(ri, resp.StatusCode, waited)
+				continue
+			}
+			return nil, nil, &withPublic{gatewayText(resp.StatusCode, gwRetried), se}
+		}
+		return nil, nil, se
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +17,8 @@ type failure struct {
 	status int
 	header http.Header
 	body   []byte
+	// retried: a gateway failure (gatewayFailure) that was sent once more
+	retried bool
 }
 
 type logEntry struct {
@@ -258,8 +261,8 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 	}
 
 	a := ri.acct.a
-	strippedStale, cleaned, reauthed, resent := false, false, false, false
-	var waited time.Duration // by the attempt whose connection broke
+	strippedStale, cleaned, reauthed, resent, gwRetried := false, false, false, false, false
+	var waited time.Duration // by attempts sent again: a broken connection, a gateway failure
 	upEp := ri.ep
 	if ri.gem != nil {
 		upEp = epChat
@@ -282,8 +285,8 @@ retry:
 			le.err = "client canceled"
 			return
 		}
-		if !resent && s.mayResend(ri, err, time.Since(sentAt)) {
-			resent, waited = true, time.Since(sentAt)
+		if !resent && s.mayResend(ri, err, waited+time.Since(sentAt)) {
+			resent, waited = true, waited+time.Since(sentAt)
 			s.noteResend(ri, err, waited)
 			goto retry
 		}
@@ -358,6 +361,14 @@ retry:
 		// the request itself is wrong
 		s.stats.attempts.add("4xx")
 		s.capture.add(ri, r.URL.Path, st, body, bb)
+	case gatewayFailure(st, body):
+		if !gwRetried && s.mayRetryGateway(ctx, ri, waited+time.Since(sentAt)) {
+			gwRetried, waited = true, waited+time.Since(sentAt)
+			s.noteGatewayRetry(ri, st, waited)
+			goto retry
+		}
+		s.stats.attempts.add("5xx")
+		f.retried = gwRetried
 	case st >= 500:
 		s.stats.attempts.add("5xx")
 	default:
@@ -370,6 +381,11 @@ retry:
 
 // writeUpstreamFailure forwards an upstream error in the entry protocol's shape.
 func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *failure) {
+	if gatewayFailure(f.status, f.body) {
+		// GitHub's HTML error page is no error message: fixed words instead
+		s.writeError(w, ri.ep, f.status, "api_error", gatewayText(f.status, f.retried))
+		return
+	}
 	if b := s.contextFailure(ri.ep, f); b != nil {
 		writeJSON(w, 400, b)
 		return
@@ -400,6 +416,54 @@ func (s *server) mayResend(ri *reqInfo, err error, waited time.Duration) bool {
 func (s *server) noteResend(ri *reqInfo, err error, waited time.Duration) {
 	s.stats.attempts.add("conn_broke")
 	logEvent("connection broke, request resent", "model", ri.upModel, "waited_ms", strconv.FormatInt(waited.Milliseconds(), 10), "err", err.Error())
+}
+
+// gatewayFailure reports whether an upstream error is GitHub's frontend in
+// front of the Copilot API failing rather than Copilot answering: a 502, 503
+// or 504 whose body is not JSON (the HTML "Unicorn!" page, or a line of text
+// such as "Upstream service temporarily unavailable"). A JSON error is
+// Copilot's own and is passed on unchanged.
+// bodyscan: bounded: an upstream error body, at most 64 KiB
+func gatewayFailure(status int, body []byte) bool {
+	if status != 502 && status != 503 && status != 504 {
+		return false
+	}
+	b := bytes.TrimSpace(body)
+	return len(b) == 0 || b[0] != '{' || !json.Valid(b)
+}
+
+// gatewayText is what a client is told about a gatewayFailure; the body
+// itself goes to the access log only.
+func gatewayText(status int, retried bool) string {
+	var s string
+	switch status {
+	case 504:
+		s = "GitHub Copilot gateway timeout (HTTP 504 from Copilot's frontend)"
+	case 502:
+		s = "GitHub Copilot gateway error (HTTP 502 from Copilot's frontend)"
+	default:
+		s = "GitHub Copilot service unavailable (HTTP " + strconv.Itoa(status) + ")"
+	}
+	if retried {
+		s += ", retried once"
+	}
+	return s
+}
+
+// mayRetryGateway reports whether a request that got a gatewayFailure, after
+// waiting this long in all, is worth sending once more. The client has had no
+// part of an answer (early commit sends only keepalives), and the bytes are
+// still held. Not when the client is gone, not once half the time allowed for
+// the headers has passed, and not for images, as in mayResend.
+func (s *server) mayRetryGateway(ctx context.Context, ri *reqInfo, waited time.Duration) bool {
+	limit := s.headerLimit(ri)
+	return ctx.Err() == nil && ri.ep != epImages && (limit <= 0 || waited < limit/2)
+}
+
+// noteGatewayRetry counts and logs a request sent again after a gatewayFailure.
+func (s *server) noteGatewayRetry(ri *reqInfo, status int, waited time.Duration) {
+	s.stats.attempts.add("gateway_retry")
+	logEvent("Copilot gateway failure, request resent", "model", ri.upModel, "status", strconv.Itoa(status), "waited_ms", strconv.FormatInt(waited.Milliseconds(), 10))
 }
 
 // headerLimit is how long ri may wait for response headers; 0: no limit.

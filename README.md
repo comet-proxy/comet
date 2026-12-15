@@ -167,9 +167,12 @@ comet's own limits answer too: 503 when the server is full
 (`COMET_MAX_CONCURRENCY`, `COMET_BODY_BUDGET`), and, if
 `COMET_ACCOUNT_CONCURRENCY` is set (off by default), 429 with `Retry-After: 1`
 when one token already has that many requests in progress; the access log tells that 429 from Copilot's (`tries=0`).
-comet retries on the same account in four cases: an OAuth 401 (it switches to,
+comet retries on the same account in five cases: an OAuth 401 (it switches to,
 or repeats, the exchange first), a stale encrypted reasoning item, a 400 caused
-by an image, and a connection that broke before any response headers.
+by an image, a connection that broke before any response headers, and a 502,
+503 or 504 from GitHub's frontend (an HTML or plain-text body, not Copilot's
+JSON error). If that fails again, the client gets a short fixed message with
+the same status instead of GitHub's HTML page.
 comet sends `X-Initiator: agent` when the last turn is a tool result rather than
 user input, matching what Copilot's own clients send.
 

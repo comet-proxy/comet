@@ -281,7 +281,8 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, ep endpoint) (*cl
 | 推理 401，PAT 账号 | 丢弃缓存的凭据，把上游 401 交给客户端 |
 | 推理 401 且响应体含 `does not belong to this connection` | 不是凭据问题，剥离后重发一次，见 5.4 |
 | 400，请求体里有图片 | 清洗图片后重发一次，见 12.6 |
-| 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试 |
+| 402、403、429、5xx | 原样交给客户端（含 `Retry-After` 等限流头），不重试；下一行除外 |
+| 502、503、504 且响应体不是 JSON（GitHub 前端的 HTML「Unicorn!」页、`Upstream service temporarily unavailable` 之类的文字，`gatewayFailure`） | 同一份字节重发一次，计入 `attempts` 的 `gateway_retry`；时限、`/images` 不重发、客户端已断开不重发，同连接断开那一行。再失败回原状态码，正文换成固定措辞（`gatewayText`，如 `GitHub Copilot gateway timeout (HTTP 504 from Copilot's frontend), retried once`），按入口协议的错误格式；原响应体截断后只进访问日志。JSON 错误体是 Copilot 自己的，原样交给客户端 |
 | 400 且错误码是 `model_not_supported` | 原样交给客户端 |
 | 其它 4xx（400、404、413、422 等） | 请求本身的问题，原样返回客户端，不重试；可选抽样见 12.8 |
 | 等响应头时连接断了（`connBroke`：读写错误、EOF、HTTP/2 探活失败） | 同一份字节重发一次，计入 `attempts` 的 `conn_broke`；再断就回 502。两次合计不超过响应头时限，已经等了一半以上时不重发。`/images` 不重发（可能已经生成并计费）；其他请求也可能已经被 Copilot 处理过、重发再计一次费，和客户端收到 502 后自己重试一样 |

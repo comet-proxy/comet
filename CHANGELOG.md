@@ -7,6 +7,20 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- When GitHub's frontend in front of the Copilot API fails, Copilot answers
+  502, 503 or 504 with GitHub's HTML error page or a line of text. comet now
+  sends such a request once more (counted as
+  `comet_upstream_attempts_total{result="gateway_retry"}`), and if it fails
+  again answers the same status with a short fixed message in the entry
+  protocol's error shape (Gemini: `DEADLINE_EXCEEDED` for 504, `UNAVAILABLE`
+  for 502 and 503) instead of the whole page. The start of the page stays in
+  the access log. A JSON error from Copilot is passed on unchanged and not
+  retried. Not retried: image requests, a client that has gone away, and a
+  request that has used half its time for response headers. Follow-up requests
+  after a Gemini web search do the same.
+
 ## [0.10.0] - 2026-12-14
 
 No configuration changes are needed. One token is no longer limited to 128 requests in progress; a value you set for `COMET_ACCOUNT_CONCURRENCY` still applies.

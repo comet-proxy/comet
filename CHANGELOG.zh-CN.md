@@ -7,6 +7,16 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+### 修复
+
+- Copilot API 前面的 GitHub 前端出错时，Copilot 回 502、503 或 504，响应体是 GitHub 的
+  HTML 错误页或一行文字。现在 comet 会把这样的请求再发一次（计入
+  `comet_upstream_attempts_total{result="gateway_retry"}`），再失败就按入口协议的错误
+  格式回同样的状态码和一句固定说明（Gemini：504 为 `DEADLINE_EXCEEDED`，502、503 为
+  `UNAVAILABLE`），不再把整页 HTML 交给客户端。页面开头仍记在访问日志里。Copilot
+  自己的 JSON 错误原样转发，不重试。不重试的情况：图片请求、客户端已经断开、等响应头已经用掉
+  一半时限。Gemini 联网搜索之后的后续请求同样处理。
+
 ## [0.10.0] - 2026-12-14
 
 不需要改配置。一个 token 不再限制最多 128 个请求在途；自己设过 `COMET_ACCOUNT_CONCURRENCY` 的，仍按设的值。
