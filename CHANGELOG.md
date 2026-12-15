@@ -7,6 +7,10 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-15
+
+No configuration changes are needed. Stream continuation is off until you set `COMET_STREAM_CONTINUE=1`; the gateway-error retry is always on.
+
 ### Added
 
 - `COMET_STREAM_CONTINUE` (default off): when Copilot cuts a Gemini stream after
@@ -538,7 +542,8 @@ First release: a GitHub Copilot reverse proxy in one static binary.
 - `install.sh`: downloads a release for linux/darwin amd64/arm64, verifies
   `SHA256SUMS`, and with `--systemd` sets up the units.
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/comet-proxy/comet/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/comet-proxy/comet/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/comet-proxy/comet/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1

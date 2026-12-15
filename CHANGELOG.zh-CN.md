@@ -7,6 +7,10 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-15
+
+不需要改任何配置。断流续写默认关闭，设 `COMET_STREAM_CONTINUE=1` 才打开；网关错误重试始终生效。
+
 ### 新增
 
 - `COMET_STREAM_CONTINUE`（默认关）：Copilot 在已经发出正文之后掐断 Gemini 流时（约 10.5 分钟处的
@@ -447,7 +451,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 - `install.sh`：下载 linux/darwin amd64/arm64 的发布包，校验 `SHA256SUMS`，加 `--systemd`
   时装好单元。
 
-[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/comet-proxy/comet/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/comet-proxy/comet/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/comet-proxy/comet/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/comet-proxy/comet/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/comet-proxy/comet/compare/v0.8.0...v0.8.1
