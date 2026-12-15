@@ -266,8 +266,13 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *client
 	s.dispatch(w, r, ri, bb, &le, start)
 }
 
-// serveGemini writes a successful upstream response in Gemini form.
-func (s *server) serveGemini(w http.ResponseWriter, resp *http.Response, cancel func(), ri *reqInfo, le *logEntry, start time.Time, a *account) {
+// serveGemini writes a successful upstream response in Gemini form. cont is
+// the stream's continuation state (nil: off), bb the body it holds for it
+// (nil: none), released here.
+func (s *server) serveGemini(w http.ResponseWriter, r *http.Request, resp *http.Response, cancel func(), ri *reqInfo, le *logEntry, start time.Time, a *account, cont *streamCont, bb *bodyBuf) {
+	if bb != nil {
+		defer bb.release()
+	}
 	defer cancel()
 	defer resp.Body.Close()
 	a.inflight.Add(1)
@@ -297,7 +302,21 @@ func (s *server) serveGemini(w http.ResponseWriter, resp *http.Response, cancel 
 		}
 		_ = st.rc.Flush()
 		f := newGemStream(g, array, ri.upModel, ri.requestID)
+		if cont != nil {
+			f.cont, f.stopUp = cont, cancel
+			if bb != nil {
+				cont.prompt = func() int64 { return int64(estimateTokensLow(bb.b)) }
+			}
+		}
 		err := s.relay(st, resp.Body, true, cancel, f)
+		if f.state == gsBreak {
+			resp.Body.Close()
+			cancel()
+			err = s.continueGemini(r, st, f, ri, le, a, bb, err)
+		}
+		if cont != nil {
+			le.cont = strings.Join(cont.events, ",")
+		}
 		le.out = st.written
 		s.stats.streamBytes.Add(uint64(st.written))
 		le.setGemUsage(f.usage)

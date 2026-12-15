@@ -89,6 +89,11 @@ type Config struct {
 	SearchContext string
 	SearchEffort  string
 
+	StreamContinue        bool          // Gemini: continue a stream Copilot cut after text went out (streamcont.go)
+	StreamContinueModels  string        // upstream models it is on for, comma separated; "*": all
+	StreamContinueMaxAge  time.Duration // not for streams older than this; 0: no limit
+	StreamContinueMaxBody int64         // not for request bodies larger than this (held for the whole stream)
+
 	UserAgent        string
 	UserAgentSet     bool // COMET_USER_AGENT given: pinned, no auto-update
 	ClientAutoUpdate bool // follow the CLI's stable releases (clientver.go)
@@ -438,6 +443,12 @@ func loadConfig(args []string) (*Config, error) {
 		SearchTimeout:    envDur("COMET_SEARCH_TIMEOUT", 60*time.Second),
 		SearchContext:    env("COMET_SEARCH_CONTEXT_SIZE", "low"),
 		SearchEffort:     env("COMET_SEARCH_REASONING_EFFORT", "low"),
+
+		StreamContinue:        envBool("COMET_STREAM_CONTINUE", false),
+		StreamContinueModels:  env("COMET_STREAM_CONTINUE_MODELS", defContModels),
+		StreamContinueMaxAge:  envDur("COMET_STREAM_CONTINUE_MAX_AGE", 25*time.Minute),
+		StreamContinueMaxBody: envSize("COMET_STREAM_CONTINUE_MAX_BODY", 8<<20),
+
 		UserAgent:        env("COMET_USER_AGENT", defUserAgent),
 		UserAgentSet:     env("COMET_USER_AGENT", "") != "",
 		ClientAutoUpdate: envBool("COMET_CLIENT_AUTOUPDATE", true),
@@ -503,7 +514,7 @@ func (c *Config) features() string {
 		name string
 	}{{c.ContextErrors, "context_errors"}, {c.ContextCheck, "context_check"}, {c.DocxText, "docx_text"},
 		{c.EarlyCommit > 0, "early_commit"}, {c.ToolResultImages, "tool_result_images"}, {c.ImageShrink, "image_shrink"}, {c.ImageTrim, "image_trim"}, {c.ImageClean, "image_clean"},
-		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.SVGRender, "svg_render"}, {c.WebSearch, "web_search"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
+		{c.VideoFrames, "video_frames"}, {c.FetchURLs, "fetch_urls"}, {c.SVGRender, "svg_render"}, {c.WebSearch, "web_search"}, {c.StreamContinue, "stream_continue"}, {c.CaptureDir != "", "capture"}, {c.SharedDir != "", "shared_cache"}} {
 		if x.on {
 			f = append(f, x.name)
 		}

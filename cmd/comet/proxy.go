@@ -29,6 +29,7 @@ type logEntry struct {
 	maxOut                             int64  // output limit the request set
 	finish                             string // finish / stop reason
 	cut                                string // how a passthrough stream ended before its last event (cutReason)
+	cont                               string // stream continuation events (streamcont.go)
 	err                                string
 }
 
@@ -305,9 +306,15 @@ retry:
 			s.serveGeminiSearch(w, r, resp, cancel, ri, le, start, a, bb)
 			return
 		}
+		// a stream that may be continued keeps its body (gemini_cont.go)
+		cont := s.newGemCont(r, ri, bb, start)
+		var cb *bodyBuf
+		if cont != nil && cont.deny == "" {
+			held, cb = false, bb
+		}
 		releaseHeld() // no more retries: free the body as soon as the transport is done with it
 		if ri.gem != nil {
-			s.serveGemini(w, resp, cancel, ri, le, start, a)
+			s.serveGemini(w, r, resp, cancel, ri, le, start, a, cont, cb)
 		} else {
 			s.serveSuccess(w, resp, cancel, ri, le, start, a)
 		}

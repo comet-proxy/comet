@@ -332,6 +332,7 @@ const (
 	gsFinished
 	gsDone
 	gsRound // ended in web_search calls: another round follows (search.go)
+	gsBreak // broke after text was sent: a continuation follows (gemini_cont.go)
 )
 
 type gemCallAcc struct {
@@ -428,6 +429,12 @@ type gemStream struct {
 	searchOK  bool     // a search round may still start
 	prior     gemUsage // usage of finished rounds (+ search tokens)
 	grounding []byte   // final candidate's groundingMetadata member
+
+	// stream continuation (gemini_cont.go); nil: off
+	cont      *streamCont
+	contCause string // why the state is gsBreak: "break" or "mismatch"
+	stopUp    func() // cancels the upstream response being read
+	scratch   []byte
 }
 
 const maxStreamLine = 4 << 20
@@ -520,6 +527,9 @@ func (t *gemStream) quotedIDs() ([]byte, []byte) {
 
 // partChunk writes one chunk holding a single text part.
 func (t *gemStream) textChunk(lit []byte, thought bool) {
+	if t.cont != nil && !thought && t.contText(lit) {
+		return
+	}
 	if t.g.searchName != "" && !thought && len(t.roundText) < 1<<20 {
 		t.roundText = append(t.roundText, lit[1:len(lit)-1]...)
 	}
@@ -548,7 +558,7 @@ func (t *gemStream) feed(chunk []byte) []byte {
 		t.line = append(t.line, chunk...)
 		data = t.line
 	}
-	for t.state != gsDone && t.state != gsRound {
+	for !t.halted() {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
 			break
@@ -557,7 +567,7 @@ func (t *gemStream) feed(chunk []byte) []byte {
 		data = data[i+1:]
 		t.handleLine(line)
 	}
-	if t.state == gsDone || t.state == gsRound {
+	if t.halted() {
 		t.line = t.line[:0]
 		return t.out
 	}
@@ -582,7 +592,9 @@ func (t *gemStream) handleLine(line []byte) {
 		return
 	}
 	if string(payload) == "[DONE]" {
-		t.finishStream(true)
+		if t.contResolve() {
+			t.finishStream(true)
+		}
 		return
 	}
 	var m [5]member
@@ -593,6 +605,10 @@ func (t *gemStream) handleLine(line []byte) {
 		msg := strValue(payload, field(payload, m[4].value, "message"))
 		if msg == "" {
 			msg = clip(payload[m[4].value.start:m[4].value.end], 300)
+		}
+		if t.cont != nil && serverError(payload, m[4].value) {
+			t.broke(502, "upstream error: "+msg)
+			return
 		}
 		t.fail(502, "upstream error: "+msg)
 		return
@@ -613,11 +629,14 @@ func (t *gemStream) handleLine(line []byte) {
 		}
 	}
 	if u := parseUsage(payload, m[3].value); u.ok {
+		if t.cont != nil && t.cont.live {
+			u = t.contUsage(u)
+		}
 		t.usage = u
 	}
 	forEachElem(payload, m[2].value, func(c span) bool {
 		t.choice(payload, c)
-		return t.state != gsDone
+		return !t.halted()
 	})
 }
 
@@ -632,11 +651,14 @@ func (t *gemStream) choice(b []byte, c span) {
 		t.sig = append(t.sig[:0], b[s.start:s.end]...)
 		t.sigUsed = false
 	}
-	if s := dm[1]; isString(b, s) && len(interior(b, s)) > 0 && t.g.includeThoughts {
+	if s := dm[1]; isString(b, s) && len(interior(b, s)) > 0 && t.g.includeThoughts && (t.cont == nil || !t.cont.live) {
 		t.textChunk(b[s.start:s.end], true)
 	}
 	if s := dm[2]; isString(b, s) && len(interior(b, s)) > 0 {
 		t.textChunk(b[s.start:s.end], false)
+		if t.halted() {
+			return
+		}
 	}
 	forEachElem(b, dm[3], func(k span) bool {
 		var km [3]span
@@ -674,8 +696,14 @@ func (t *gemStream) choice(b []byte, c span) {
 		t.fail(502, "upstream tool call arguments too large")
 		return
 	}
+	if t.cont != nil && t.cont.pending && t.anyReadyCall() && !t.contResolve() {
+		return
+	}
 	t.sendReadyCalls()
 	if f := mapFinish(strValue(b, cm[2])); f != "" {
+		if !t.contResolve() {
+			return
+		}
 		t.flushCalls()
 		t.finish = mergeFinish(t.finish, f)
 		t.state = gsFinished
@@ -731,6 +759,9 @@ func (t *gemStream) writeCalls(calls []*gemCallAcc) {
 			id = randCallID()
 		}
 		pw.call(id, t.g.clientName(c.name), validArgs(c.args), sig)
+		if t.cont != nil {
+			t.cont.sentCall(c.args)
+		}
 	}
 	if pw.n == 0 {
 		pw.text([]byte(`""`), false, nil)
@@ -812,11 +843,18 @@ func (t *gemStream) flushCalls() {
 // finishStream writes the closing chunk (finishReason + usage, once).
 func (t *gemStream) finishStream(done bool) {
 	switch t.state {
-	case gsDone, gsRound:
+	case gsDone, gsRound, gsBreak:
 		return
 	case gsStart, gsOpen:
 		if !done && !t.usage.ok {
+			if t.cont != nil {
+				t.broke(502, "upstream stream ended unexpectedly")
+				return
+			}
 			t.fail(502, "upstream stream ended unexpectedly")
+			return
+		}
+		if !t.contResolve() {
 			return
 		}
 		t.flushCalls()
@@ -916,7 +954,7 @@ func (t *gemStream) fail(status int, msg string) {
 
 func (t *gemStream) flush(err error) []byte {
 	t.out = t.out[:0]
-	if t.state == gsDone || t.state == gsRound {
+	if t.halted() {
 		return t.out
 	}
 	if len(t.line) > 0 {
@@ -925,9 +963,14 @@ func (t *gemStream) flush(err error) []byte {
 		t.handleLine(bytes.TrimRight(line, "\r"))
 	}
 	switch {
-	case t.state == gsDone:
+	case t.state == gsDone || t.state == gsBreak:
+	case err == errIdle && t.cont != nil && t.cont.refuse() == "fn_call_end":
+		// silent after complete calls: the turn is whole (gemini_cont.go)
+		t.broke(504, "upstream stream idle timeout")
 	case err == errIdle:
 		t.fail(504, "upstream stream idle timeout")
+	case err != nil && t.cont != nil:
+		t.broke(502, "upstream stream failed: "+netWords(err, "Copilot"))
 	case err != nil:
 		// the read error may name comet's own address: le.err keeps it
 		t.fail(502, "upstream stream failed: "+netWords(err, "Copilot"))

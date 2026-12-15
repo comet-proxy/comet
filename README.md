@@ -133,6 +133,10 @@ DESIGN.md section 11 has the full mapping.
   return a 400 instead.
 - Errors use Gemini's shape. A 402 (quota exhausted) is reported as 429
   `RESOURCE_EXHAUSTED`.
+- Copilot cuts long Gemini streams at about 10.5 minutes. With
+  `COMET_STREAM_CONTINUE=1` comet asks the model to continue from the text already
+  sent and splices the rest into the same stream, billed as one request
+  ([details](docs/configuration.md#stream-continuation)).
 
 ## Tokens
 

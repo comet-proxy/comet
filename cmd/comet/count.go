@@ -13,6 +13,22 @@ import (
 // counted at ~4 ASCII bytes per token or 1 token per non-ASCII rune, plus 4
 // per message; large base64-looking strings count as one image.
 func estimateTokens(b []byte) int {
+	return estimateTokensWith(b, stringTokens)
+}
+
+// estimateTokensLow is estimateTokens on the low side (tokensLow per
+// string, a long base64 string one small image): a prompt count comet makes
+// up for the client's usage (gemini_cont.go).
+func estimateTokensLow(b []byte) int {
+	return estimateTokensWith(b, func(s []byte) int {
+		if len(s) > 8192 && looksBase64(s[:512]) {
+			return 85
+		}
+		return int(tokensLow(string(s)))
+	})
+}
+
+func estimateTokensWith(b []byte, strTokens func([]byte) int) int {
 	tokens := 0
 	messages := 0
 	i := 0
@@ -34,7 +50,7 @@ func estimateTokens(b []byte) int {
 				i = end
 				continue
 			}
-			tokens += stringTokens(b[i+1 : end-1])
+			tokens += strTokens(b[i+1 : end-1])
 			i = end
 			continue
 		case '{', '[':

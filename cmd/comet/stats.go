@@ -56,6 +56,7 @@ type stats struct {
 	attempts     counterVec // result
 	tokenRefresh counterVec
 	streamCuts   counterVec // "endpoint reason": passthrough streams that ended before their last event (cutReason)
+	streamConts  counterVec // "endpoint event": stream continuation (streamcont.go)
 	retries      atomic.Uint64
 
 	contextErrors   atomic.Uint64 // upstream over-limit errors rewritten
@@ -113,6 +114,7 @@ func (s *server) serveStats(w http.ResponseWriter) {
 		"attempts":        s.stats.attempts.snapshot(),
 		"token_refresh":   s.stats.tokenRefresh.snapshot(),
 		"stream_cuts":     s.stats.streamCuts.snapshot(),
+		"stream_continue": s.stats.streamConts.snapshot(),
 		"accounts":        s.clients.count(),
 		"features":        s.featureStats(),
 
@@ -313,6 +315,9 @@ func (s *server) logAccess(le *logEntry) {
 	}
 	if le.cut != "" {
 		b = appendKV(b, "cut", le.cut)
+	}
+	if le.cont != "" {
+		b = appendKV(b, "cont", le.cont)
 	}
 	if le.err != "" {
 		b = appendKV(b, "err", le.err)

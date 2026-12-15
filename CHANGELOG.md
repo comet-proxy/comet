@@ -7,6 +7,18 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `COMET_STREAM_CONTINUE` (default off): when Copilot cuts a Gemini stream after
+  text went out (an `RST_STREAM` about 10.5 minutes in, or a lost connection),
+  comet asks the model to continue from the text already sent and splices the rest
+  into the same stream, billed as one uninterrupted request. A stream cut after
+  complete function calls ends as a completed turn. On for
+  `COMET_STREAM_CONTINUE_MODELS` (by default the Gemini models it was verified
+  on); `cont=` on the access line, `stream_continue` in `/stats`,
+  `comet_stream_continue_total` in `/metrics`. See
+  [docs/configuration.md](docs/configuration.md#stream-continuation).
+
 ## [0.10.0] - 2026-12-14
 
 No configuration changes are needed. One token is no longer limited to 128 requests in progress; a value you set for `COMET_ACCOUNT_CONCURRENCY` still applies.

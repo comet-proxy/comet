@@ -27,7 +27,7 @@
 | `COMET_DRAIN_IDLE` | `5s`（`comet@.service` 里是 `15s`） | 退出时，在这段时间内给已有长连接上的请求回 `Connection: close`，让客户端自己弃用这些连接，避免和服务端关闭空闲连接撞上；没有空闲连接时提前结束。只在 socket 激活时生效（comet 自己占端口时缩到 1 秒，因为这期间新连接会被拒绝） |
 | `COMET_DRAIN_TIMEOUT` | `60s`（`comet@.service` 里是 `10m`） | 退出时等待在途请求的时间，到时强制断开。单实例时新连接要排队等这么久；双实例（`comet swap`）时由另一个实例接新连接，所以可以设得长 |
 | **日志** | | |
-| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求。chat、Responses、messages 的流没有以最后一个事件结束、comet 补了错误时，有 `cut`（`eof`、`reset`、`idle`、`no_events`），`/stats` 里的 `stream_cuts` 统计这类请求。comet 因 `COMET_ACCOUNT_CONCURRENCY` 自己拒绝的请求是 `status=429 tries=0 err="account concurrency limit"` |
+| `COMET_LOG` | `access` | `access`、`error` 或 `off`（logfmt 格式）。访问日志每行有 `status`、`tries`、`ttfb_ms`（上游响应头时间）、`dur_ms`、字节数；从响应里读出的 `in_tok`、`out_tok`、`cached_tok`、`reason_tok` 和 `finish`（结束原因，比如 `length`、`max_tokens`、`incomplete`、`MAX_TOKENS`）；以及请求设定的输出上限 `max_out`。对照 `finish` 和 `max_out` 就能看出回答是不是写满上限被截断，`/stats` 里的 `truncated_outputs` 统计这类请求。chat、Responses、messages 的流没有以最后一个事件结束、comet 补了错误时，有 `cut`（`eof`、`reset`、`idle`、`no_events`），`/stats` 里的 `stream_cuts` 统计这类请求。开着 `COMET_STREAM_CONTINUE` 的 Gemini 流断过时，有 `cont`（流续写的事件）。comet 因 `COMET_ACCOUNT_CONCURRENCY` 自己拒绝的请求是 `status=429 tries=0 err="account concurrency limit"` |
 | `COMET_LOG_FILE` | – | 日志写入这个文件而不是 stderr（systemd 下 stderr 由 journald 管理） |
 | `COMET_LOG_MAX_SIZE` | `64MiB` | 文件写到这个大小就轮转，最小 1 MiB |
 | `COMET_LOG_MAX_FILES` | `5` | 保留的轮转文件数（`comet.log.1` 到 `.5`），更旧的删除，日志总量不超过约（份数+1）×大小。`SIGHUP` 会重新打开文件，方便配合外部 logrotate。双实例（`comet@a`、`comet@b`）时用 journald，或者每个实例一个文件：两个进程不能轮转同一个文件 |
@@ -64,6 +64,11 @@
 | `COMET_SEARCH_TIMEOUT` | `60s` | 单次搜索的超时 |
 | `COMET_SEARCH_CONTEXT_SIZE` | `low` | `web_search` 的 `search_context_size`：`low`、`medium` 或 `high` |
 | `COMET_SEARCH_REASONING_EFFORT` | `low` | 搜索模型的推理强度 |
+| **流续写** | | |
+| `COMET_STREAM_CONTINUE` | `0` | Gemini：Copilot 在已经发出正文之后掐断流时，在同一条客户端流里接着写（见下文） |
+| `COMET_STREAM_CONTINUE_MODELS` | `gemini-4-carbon,gemini-4-neon,gemini-4-hydrogen` | 对哪些上游模型开启，逗号分隔；`*` 表示全部 |
+| `COMET_STREAM_CONTINUE_MAX_AGE` | `25m` | 请求开始超过这么久的流不再续写；`0` 不限 |
+| `COMET_STREAM_CONTINUE_MAX_BODY` | `8MiB` | 翻译后的请求体超过这么大的不续写（整条流期间都留着它，计入 `COMET_BODY_BUDGET`） |
 | **上游身份**（内置值过时后覆盖） | | |
 | `COMET_USER_AGENT` | Copilot CLI 的 UA（`copilot/1.0.123 ...`） | 设置后整个 UA 固定，不再自动更新版本 |
 | `COMET_CLIENT_AUTOUPDATE` | `1` | UA 里的版本和 `X-GitHub-Api-Version` 跟随 Copilot CLI 的稳定版（见下文）；`0` 固定用内置值 |
@@ -110,6 +115,7 @@ UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 c
 | SVG 图片 | 始终 / `COMET_SVG_RENDER` | 文本开 / 渲染关 | Copilot 只收位图，所以 Gemini 入口的 `image/svg+xml`（内联、工具结果里、下载的）不会作为图片发出。小 SVG（不超过 32 KiB、UTF-8、不含内嵌位图、不是以路径数据为主）直接以源码作为文本发送，模型读得懂。开启 `COMET_SVG_RENDER` 后，其余 SVG 用 ffmpeg 的 librsvg 渲染成白底 PNG，长边 1024 px，宽高比取自 `viewBox`（或绝对单位的 `width`/`height`）。每次渲染限制 1.2 GB 地址空间、10 秒超时，最多同时 2 个，每个请求合计 15 秒，滤镜链或超大内嵌图片会很快失败而不是吃掉几 GB 内存；外部引用（文件、URL）不会加载。两条路都走不了的 SVG 按不支持的内容处理（开启 `COMET_STRIP_PARTS` 时换成说明）。 |
 | 下载 `fileData` 链接 | `COMET_FETCH_URLS` | 关 | 下载 http(s) 链接的 `fileData`，按内联数据处理：图片、视频（配合抽帧）、docx、文本和 JSON。这会让 comet 去访问客户端指定的地址，所以要手动开启。内网、回环、链路本地和 CGNAT 地址在建立连接时拦截，重定向和 DNS 重绑定也在拦截范围内。限额：单个文件 `COMET_FETCH_MAX_BYTES`，每个请求最多 10 个文件、合计 64 MiB。链接的查询串不会写进日志，也不会出现在发给模型的说明里。 |
 | 联网搜索 | `COMET_WEB_SEARCH` | 关 | 每次搜索都是一次额外的 Copilot 请求，消耗额度和时间。 |
+| 流续写 | `COMET_STREAM_CONTINUE` | 关 | 见下文。符合条件的请求体整条流期间都要留着，每次续写是一次额外的 Copilot 请求。 |
 | 失败请求抽样 | `COMET_CAPTURE_DIR` | 关 | 文件里是完整的提示词，可能涉及隐私，要不要落盘应由你决定。请求头（API key、token）和 URL 查询串从不保存。按失败类型限频，客户端反复重试同一个坏请求也只会留下几份；目录按文件数和总大小封顶。只在失败路径上工作，由后台协程写盘，队列满了就丢弃这份样本。Gemini 请求存的是翻译后的 chat 请求，也就是 Copilot 实际拒绝的那份。multipart 的图片编辑请求不存（文件是 JSON）。 |
 
 ### 联网搜索
@@ -120,6 +126,19 @@ UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 c
 - 用量是各轮之和，搜索模型消耗的 token 计入 `promptTokenCount`。
 - Codex 的 `POST /v1/alpha/search` 也用同样的方式搜索。
 - 如果客户端自己声明了名为 `web_search` 的函数，comet 注入的那个改名为 `comet_web_search`。
+
+### 流续写
+
+Copilot 会把很长的 Gemini 流掐掉（HTTP/2 `RST_STREAM CANCEL`），到它的连接偶尔也会在流中间断开。在一个经内部代理接入的生产部署上实测（2026-12-15）：掐断发生在请求开始后约 10 分 31 秒，全都在这个时刻前后几十毫秒以内，文档里没有写。这时客户端已经收了约 10 分钟、约 1.4 万 token 的回答，剩下的部分换成了一个错误。开启 `COMET_STREAM_CONTINUE=1` 后，comet 把请求再发一次，末尾加一条 assistant 消息放已经发出的正文（prefill），把模型接着写的内容接进同一条流：客户端看到的是一个没有断过的回答。
+
+- **实测**（同样的算法放在 comet 前面，第一个小时）：所有已经有正文的断流都接上了，没有失败的。续写在断流后 6～26 秒开始输出（最长 57 秒），客户端只多等几秒，不用再重试十分钟。
+- **成本**：不续写时客户端只能整个重来：第一次的提示词（该样本平均约 8.7 万 token）和已经生成的约 1.4 万输出 token 白费了，重新生成约 1.9 万 token 又要十分钟左右，重试很可能再被掐。续写只生成剩下的部分（约 5 千 token），额外的开销是每次续写把提示词加上已发出的正文再作为输入发一次。
+- **计费**：客户付的和一次没断的请求一样：被掐断的那段没有用量，续写报的用量会改写（prompt 减去 prefill 的偏高估算，cached 不超过它；candidates 是续写前已发出正文的偏低估算加上续写自己的）。续写的 `maxOutputTokens` 减去已发出内容的偏低估算。
+- **函数调用**：已经发出完整函数调用之后断了的流（被 Copilot 掐断，或者调用之后 `COMET_STREAM_IDLE_TIMEOUT` 内没有数据），现在按正常结束的一轮收尾（`finishReason` 为 `STOP`），不再是错误。还没完整的调用丢掉。
+- **接缝**：prefill 停在最后一个词的边界上，模型要把这个词剩下的部分重写一遍，comet 核对后丢掉。模型换了说法时（该样本里 18 次中约 7 次），再发一次续写，把整段正文作为 prefill，这些全都接上了。续写从头又答了一遍的不用，客户端收到原来的错误。
+- **为什么放在 comet**：比放在前面的代理少一跳、延迟更低，所有 comet 的客户端都受益。
+
+续写里的思考内容不转发；`responseId`、`modelVersion` 保持第一条流的。不续写的情况：结构化输出（`responseMimeType` 为 JSON）、联网搜索请求、非流式请求、不在 `COMET_STREAM_CONTINUE_MODELS` 里的模型（默认列的是实测过 prefill 续写的模型）、超过 `COMET_STREAM_CONTINUE_MAX_AGE` 的流、客户端已经走了，以及每个请求超过 2 次断流。续写请求是 agent 轮次（`X-Initiator: agent`）。chat 和 messages 的流不续写：没有证据表明 Copilot 会掐它们，也没验证过 prefill 在那里管用。访问日志里有 `cont`（发生了什么，比如 `joined_overlap`、`mismatch,joined_exact`、`fn_call_end`、`restart`、`limit`、`model`），`/stats` 的 `stream_continue` 按同样的事件计数（每发一个续写请求记一次 `sent`）。
 
 ## 监控
 
@@ -132,6 +151,7 @@ UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 c
 | `comet_retries_total` | counter | `retries` | 同一账号上第一次之后的重试 |
 | `comet_token_refresh_total{result}` | counter | `token_refresh` | Copilot token 的换取 |
 | `comet_stream_cuts_total{endpoint,reason}` | counter | `stream_cuts` | 没有以最后一个事件结束的流 |
+| `comet_stream_continue_total{endpoint,event}` | counter | `stream_continue` | 流续写的事件 |
 | `comet_stream_bytes_total` | counter | `stream_bytes` | 转发的流式字节数 |
 | `comet_feature_total{event}` | counter | `features` | 可选功能的计数 |
 | `comet_inflight`、`comet_accounts`、`comet_body_budget_bytes` | gauge | `inflight`、`accounts`、`body_budget_use` | 在途请求；缓存的客户端账号数；占用的请求体字节 |
