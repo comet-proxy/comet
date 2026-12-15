@@ -7,11 +7,6 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
-### 修复
-
-- `/v1/images/edits`：前导部分以单独 LF 结尾的畸形 multipart 请求体，可能被读出一个 mime/multipart
-  读不到的 `model` 字段；现在这类请求体不读出模型，与 mime/multipart 一致。
-
 ## [0.11.0] - 2026-12-15
 
 不需要改任何配置。断流续写默认关闭，设 `COMET_STREAM_CONTINUE=1` 才打开；网关错误重试始终生效。
@@ -38,6 +33,10 @@ comet 的主要变更都记在这里，新版本在前。格式参照
   已经用掉一半时限。Gemini `googleSearch` 背后的联网搜索请求和之后的后续请求同样处理，
   后续请求最终失败时回网关的状态码，不再是 502。`COMET_STREAM_CONTINUE` 的每个续写请求也是
   这样，之后才轮到续写自己的等待和下一次尝试。
+
+- `/v1/images/edits`：comet 只在 mime/multipart 读到同一个 `model` 字段时才读出它。第一个分隔行前以单独
+  LF 结尾的前导行现在按 mime/multipart 的方式读，头部行里有单独 LF 的请求体不再读，第一个分隔行必须在前
+  4 KiB 内开始；否则畸形请求体可能被读出一个 mime/multipart 读不到的模型。
 
 ## [0.10.0] - 2026-12-14
 

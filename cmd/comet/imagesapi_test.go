@@ -539,6 +539,8 @@ func TestMultipartModelMatchesMime(t *testing.T) {
 		"LF preamble":       "\n--B\r\n--B\r\n" + md + "\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n--B----B",
 		"LF preamble empty": "\n--B\r\n--B\r\n" + md + "\r\n\r\n\r\n\nfake\r\n\r\n\r\n--B--",
 		"LF preamble close": "x\n--B--\r\n--B\r\n" + md + "m1\r\n--B--",
+		"LF header block":   "--B\r\nX: y\n\nfoo\r\n" + md + "m1\r\n--B--",
+		"LF header delim":   "\n--B\r\nX: y\n--B\r\n" + md + "m1\r\n--B--",
 		"long preamble":     strings.Repeat("x", 5000) + "\r\n--B\r\n" + md + "m1\r\n--B--",
 	} {
 		if m, ok := goModel([]byte(body), "B"); ok && m != "" {
@@ -548,10 +550,24 @@ func TestMultipartModelMatchesMime(t *testing.T) {
 			t.Errorf("%s: model %q", name, got)
 		}
 	}
+	// a header line ended by a bare LF: mime/multipart reads the next line as
+	// a header (here the model's, so m1); this gives up rather than read m2
+	lf := "--B\r\nX: y\n" + md + "m1\r\n--B\r\n" + md + "m2\r\n--B--"
+	if m, ok := goModel([]byte(lf), "B"); !ok || m != "m1" {
+		t.Fatalf("LF header line: mime/multipart reads %q, %v", m, ok)
+	}
+	if got := multipartModel([]byte(lf), "B"); got != "" {
+		t.Errorf("LF header line: model %q", got)
+	}
+	// a boundary past RFC 2046's 70 characters is not read
+	long := strings.Repeat("B", 71)
+	if got := multipartModel([]byte("--"+long+"\r\n"+md+"m1\r\n--"+long+"--"), long); got != "" {
+		t.Errorf("long boundary: model %q", got)
+	}
 	// random bodies from pieces that sit near the edges: never a model that
 	// mime/multipart does not read
 	pieces := []string{"--B", "\r\n", "--B\r\n", "\r\n--B", "\r\n--B--", "--Bx", " ", "\t", "\n", "-", "x", "\r\n\r\n",
-		"Content-Disposition: form-data; name=\"model\"\r\n", "Content-Disposition: form-data; name=\"p\"\r\n", "m1", "fake"}
+		"Content-Disposition: form-data; name=\"model\"\r\n", "Content-Disposition: form-data; name=\"p\"\r\n", "m1", "fake", "X: y", "\n\n"}
 	var seed [1]byte
 	for n := 0; n < 20000; n++ {
 		var b []byte

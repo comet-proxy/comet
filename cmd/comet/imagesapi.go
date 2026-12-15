@@ -105,8 +105,10 @@ const (
 	mpMaxHeader = 8 << 10 // a part's header block
 	mpMaxModel  = 256     // the model field's value
 	mpMaxPad    = 256     // transport padding after a delimiter
-	// the preamble: a line as long as mime/multipart's 4 KB buffer fails it
+	// where the first delimiter must start: deliberately conservative, since
+	// mime/multipart only fails on a single preamble line past its 4 KB buffer
 	mpMaxPreamble = 4<<10 - 1
+	mpMaxBoundary = 70 // RFC 2046; mime/multipart fails on very long ones
 )
 
 var (
@@ -121,6 +123,9 @@ var (
 // of many tiny parts or a huge header costs a bounded amount. Delimiters are
 // recognised as mime/multipart does; where it would fail, this gives up.
 func multipartModel(body []byte, boundary string) string {
+	if len(boundary) > mpMaxBoundary {
+		return ""
+	}
 	delim := []byte("\r\n--" + boundary)
 	i, closed := -1, false
 	if bytes.HasPrefix(body, delim[2:]) { // no preamble
@@ -133,7 +138,8 @@ func multipartModel(body []byte, boundary string) string {
 	}
 	// the preamble: mime/multipart reads it line by line (lines end at LF), so
 	// the first delimiter is any line that starts "--boundary", after a bare
-	// LF too. A line past its buffer fails it: a long preamble is not read.
+	// LF too. It fails on a preamble line past its 4 KB buffer; this gives up
+	// sooner, when the first delimiter starts past mpMaxPreamble bytes.
 	pre := body[:min(len(body), mpMaxPreamble+len(delim)-2)] // a match starts in the first mpMaxPreamble bytes
 	for from := 0; i < 0; {
 		// bodyscan: bounded: the preamble, resuming after each hit
@@ -259,6 +265,9 @@ func isModelPart(hdr []byte) (model, ok bool) {
 			hdr = hdr[1:]
 		} else {
 			hdr = nil
+		}
+		if bytes.IndexByte(line, '\n') >= 0 {
+			return false, false // a bare LF: textproto ends the line or the block there
 		}
 		name, val, ok := bytes.Cut(line, []byte(":"))
 		if !ok || len(name) == 0 {
