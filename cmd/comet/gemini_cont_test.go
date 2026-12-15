@@ -78,6 +78,8 @@ func contHarness(t *testing.T, models string) *harness {
 	})
 }
 
+func init() { contRetryWait = 10 * time.Millisecond }
+
 // lastAssistant is the content of the trailing assistant message of a chat body, "" if none.
 func lastAssistant(t *testing.T, body []byte) (string, map[string]any) {
 	t.Helper()
@@ -114,10 +116,10 @@ func TestStreamContinueJoins(t *testing.T) {
 	if !strings.Contains(out, `"thoughtSignature":"SIG2"`) {
 		t.Fatalf("signature: %s", out)
 	}
-	// prompt 1000 - high(The waves crash)=5; candidates low(The waves crash while)=6
+	// prompt 1000 - high(The waves crash)=5; candidates low(The waves crash while)=3
 	// + 20 - high(while)=2; cached stays under the prompt
 	u := o.usage
-	if u["promptTokenCount"] != 995.0 || u["candidatesTokenCount"] != 24.0 || u["cachedContentTokenCount"] != 900.0 || u["totalTokenCount"] != 1019.0 {
+	if u["promptTokenCount"] != 995.0 || u["candidatesTokenCount"] != 21.0 || u["cachedContentTokenCount"] != 900.0 || u["totalTokenCount"] != 1016.0 {
 		t.Fatalf("usage %v", u)
 	}
 	chats := h.f.requests("/chat/completions")
@@ -125,7 +127,7 @@ func TestStreamContinueJoins(t *testing.T) {
 		t.Fatalf("requests %d", len(chats))
 	}
 	pre, req := lastAssistant(t, chats[1].body)
-	if pre != "The waves crash" || req["max_tokens"] != 8186.0 {
+	if pre != "The waves crash" || req["max_tokens"] != 8189.0 {
 		t.Fatalf("continuation body %s", chats[1].body)
 	}
 	if a, _ := lastAssistant(t, chats[0].body); a != "" {
@@ -333,5 +335,84 @@ func TestStreamContinueIdleAfterCall(t *testing.T) {
 	o := parseContOut(t, out)
 	if o.errs != 0 || o.calls != 1 || len(o.finishes) != 1 || o.finishes[0] != "STOP" {
 		t.Fatalf("%+v\n%s", o, out)
+	}
+}
+
+// A continuation that ends without adding anything is not an end: the client
+// gets the break's error, not a truncated answer marked complete.
+func TestStreamContinueEmptyIsNotEnd(t *testing.T) {
+	t.Parallel()
+	for name, cont := range map[string]reply{
+		"finish only":     sse(cFinish("c2", 100, 0, 0)),
+		"overlap only":    sse(cText("c2", "rest"), cFinish("c2", 100, 1, 0)),
+		"whitespace only": sse(cText("c2", "rest  "), cFinish("c2", 100, 1, 0)),
+	} {
+		h := contHarness(t, "*")
+		h.f.push("gho_aaa", cBroken(cText("c1", "The sea is rest")), cont)
+		_, out := gdo(t, h, contPath, contReq, nil)
+		o := parseContOut(t, out)
+		if o.errs != 1 || len(o.finishes) != 0 || strings.TrimSpace(o.text) != "The sea is rest" {
+			t.Fatalf("%s: %+v\n%s", name, o, out)
+		}
+		if !strings.Contains(h.logs.String(), "empty") {
+			t.Fatalf("%s: %s", name, h.logs.String())
+		}
+	}
+}
+
+// A server error event breaks the stream like a reset; the usage that comes
+// in the chunk that settles the seam is still rewritten with the overlap.
+func TestStreamContinueErrorEventAndUsageInSeamChunk(t *testing.T) {
+	t.Parallel()
+	h := contHarness(t, "*")
+	errEv := reply{status: 200, header: map[string]string{"Content-Type": "text/event-stream"},
+		chunks: []string{"data: " + cText("c1", "The waves crash while") + "\n\n" + `data: {"error":{"message":"boom","code":500}}` + "\n\n"},
+		hold:   make(chan struct{})} // left open: comet must not wait for it
+	last := `{"id":"c2","choices":[{"index":0,"delta":{"content":"while below."},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":20}}`
+	h.f.push("gho_aaa", errEv, sse(last))
+	_, out := gdo(t, h, contPath, contReq, nil)
+	o := parseContOut(t, out)
+	if o.text != "The waves crash while below." || o.errs != 0 {
+		t.Fatalf("%+v\n%s", o, out)
+	}
+	// candidates: low(The waves crash while)=3 + 20 - high(while)=2
+	if o.usage["candidatesTokenCount"] != 21.0 || o.usage["promptTokenCount"] != 995.0 {
+		t.Fatalf("usage %v", o.usage)
+	}
+}
+
+// Over COMET_STREAM_CONTINUE_BUDGET the body is not held and the stream
+// behaves as with the feature off.
+func TestStreamContinueBudget(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, []string{"gho_aaa"}, func(c *Config) {
+		c.StreamContinue, c.StreamContinueModels, c.StreamContinueBudget = true, "*", 10
+	})
+	h.f.push("gho_aaa", cBroken(cText("c1", "One two ")))
+	_, out := gdo(t, h, contPath, contReq, nil)
+	if o := parseContOut(t, out); o.errs != 1 || len(h.f.requests("/chat/completions")) != 1 {
+		t.Fatalf("%+v", o)
+	}
+	if !strings.Contains(h.logs.String(), "cont=budget") || h.s.contHeld.Load() != 0 {
+		t.Fatalf("held %d: %s", h.s.contHeld.Load(), h.logs.String())
+	}
+	// within it: held while streaming, given back after
+	h2 := contHarness(t, "*")
+	h2.f.push("gho_aaa", cBroken(cText("c1", "One two ")), sse(cText("c2", "three."), cFinish("c2", 10, 2, 0)))
+	_, out = gdo(t, h2, contPath, contReq, nil)
+	if o := parseContOut(t, out); o.errs != 0 || h2.s.contHeld.Load() != 0 {
+		t.Fatalf("%+v held %d", o, h2.s.contHeld.Load())
+	}
+}
+
+// No new continuation while draining.
+func TestStreamContinueDraining(t *testing.T) {
+	t.Parallel()
+	h := contHarness(t, "*")
+	h.s.draining.Store(true)
+	h.f.push("gho_aaa", cBroken(cText("c1", "One two ")))
+	_, out := gdo(t, h, contPath, contReq, nil)
+	if o := parseContOut(t, out); o.errs != 1 || len(h.f.requests("/chat/completions")) != 1 || !strings.Contains(h.logs.String(), "cont=draining") {
+		t.Fatalf("%+v %s", o, h.logs.String())
 	}
 }

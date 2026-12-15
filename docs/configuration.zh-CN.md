@@ -68,7 +68,8 @@
 | `COMET_STREAM_CONTINUE` | `0` | Gemini：Copilot 在已经发出正文之后掐断流时，在同一条客户端流里接着写（见下文） |
 | `COMET_STREAM_CONTINUE_MODELS` | `gemini-4-carbon,gemini-4-neon,gemini-4-hydrogen` | 对哪些上游模型开启，逗号分隔；`*` 表示全部 |
 | `COMET_STREAM_CONTINUE_MAX_AGE` | `25m` | 请求开始超过这么久的流不再续写；`0` 不限 |
-| `COMET_STREAM_CONTINUE_MAX_BODY` | `8MiB` | 翻译后的请求体超过这么大的不续写（整条流期间都留着它，计入 `COMET_BODY_BUDGET`） |
+| `COMET_STREAM_CONTINUE_MAX_BODY` | `2MiB` | 翻译后的请求体超过这么大的不续写（整条流期间都留着它，计入 `COMET_BODY_BUDGET`） |
+| `COMET_STREAM_CONTINUE_BUDGET` | `COMET_BODY_BUDGET` 的 1/4 | 所有流为续写留着的请求体合计上限；会超过它的流不续写 |
 | **上游身份**（内置值过时后覆盖） | | |
 | `COMET_USER_AGENT` | Copilot CLI 的 UA（`copilot/1.0.123 ...`） | 设置后整个 UA 固定，不再自动更新版本 |
 | `COMET_CLIENT_AUTOUPDATE` | `1` | UA 里的版本和 `X-GitHub-Api-Version` 跟随 Copilot CLI 的稳定版（见下文）；`0` 固定用内置值 |
@@ -129,16 +130,16 @@ UA 里的 Copilot CLI 版本和 CLI 发送的 `X-GitHub-Api-Version` 在两次 c
 
 ### 流续写
 
-Copilot 会把很长的 Gemini 流掐掉（HTTP/2 `RST_STREAM CANCEL`），到它的连接偶尔也会在流中间断开。在一个经内部代理接入的生产部署上实测（2026-12-15）：掐断发生在请求开始后约 10 分 31 秒，全都在这个时刻前后几十毫秒以内，文档里没有写。这时客户端已经收了约 10 分钟、约 1.4 万 token 的回答，剩下的部分换成了一个错误。开启 `COMET_STREAM_CONTINUE=1` 后，comet 把请求再发一次，末尾加一条 assistant 消息放已经发出的正文（prefill），把模型接着写的内容接进同一条流：客户端看到的是一个没有断过的回答。
+Copilot 会把很长的 Gemini 流掐掉（HTTP/2 `RST_STREAM CANCEL`），到它的连接偶尔也会在流中间断开。在一个生产部署上实测（2026-12-15）：掐断发生在请求开始后约 10 分 31 秒，全都在这个时刻前后几十毫秒以内，文档里没有写。这时客户端已经收了约 10 分钟、约 1.4 万 token 的回答，剩下的部分换成了一个错误。开启 `COMET_STREAM_CONTINUE=1` 后，comet 把请求再发一次，末尾加一条 assistant 消息放已经发出的正文（prefill），把模型接着写的内容接进同一条流：客户端看到的是一个没有断过的回答。
 
-- **实测**（同样的算法放在 comet 前面，第一个小时）：所有已经有正文的断流都接上了，没有失败的。续写在断流后 6～26 秒开始输出（最长 57 秒），客户端只多等几秒，不用再重试十分钟。
+- **实测**（同样的算法在该部署上，第一个小时）：所有已经有正文的断流都接上了，没有失败的。续写在断流后 6～26 秒开始输出（最长 57 秒），客户端只多等几秒，不用再重试十分钟。
 - **成本**：不续写时客户端只能整个重来：第一次的提示词（该样本平均约 8.7 万 token）和已经生成的约 1.4 万输出 token 白费了，重新生成约 1.9 万 token 又要十分钟左右，重试很可能再被掐。续写只生成剩下的部分（约 5 千 token），额外的开销是每次续写把提示词加上已发出的正文再作为输入发一次。
-- **计费**：客户付的和一次没断的请求一样：被掐断的那段没有用量，续写报的用量会改写（prompt 减去 prefill 的偏高估算，cached 不超过它；candidates 是续写前已发出正文的偏低估算加上续写自己的）。续写的 `maxOutputTokens` 减去已发出内容的偏低估算。
+- **计费**：客户付的和一次没断的请求一样：被掐断的那段没有用量，续写报的用量按估算改写（prompt 减去 prefill 的偏高估算，cached 不超过它；candidates 是续写前已发出正文的偏低估算加上续写自己的）。续写的 `maxOutputTokens` 减去已发出内容的偏低估算，但不低于 1024，所以整个回答可能比客户端的 `maxOutputTokens` 略长。
 - **函数调用**：已经发出完整函数调用之后断了的流（被 Copilot 掐断，或者调用之后 `COMET_STREAM_IDLE_TIMEOUT` 内没有数据），现在按正常结束的一轮收尾（`finishReason` 为 `STOP`），不再是错误。还没完整的调用丢掉。
-- **接缝**：prefill 停在最后一个词的边界上，模型要把这个词剩下的部分重写一遍，comet 核对后丢掉。模型换了说法时（该样本里 18 次中约 7 次），再发一次续写，把整段正文作为 prefill，这些全都接上了。续写从头又答了一遍的不用，客户端收到原来的错误。
-- **为什么放在 comet**：比放在前面的代理少一跳、延迟更低，所有 comet 的客户端都受益。
+- **接缝**：prefill 停在最后一个词的边界上，模型要把这个词剩下的部分重写一遍，comet 核对后丢掉。模型换了说法时（该样本里 18 次中约 7 次），再发一次续写，把整段正文作为 prefill，这些全都把回答写完了。续写从头又答了一遍、或者什么都没添就结束的不用，客户端收到原来的错误。
+- **为什么放在 comet**：不多一跳、不加延迟，所有 comet 的客户端都受益。
 
-续写里的思考内容不转发；`responseId`、`modelVersion` 保持第一条流的。不续写的情况：结构化输出（`responseMimeType` 为 JSON）、联网搜索请求、非流式请求、不在 `COMET_STREAM_CONTINUE_MODELS` 里的模型（默认列的是实测过 prefill 续写的模型）、超过 `COMET_STREAM_CONTINUE_MAX_AGE` 的流、客户端已经走了，以及每个请求超过 2 次断流。续写请求是 agent 轮次（`X-Initiator: agent`）。chat 和 messages 的流不续写：没有证据表明 Copilot 会掐它们，也没验证过 prefill 在那里管用。访问日志里有 `cont`（发生了什么，比如 `joined_overlap`、`mismatch,joined_exact`、`fn_call_end`、`restart`、`limit`、`model`），`/stats` 的 `stream_continue` 按同样的事件计数（每发一个续写请求记一次 `sent`）。
+续写里的思考内容不转发；`responseId`、`modelVersion` 保持第一条流的。不续写的情况：结构化输出（`responseMimeType` 为 JSON）、联网搜索请求、非流式请求、不在 `COMET_STREAM_CONTINUE_MODELS` 里的模型（默认列的是实测过 prefill 续写的模型）、超过 `COMET_STREAM_CONTINUE_MAX_AGE` 的流、客户端已经走了，每个请求超过 2 次断流，以及会超过 `COMET_STREAM_CONTINUE_BUDGET` 的请求体。comet 关停排空期间不再发起新的续写；续写过的流比一次请求活得久，要让它们写完，`COMET_DRAIN_TIMEOUT` 应覆盖 `COMET_STREAM_CONTINUE_MAX_AGE`。续写请求是 agent 轮次（`X-Initiator: agent`）。chat 和 messages 的流不续写：没有证据表明 Copilot 会掐它们，也没验证过 prefill 在那里管用。访问日志里有 `cont`（发生了什么，比如 `joined_overlap`、`mismatch,joined_exact`、`fn_call_end`、`restart`、`empty`、`limit`、`model`、`budget`），`/stats` 的 `stream_continue` 按同样的事件计数（每发一个续写请求记一次 `sent`）。
 
 ## 监控
 

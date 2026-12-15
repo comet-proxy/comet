@@ -72,6 +72,10 @@ func (t *gemStream) contText(lit []byte) bool {
 	c := t.cont
 	txt, ok := appendUnquoted(t.scratch[:0], lit)
 	if !ok {
+		// cannot be tracked: this stream is not continued
+		if c.deny == "" {
+			c.deny = "bad_text"
+		}
 		return false
 	}
 	t.scratch = txt
@@ -145,6 +149,9 @@ func (t *gemStream) broke(status int, msg string) {
 			c.errStatus, c.errMsg = status, msg
 		}
 		t.contReset("break")
+		if t.stopUp != nil {
+			t.stopUp() // an error event: the response may still be open
+		}
 		return
 	}
 	if c.pending {
@@ -156,8 +163,11 @@ func (t *gemStream) broke(status int, msg string) {
 	case "fn_call_end":
 		c.note(reason)
 		u := t.usage
-		if !u.ok {
+		switch {
+		case !u.ok:
 			u = t.contEstimate()
+		case c.live:
+			u = t.contUsage(u)
 		}
 		c.stop()
 		t.calls, t.argBytes = t.calls[:0], 0
@@ -199,6 +209,25 @@ func (t *gemStream) contGiveUp(reason string) {
 		t.state = gsOpen
 	}
 	t.fail(c.errStatus, c.errMsg)
+}
+
+// contFinish runs as a stream ends cleanly: a continuation's usage is
+// rewritten now, with its seam settled; a continuation that added nothing
+// (no visible text, no call) is not an end: the client gets the break's
+// error. false: the stream has ended so.
+func (t *gemStream) contFinish() bool {
+	c := t.cont
+	if !c.live || c.stopped {
+		return true
+	}
+	if !c.added {
+		t.contGiveUp("empty")
+		return false
+	}
+	if t.usage.ok {
+		t.usage = t.contUsage(t.usage)
+	}
+	return true
 }
 
 // contUsage rewrites a continuation's usage (streamCont.adjust).
@@ -243,6 +272,20 @@ func serverError(b []byte, sp span) bool {
 	return false
 }
 
+// holdContBody takes n bytes of COMET_STREAM_CONTINUE_BUDGET for a body
+// held for continuation; false: over it (the stream is not continued).
+func (s *server) holdContBody(n int64) bool {
+	if s.contHeld.Add(n) > s.cfg.StreamContinueBudget {
+		s.contHeld.Add(-n)
+		return false
+	}
+	return true
+}
+
+// contRetryWait is the pause before another continuation after one could
+// not be sent. A variable so tests need not wait.
+var contRetryWait = time.Second
+
 // continueGemini asks for continuations while f is in gsBreak and relays
 // them through f; err is the break's read error, the result the last
 // stream's. bb is the request's translated body.
@@ -255,28 +298,50 @@ func (s *server) continueGemini(r *http.Request, st *streamState, f *gemStream, 
 		_ = st.writeChunk(f.out, true, true)
 		return errors.New(c.errMsg)
 	}
+	clientBroken := func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.broken
+	}
 	for f.state == gsBreak {
+		switch {
+		case ctx.Err() != nil || clientBroken():
+			return giveUp("client_gone")
+		case s.draining.Load():
+			return giveUp("draining") // no new upstream request while shutting down
+		}
 		cause := f.contCause
 		prefill, ok := c.next(cause)
 		if !ok {
 			return giveUp("limit")
 		}
-		body, ok := chatContinueBody(bb.b, prefill, c.priorTok)
-		if !ok {
-			return giveUp("no_messages")
-		}
+		turn := chatPrefillTurn(prefill)
 		ri.initiator = "agent" // comet's own request, as a search round's
 		var resp *http.Response
 		var cancel context.CancelFunc
 		var ferr error
+		sent := false
 		sentAt := time.Now()
 		fetch := func() {
-			nbb, berr := s.contBody(ctx, body)
-			if berr != nil {
-				ferr = berr
+			// reserved before the copy is made (nextRoundBody)
+			n := int64(len(bb.b) + len(turn))
+			if s.bud != nil {
+				if ferr = s.bud.acquire(ctx, n, searchBudgetWait); ferr != nil {
+					return
+				}
+			}
+			body, ok := chatContinueBody(bb.b, turn, c.priorTok)
+			if !ok {
+				if s.bud != nil {
+					s.bud.release(n)
+				}
+				ferr = errNoMessages
 				return
 			}
+			nbb := &bodyBuf{b: body, bud: s.bud, cost: n}
+			nbb.refs.Store(1)
 			le.tries++
+			sent = true
 			resp, cancel, ferr = s.sendSide(ctx, a, ri, nbb, r.Header, true)
 		}
 		s.withPings(st, fetch)
@@ -285,7 +350,9 @@ func (s *server) continueGemini(r *http.Request, st *streamState, f *gemStream, 
 			cancel()
 			ferr = errors.New("continuation answer is not a stream")
 		}
-		c.count("sent")
+		if sent {
+			c.count("sent")
+		}
 		kv := []string{"model", ri.upModel, "n", strconv.Itoa(c.n), "cause", cause, "mode", c.mode,
 			"after_ms", strconv.FormatInt(time.Since(c.start).Milliseconds(), 10),
 			"prefill_bytes", strconv.Itoa(len(prefill)), "overlap_bytes", strconv.Itoa(len(c.seam.overlap)),
@@ -298,13 +365,22 @@ func (s *server) continueGemini(r *http.Request, st *streamState, f *gemStream, 
 			switch {
 			case ctx.Err() != nil:
 				return giveUp("client_gone")
+			case errors.Is(ferr, errNoMessages):
+				return giveUp("no_messages")
 			case c.n < contMax:
-				f.contCause = "break" // a new continuation
+				f.contCause = "break" // a new continuation, after a pause
+				s.withPings(st, func() {
+					select {
+					case <-time.After(contRetryWait):
+					case <-ctx.Done():
+					}
+				})
 				continue
 			}
 			return giveUp("upstream_fail")
 		}
 		f.contBegin(cancel)
+		st.idle.Store(false) // set by an earlier relay's timer
 		err = s.relay(st, resp.Body, true, cancel, f)
 		resp.Body.Close()
 		cancel()
@@ -315,16 +391,4 @@ func (s *server) continueGemini(r *http.Request, st *streamState, f *gemStream, 
 	return err
 }
 
-// contBody wraps a continuation's body under a reservation of its size,
-// waiting for it like an ordinary request body (nextRoundBody).
-func (s *server) contBody(ctx context.Context, b []byte) (*bodyBuf, error) {
-	n := int64(len(b))
-	if s.bud != nil {
-		if err := s.bud.acquire(ctx, n, searchBudgetWait); err != nil {
-			return nil, err
-		}
-	}
-	bb := &bodyBuf{b: b, bud: s.bud, cost: n}
-	bb.refs.Store(1)
-	return bb, nil
-}
+var errNoMessages = errors.New("request body has no messages array")

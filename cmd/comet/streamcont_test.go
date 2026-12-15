@@ -210,11 +210,12 @@ func TestContTokenEstimates(t *testing.T) {
 		s      string
 		lo, hi int64
 	}{
-		{"hello world!", 3, 3},
-		{strings.Repeat("я", 400), 100, 100},
+		{"hello world!", 2, 2},
+		{"a      b\n\n\t c", 0, 0}, // whitespace runs count once
+		{strings.Repeat("я", 400), 80, 80},
 		{strings.Repeat("한", 300), 100, 100},
 		{strings.Repeat("中", 300), 150, 150},
-		{ru, 2500, 3500},
+		{ru, 1800, 2500}, // 20000 bytes of Cyrillic, about 11000 runes
 	} {
 		if got := tokensLow(tc.s); got < tc.lo || got > tc.hi {
 			t.Errorf("tokensLow(%.20q...) = %d, want %d..%d", tc.s, got, tc.lo, tc.hi)
@@ -240,12 +241,12 @@ func TestChatContinueBody(t *testing.T) {
 		{"small limit kept", `{"messages":[{"role":"user","content":"q"}],"max_tokens":500}`, 400,
 			`{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a \"b\"\nc"}],"max_tokens":500}`},
 	} {
-		got, ok := chatContinueBody([]byte(tc.body), "a \"b\"\nc", tc.spent)
+		got, ok := chatContinueBody([]byte(tc.body), chatPrefillTurn("a \"b\"\nc"), tc.spent)
 		if !ok || string(got) != tc.want || !json.Valid(got) {
 			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, tc.want)
 		}
 	}
-	if _, ok := chatContinueBody([]byte(`{"prompt":"x"}`), "a", 0); ok {
+	if _, ok := chatContinueBody([]byte(`{"prompt":"x"}`), chatPrefillTurn("a"), 0); ok {
 		t.Fatal("no messages: no body")
 	}
 }

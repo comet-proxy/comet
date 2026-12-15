@@ -629,10 +629,7 @@ func (t *gemStream) handleLine(line []byte) {
 		}
 	}
 	if u := parseUsage(payload, m[3].value); u.ok {
-		if t.cont != nil && t.cont.live {
-			u = t.contUsage(u)
-		}
-		t.usage = u
+		t.usage = u // a continuation's is rewritten at the end (contFinish)
 	}
 	forEachElem(payload, m[2].value, func(c span) bool {
 		t.choice(payload, c)
@@ -878,6 +875,9 @@ func (t *gemStream) finishStream(done bool) {
 			t.state = gsRound
 			return
 		}
+	}
+	if t.cont != nil && !t.contFinish() {
+		return
 	}
 	u := t.total()
 	qm, qi := t.quotedIDs()

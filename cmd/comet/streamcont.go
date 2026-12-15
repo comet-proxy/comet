@@ -49,7 +49,9 @@ package main
 //
 // The continuation's output limit is reduced by the low estimate of what was
 // sent, but never below min(original, contMinOutTokens), and none is added
-// when the request had none.
+// when the request had none. So the whole answer can run past the client's
+// maxOutputTokens by up to that floor per continuation, and by what the low
+// estimate missed.
 
 import (
 	"strconv"
@@ -310,6 +312,21 @@ func seamRestarted(text, cont string, final bool) seamVerdict {
 	return seamOK
 }
 
+// nonSpaceHead is the start of b up to its n-th non-space rune.
+func nonSpaceHead(b []byte, n int) []byte {
+	for i := 0; i < len(b); {
+		r, size := utf8.DecodeRune(b[i:])
+		if !unicode.IsSpace(r) {
+			if n == 0 {
+				return b[:i]
+			}
+			n--
+		}
+		i += size
+	}
+	return b
+}
+
 func nonSpaceRunes(s string, n int) []rune {
 	out := make([]rune, 0, n)
 	for _, r := range s {
@@ -340,23 +357,29 @@ func tokensHigh(s string) int64 {
 }
 
 // tokensLow estimates the tokens of s on the low side: for amounts added to
-// the client's usage or taken off its output limit. Alphabetic text of any
-// script 4 runes per token, CJK 2, Hangul 3.
+// the client's usage or taken off its output limit. Meant as a lower bound,
+// so text already sent is never billed above what it cost: ASCII 6 bytes per
+// token (a run of whitespace counts as one byte: indentation is cheap),
+// other alphabetic scripts 5 runes, Hangul 3, CJK 2.
 func tokensLow(s string) int64 {
-	var units int64 // twelfths of a token
+	var units int64 // sixtieths of a token
+	space := false
 	for _, r := range s {
+		sp := unicode.IsSpace(r)
 		switch {
+		case sp && space:
 		case r < utf8.RuneSelf:
-			units += 3
+			units += 10
 		case unicode.Is(unicode.Hangul, r):
-			units += 4
+			units += 20
 		case seamWide(r):
-			units += 6
+			units += 30
 		default:
-			units += 3
+			units += 12
 		}
+		space = sp
 	}
-	return (units + 11) / 12
+	return units / 60
 }
 
 // ---- state of one request ----
@@ -389,6 +412,7 @@ type streamCont struct {
 	n       int  // continuations started (one per break; the exact retry is not counted)
 	retried bool // this continuation was already retried after a mismatch
 	stopped bool // no more continuations
+	added   bool // the current continuation sent visible text or a call
 
 	// the current continuation
 	live    bool   // reading a continuation's stream
@@ -426,6 +450,7 @@ func (c *streamCont) sent(t []byte) {
 	}
 	if c.live {
 		c.contBytes += int64(len(t))
+		c.added = c.added || strings.TrimSpace(string(t)) != ""
 	}
 	if c.deny != "" || c.stopped {
 		return
@@ -445,6 +470,7 @@ func (c *streamCont) sent(t []byte) {
 // sentCall records a complete function call sent to the client.
 func (c *streamCont) sentCall(args []byte) {
 	c.calls++
+	c.added = true
 	c.callTok += tokensLow(string(args))
 }
 
@@ -456,14 +482,14 @@ func (c *streamCont) refuse() string {
 		return "stopped"
 	case c.deny != "":
 		return c.deny
+	case c.gone != nil && c.gone():
+		return "client_gone"
 	case c.calls > 0:
 		return "fn_call_end"
 	case !c.sawText:
 		return "no_text"
 	case c.n >= contMax:
 		return "limit"
-	case c.gone != nil && c.gone():
-		return "client_gone"
 	case c.maxAge > 0 && time.Since(c.start) > c.maxAge:
 		return "age"
 	}
@@ -506,7 +532,7 @@ func (c *streamCont) next(cause string) (prefill string, ok bool) {
 	}
 	c.priorTok, c.prefillTok, c.dropTok = tokensLow(text), tokensHigh(prefill), 0
 	c.priorBytes, c.contBytes = int64(len(text)), 0
-	c.live, c.pending, c.pend = true, true, c.pend[:0]
+	c.live, c.pending, c.pend, c.added = true, true, c.pend[:0], false
 	return prefill, true
 }
 
@@ -518,7 +544,7 @@ func (c *streamCont) take(t []byte, final bool) (emit string, v seamVerdict) {
 	if v != seamOK {
 		return "", v
 	}
-	if v = seamRestarted(string(c.text), string(c.pend), final); v != seamOK {
+	if v = seamRestarted(string(nonSpaceHead(c.text, restartRunes)), string(c.pend), final); v != seamOK {
 		return "", v
 	}
 	emit = sep + string(c.pend[skip:])
@@ -562,24 +588,29 @@ func chatStructured(body []byte) bool {
 	return t != "" && t != "text"
 }
 
-// chatContinueBody returns body with an assistant message holding prefill
-// after the last message, and its output limit (max_tokens or
-// max_completion_tokens) reduced by spent but not below
-// min(limit, contMinOutTokens). ok false: body has no messages array.
-func chatContinueBody(body []byte, prefill string, spent int64) ([]byte, bool) {
+// chatPrefillTurn is the assistant message holding prefill, with a comma
+// in front.
+func chatPrefillTurn(prefill string) []byte {
+	turn := make([]byte, 0, len(prefill)+48)
+	turn = append(turn, `,{"role":"assistant","content":"`...)
+	turn = appendQuoted(turn, []byte(prefill))
+	return append(turn, `"}`...)
+}
+
+// chatContinueBody returns body with turn (chatPrefillTurn) after the last
+// message, and its output limit (max_tokens or max_completion_tokens)
+// reduced by spent but not below min(limit, contMinOutTokens): never longer
+// than len(body)+len(turn). ok false: body has no messages array.
+func chatContinueBody(body, turn []byte, spent int64) ([]byte, bool) {
 	var m [3]member
 	if !scanTop(body, m[:], "messages", "max_tokens", "max_completion_tokens") || !isArray(body, m[0].value) {
 		return nil, false
 	}
 	msgs := m[0].value
 	closeAt := msgs.end - 1
-	turn := make([]byte, 0, len(prefill)+48)
-	if skipWS(body, msgs.start+1) != closeAt {
-		turn = append(turn, ',')
+	if skipWS(body, msgs.start+1) == closeAt {
+		turn = turn[1:] // no message before it
 	}
-	turn = append(turn, `{"role":"assistant","content":"`...)
-	turn = appendQuoted(turn, []byte(prefill))
-	turn = append(turn, `"}`...)
 	edits := []edit{{span: span{closeAt, closeAt}, rep: turn}}
 	for _, k := range m[1:] {
 		if n, ok := intValue(body, k.value); ok && n > 0 {

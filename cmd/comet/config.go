@@ -93,6 +93,7 @@ type Config struct {
 	StreamContinueModels  string        // upstream models it is on for, comma separated; "*": all
 	StreamContinueMaxAge  time.Duration // not for streams older than this; 0: no limit
 	StreamContinueMaxBody int64         // not for request bodies larger than this (held for the whole stream)
+	StreamContinueBudget  int64         // request body bytes all streams may hold for continuation; 0: COMET_BODY_BUDGET/4
 
 	UserAgent        string
 	UserAgentSet     bool // COMET_USER_AGENT given: pinned, no auto-update
@@ -447,7 +448,8 @@ func loadConfig(args []string) (*Config, error) {
 		StreamContinue:        envBool("COMET_STREAM_CONTINUE", false),
 		StreamContinueModels:  env("COMET_STREAM_CONTINUE_MODELS", defContModels),
 		StreamContinueMaxAge:  envDur("COMET_STREAM_CONTINUE_MAX_AGE", 25*time.Minute),
-		StreamContinueMaxBody: envSize("COMET_STREAM_CONTINUE_MAX_BODY", 8<<20),
+		StreamContinueMaxBody: envSize("COMET_STREAM_CONTINUE_MAX_BODY", 2<<20),
+		StreamContinueBudget:  envSize("COMET_STREAM_CONTINUE_BUDGET", 0),
 
 		UserAgent:        env("COMET_USER_AGENT", defUserAgent),
 		UserAgentSet:     env("COMET_USER_AGENT", "") != "",
@@ -502,6 +504,9 @@ func loadConfig(args []string) (*Config, error) {
 	}
 	if c.BodyBudget < c.MaxBody {
 		c.BodyBudget = c.MaxBody
+	}
+	if c.StreamContinueBudget <= 0 {
+		c.StreamContinueBudget = c.BodyBudget / 4
 	}
 	return c, nil
 }

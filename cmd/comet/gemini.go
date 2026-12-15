@@ -271,7 +271,11 @@ func (s *server) handleGemini(w http.ResponseWriter, r *http.Request, ca *client
 // (nil: none), released here.
 func (s *server) serveGemini(w http.ResponseWriter, r *http.Request, resp *http.Response, cancel func(), ri *reqInfo, le *logEntry, start time.Time, a *account, cont *streamCont, bb *bodyBuf) {
 	if bb != nil {
-		defer bb.release()
+		n := int64(len(bb.b))
+		defer func() {
+			bb.release()
+			s.contHeld.Add(-n)
+		}()
 	}
 	defer cancel()
 	defer resp.Body.Close()

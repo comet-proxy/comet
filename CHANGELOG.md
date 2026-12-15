@@ -15,7 +15,8 @@ All notable changes to comet are listed here, newest first. The format follows
   into the same stream, billed as one uninterrupted request. A stream cut after
   complete function calls ends as a completed turn. On for
   `COMET_STREAM_CONTINUE_MODELS` (by default the Gemini models it was verified
-  on); `cont=` on the access line, `stream_continue` in `/stats`,
+  on), bodies up to `COMET_STREAM_CONTINUE_MAX_BODY` (2 MiB) and
+  `COMET_STREAM_CONTINUE_BUDGET` held in all; `cont=` on the access line, `stream_continue` in `/stats`,
   `comet_stream_continue_total` in `/metrics`. See
   [docs/configuration.md](docs/configuration.md#stream-continuation).
 

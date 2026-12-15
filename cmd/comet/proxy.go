@@ -310,7 +310,11 @@ retry:
 		cont := s.newGemCont(r, ri, bb, start)
 		var cb *bodyBuf
 		if cont != nil && cont.deny == "" {
-			held, cb = false, bb
+			if s.holdContBody(int64(len(bb.b))) {
+				held, cb = false, bb
+			} else {
+				cont.deny = "budget"
+			}
 		}
 		releaseHeld() // no more retries: free the body as soon as the transport is done with it
 		if ri.gem != nil {

@@ -105,7 +105,8 @@ warning.
 | `COMET_STREAM_CONTINUE` | `0` | Gemini: when Copilot cuts a stream after text went out, continue it in the same client stream (see below) |
 | `COMET_STREAM_CONTINUE_MODELS` | `gemini-4-carbon,gemini-4-neon,gemini-4-hydrogen` | upstream models it is on for, comma separated; `*` for all |
 | `COMET_STREAM_CONTINUE_MAX_AGE` | `25m` | no continuation for a stream older than this; `0`: no limit |
-| `COMET_STREAM_CONTINUE_MAX_BODY` | `8MiB` | no continuation for a larger translated request body (it is held, against `COMET_BODY_BUDGET`, for the whole stream) |
+| `COMET_STREAM_CONTINUE_MAX_BODY` | `2MiB` | no continuation for a larger translated request body (it is held, against `COMET_BODY_BUDGET`, for the whole stream) |
+| `COMET_STREAM_CONTINUE_BUDGET` | `COMET_BODY_BUDGET`/4 | request body bytes all streams together may hold for continuation; a stream that would go over it is not continued |
 
 **Upstream identity** (override when the built-in values age)
 
@@ -183,8 +184,8 @@ declares its own `web_search` function, comet's function is named
 ### Stream continuation
 
 Copilot resets long Gemini streams (HTTP/2 `RST_STREAM CANCEL`), and connections
-to it are sometimes lost mid-stream. Measured on one production deployment behind
-an internal proxy, 2026-12-15: the cuts come about 10 min 31 s after the request
+to it are sometimes lost mid-stream. Measured on one production deployment
+(2026-12-15): the cuts come about 10 min 31 s after the request
 starts, all within tens of milliseconds of that, and are not documented. The client
 had then received about 10 minutes and about 14k tokens of answer, and got an
 error instead of the rest. With `COMET_STREAM_CONTINUE=1`, comet sends the request
@@ -192,7 +193,7 @@ again with the text already sent as a trailing assistant message (a prefill), an
 splices what the model writes next into the same stream: the client sees one
 uninterrupted answer.
 
-- **Measured** (the same algorithm in front of comet, first hour): every cut stream
+- **Measured** (the same algorithm on that deployment, first hour): every cut stream
   with visible text was rescued, none failed. The continuation started streaming
   6 to 26 s after the cut (at most 57 s), so the client waits seconds more instead
   of retrying for another 10 minutes.
@@ -203,10 +204,12 @@ uninterrupted answer.
   the output (about 5k tokens) is generated. The extra cost is sending the prompt
   plus the sent text once more as input, once per continuation.
 - **Billing.** The client is billed as for one uninterrupted request: the cut
-  stream reports no usage, and the continuation's is rewritten (prompt minus a high
-  estimate of the prefill, cached capped at that, candidates a low estimate of the
-  text sent before plus the continuation's own). The continuation's
-  `maxOutputTokens` is reduced by a low estimate of what was sent.
+  stream reports no usage, and the continuation's is rewritten with estimated
+  counts (prompt minus a high estimate of the prefill, cached capped at that,
+  candidates a low estimate of the text sent before plus the continuation's own).
+  The continuation's `maxOutputTokens` is reduced by a low estimate of what was
+  sent, but not below 1024, so the whole answer can run somewhat past the
+  client's `maxOutputTokens`.
 - **Function calls.** A stream that had sent complete function calls and then broke
   (a Copilot cut, or nothing for `COMET_STREAM_IDLE_TIMEOUT` after the calls) now
   ends as a normal completed turn (`finishReason` `STOP`) instead of an error. A
@@ -214,21 +217,24 @@ uninterrupted answer.
 - **The seam.** The prefill stops at the last word boundary; the model must write
   the rest of that word again, which comet checks and drops. When it rephrases
   instead (about 7 of 18 attempts in that sample), one more continuation is sent
-  with the whole text as the prefill; all of those joined. A continuation that
-  starts the answer again is not used: the client gets the original error.
-- **Why in comet.** One hop less, and less latency, than in a proxy in front of
-  it, and every comet client benefits.
+  with the whole text as the prefill; all of those completed the answer. A
+  continuation that starts the answer again, or ends without adding anything, is
+  not used: the client gets the original error.
+- **Why in comet.** No extra hop or latency, and every comet client benefits.
 
 Continuation reasoning is not forwarded; `responseId` and `modelVersion` stay those
 of the first stream. Not continued: structured output (`responseMimeType` JSON),
 web search requests, non-streaming requests, models outside
 `COMET_STREAM_CONTINUE_MODELS` (the default lists the ones prefill continuation was
 verified on), streams older than `COMET_STREAM_CONTINUE_MAX_AGE`, a client that is
-gone, and more than 2 cuts per request. Continuation requests are agent turns
+gone, more than 2 cuts per request, and bodies over `COMET_STREAM_CONTINUE_BUDGET`.
+No new continuation starts while comet drains for shutdown; a continued stream
+lives longer than one request, so `COMET_DRAIN_TIMEOUT` should cover
+`COMET_STREAM_CONTINUE_MAX_AGE` if such streams are to finish. Continuation requests are agent turns
 (`X-Initiator: agent`). Chat and messages streams are not continued: there is no
 evidence that Copilot cuts them or that a prefill works there. The access line has
 `cont` (what happened, e.g. `joined_overlap`, `mismatch,joined_exact`,
-`fn_call_end`, `restart`, `limit`, `model`), and `/stats` `stream_continue` counts
+`fn_call_end`, `restart`, `empty`, `limit`, `model`, `budget`), and `/stats` `stream_continue` counts
 the same events (`sent` for each continuation request).
 
 ## Monitoring
