@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ type logEntry struct {
 	maxOut                             int64  // output limit the request set
 	finish                             string // finish / stop reason
 	cut                                string // how a passthrough stream ended before its last event (cutReason)
+	ghReq                              string // X-Github-Request-Id of an upstream error response
 	err                                string
 }
 
@@ -262,7 +264,9 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request, ri *reqInfo, b
 
 	a := ri.acct.a
 	strippedStale, cleaned, reauthed, resent, gwRetried := false, false, false, false, false
+	force := false           // exchange the token again on the next attempt (after a reauth)
 	var waited time.Duration // by attempts sent again: a broken connection, a gateway failure
+	var pause time.Duration  // before the next attempt (a gateway failure)
 	upEp := ri.ep
 	if ri.gem != nil {
 		upEp = epChat
@@ -272,10 +276,20 @@ retry:
 	le.acct = a.id
 	a.lastUsed.Store(time.Now().UnixNano())
 	if cw != nil {
-		cw.wait(true)
+		cw.wait(true) // early-commit keepalives keep running through the pause
 	}
+	if pause > 0 && !sleepCtx(ctx, pause) {
+		if cw != nil {
+			cw.wait(false)
+		}
+		le.status = 499
+		le.err = "client canceled"
+		return
+	}
+	pause = 0
 	sentAt := time.Now()
-	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, reauthed, waited)
+	resp, cancel, err := s.attempt(ctx, a, ri, bb, r.Header, force, waited)
+	force = false
 	if cw != nil {
 		cw.wait(false)
 	}
@@ -340,7 +354,7 @@ retry:
 	case st == 401:
 		s.stats.attempts.add("401")
 		if !reauthed && a.reauth(s.gh) {
-			reauthed = true
+			reauthed, force = true, true
 			goto retry
 		}
 		a.dropCred()
@@ -362,8 +376,9 @@ retry:
 		s.stats.attempts.add("4xx")
 		s.capture.add(ri, r.URL.Path, st, body, bb)
 	case gatewayFailure(st, body):
-		if !gwRetried && s.mayRetryGateway(ctx, ri, waited+time.Since(sentAt)) {
-			gwRetried, waited = true, waited+time.Since(sentAt)
+		took := time.Since(sentAt)
+		if p := gatewayPause(resp.Header); !gwRetried && s.mayRetryGateway(ctx, ri, took, waited+took+p) {
+			gwRetried, waited, pause = true, waited+took+p, p
 			s.noteGatewayRetry(ri, st, waited)
 			goto retry
 		}
@@ -375,6 +390,7 @@ retry:
 		s.stats.attempts.add(strconv.Itoa(st))
 	}
 	le.status = f.status
+	le.ghReq = resp.Header.Get("X-Github-Request-Id")
 	le.err = clip(bytes.TrimSpace(body), 300)
 	s.writeUpstreamFailure(w, ri, f)
 }
@@ -382,7 +398,9 @@ retry:
 // writeUpstreamFailure forwards an upstream error in the entry protocol's shape.
 func (s *server) writeUpstreamFailure(w http.ResponseWriter, ri *reqInfo, f *failure) {
 	if gatewayFailure(f.status, f.body) {
-		// GitHub's HTML error page is no error message: fixed words instead
+		// GitHub's HTML error page is no error message: fixed words instead,
+		// with upstream's Retry-After and request ids
+		copyResponseHeaders(w.Header(), f.header, false)
 		s.writeError(w, ri.ep, f.status, "api_error", gatewayText(f.status, f.retried))
 		return
 	}
@@ -428,8 +446,8 @@ func gatewayFailure(status int, body []byte) bool {
 	if status != 502 && status != 503 && status != 504 {
 		return false
 	}
-	b := bytes.TrimSpace(body)
-	return len(b) == 0 || b[0] != '{' || !json.Valid(b)
+	b := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\uFEFF")))
+	return len(b) == 0 || (b[0] != '{' && b[0] != '[') || !json.Valid(b)
 }
 
 // gatewayText is what a client is told about a gatewayFailure; the body
@@ -442,7 +460,7 @@ func gatewayText(status int, retried bool) string {
 	case 502:
 		s = "GitHub Copilot gateway error (HTTP 502 from Copilot's frontend)"
 	default:
-		s = "GitHub Copilot service unavailable (HTTP " + strconv.Itoa(status) + ")"
+		s = "GitHub Copilot service unavailable (HTTP " + strconv.Itoa(status) + " from Copilot's frontend)"
 	}
 	if retried {
 		s += ", retried once"
@@ -450,14 +468,71 @@ func gatewayText(status int, retried bool) string {
 	return s
 }
 
-// mayRetryGateway reports whether a request that got a gatewayFailure, after
-// waiting this long in all, is worth sending once more. The client has had no
-// part of an answer (early commit sends only keepalives), and the bytes are
-// still held. Not when the client is gone, not once half the time allowed for
-// the headers has passed, and not for images, as in mayResend.
-func (s *server) mayRetryGateway(ctx context.Context, ri *reqInfo, waited time.Duration) bool {
+// gatewayRetryFast: a gatewayFailure that took longer than this is not
+// retried. A frontend that answers fast failed on the way in; one that
+// answered only after a long wait most likely timed out on a request Copilot
+// was working on, and another try would wait as long again.
+const gatewayRetryFast = 20 * time.Second
+
+// mayRetryGateway reports whether a request whose attempt got a
+// gatewayFailure after took, with waited used of the header time in all
+// (the pause before the retry included), is worth sending once more. The
+// client has had no part of an answer (early commit sends only keepalives),
+// and the bytes are still held. Not when the client is gone, not after a slow
+// failure, not once half the time allowed for the headers has passed, and not
+// for images, as in mayResend.
+func (s *server) mayRetryGateway(ctx context.Context, ri *reqInfo, took, waited time.Duration) bool {
 	limit := s.headerLimit(ri)
-	return ctx.Err() == nil && ri.ep != epImages && (limit <= 0 || waited < limit/2)
+	return ctx.Err() == nil && ri.ep != epImages && took < gatewayRetryFast && (limit <= 0 || waited < limit/2)
+}
+
+// gatewayPause is how long to wait before retrying a gatewayFailure:
+// upstream's Retry-After up to 2 s, else 300-600 ms.
+func gatewayPause(h http.Header) time.Duration {
+	const most = 2 * time.Second
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return min(time.Duration(n)*time.Second, most)
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			return min(max(time.Until(t), 0), most)
+		}
+	}
+	return 300*time.Millisecond + rand.N(300*time.Millisecond)
+}
+
+// sleepCtx waits d; false if ctx ended first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// gatewayError is a gatewayFailure of a request comet made itself
+// (sendSide): its status, and fixed words for the client.
+type gatewayError struct {
+	status int
+	text   string
+	err    *statusError
+}
+
+func (e *gatewayError) Error() string      { return e.err.Error() }
+func (e *gatewayError) Unwrap() error      { return e.err }
+func (e *gatewayError) publicText() string { return e.text }
+
+// sideStatus is the status to answer for err from sendSide: a
+// gatewayFailure keeps its own, anything else is 502.
+func sideStatus(err error) int {
+	var ge *gatewayError
+	if errors.As(err, &ge) {
+		return ge.status
+	}
+	return 502
 }
 
 // noteGatewayRetry counts and logs a request sent again after a gatewayFailure.

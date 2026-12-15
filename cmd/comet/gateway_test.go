@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func TestGatewayFailureCleanError(t *testing.T) {
 		{"gemini 504", "/v1beta/models/chat-m:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, map[string]string{"x-goog-api-key": "gho_aaa"}, 504, unicornPage,
 			[]string{`{"error":{"code":504,"message":"GitHub Copilot gateway timeout (HTTP 504 from Copilot's frontend), retried once","status":"DEADLINE_EXCEEDED"}}`}},
 		{"gemini 503", "/v1beta/models/chat-m:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, map[string]string{"x-goog-api-key": "gho_aaa"}, 503, "Upstream service temporarily unavailable",
-			[]string{`"message":"GitHub Copilot service unavailable (HTTP 503), retried once","status":"UNAVAILABLE"`}},
+			[]string{`"message":"GitHub Copilot service unavailable (HTTP 503 from Copilot's frontend), retried once","status":"UNAVAILABLE"`}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -120,19 +121,133 @@ func TestGatewayRetryLimits(t *testing.T) {
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
 	switch {
-	case !s.mayRetryGateway(ctx, chat, 29*time.Second):
+	case !s.mayRetryGateway(ctx, chat, time.Second, 29*time.Second):
 		t.Fatal("not retried in time")
-	case s.mayRetryGateway(ctx, chat, 31*time.Second):
+	case s.mayRetryGateway(ctx, chat, time.Second, 31*time.Second):
 		t.Fatal("retried past half the header time")
-	case s.mayRetryGateway(gone, chat, 0):
+	case s.mayRetryGateway(ctx, chat, 21*time.Second, 21*time.Second):
+		t.Fatal("a slow failure retried")
+	case s.mayRetryGateway(gone, chat, 0, 0):
 		t.Fatal("retried for a client that is gone")
-	case s.mayRetryGateway(ctx, &reqInfo{ep: epImages}, 0):
+	case s.mayRetryGateway(ctx, &reqInfo{ep: epImages}, 0, 0):
 		t.Fatal("image request retried")
 	}
-	if gatewayFailure(503, []byte(` {"error":"x"} `)) || !gatewayFailure(502, nil) || !gatewayFailure(504, []byte("{oops")) || gatewayFailure(500, []byte(unicornPage)) {
+	for _, b := range []string{` {"error":"x"} `, "\uFEFF{\"error\":\"x\"}", `[{"error":{"code":503}}]`} {
+		if gatewayFailure(503, []byte(b)) {
+			t.Fatalf("gatewayFailure(%q)", b)
+		}
+	}
+	if !gatewayFailure(502, nil) || !gatewayFailure(504, []byte("{oops")) || gatewayFailure(500, []byte(unicornPage)) {
 		t.Fatal("gatewayFailure")
 	}
-	if got := gatewayText(503, false); got != "GitHub Copilot service unavailable (HTTP 503)" {
+	if got := gatewayText(503, false); got != "GitHub Copilot service unavailable (HTTP 503 from Copilot's frontend)" {
 		t.Fatal(got)
 	}
+}
+
+func TestGatewayPause(t *testing.T) {
+	ra := func(v string) http.Header { return http.Header{"Retry-After": {v}} }
+	for _, c := range []struct {
+		h    http.Header
+		want time.Duration
+	}{
+		{ra("1"), time.Second},
+		{ra("30"), 2 * time.Second},
+		{ra("0"), 0},
+		{ra(time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)), 0},
+	} {
+		if got := gatewayPause(c.h); got != c.want {
+			t.Errorf("%v: %v, want %v", c.h, got, c.want)
+		}
+	}
+	for range 20 {
+		if got := gatewayPause(nil); got < 300*time.Millisecond || got >= 600*time.Millisecond {
+			t.Fatalf("jitter %v", got)
+		}
+	}
+}
+
+// Upstream's Retry-After and request ids reach the client with the clean
+// error, and the request id is on the access line.
+func TestGatewayFailureHeaders(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	r := gatewayReply(504, unicornPage)
+	r.header["Retry-After"] = "0"
+	r.header["X-Github-Request-Id"] = "ABCD:1234"
+	r.header["X-Request-Id"] = "req-9"
+	h.f.push("gho_aaa", r, r)
+	resp, out := h.do(t, "/chat/completions", `{"model":"chat-m","messages":[]}`, nil)
+	if resp.StatusCode != 504 || strings.Contains(out, "<") {
+		t.Fatalf("got %d %s", resp.StatusCode, out)
+	}
+	for k, v := range map[string]string{"Retry-After": "0", "X-Github-Request-Id": "ABCD:1234", "X-Request-Id": "req-9", "Content-Type": "application/json"} {
+		if got := resp.Header.Get(k); got != v {
+			t.Errorf("%s: %q, want %q", k, got, v)
+		}
+	}
+	eventually(t, "the access line", func() bool { return strings.Contains(h.logs.String(), "gh_req=ABCD:1234") })
+}
+
+// A client that leaves during the pause before the retry: no second request.
+func TestGatewayNoRetryForGoneClient(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, []string{"gho_aaa"}, nil)
+	r := gatewayReply(503, "Upstream service temporarily unavailable")
+	r.header["Retry-After"] = "2"
+	h.f.push("gho_aaa", r)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/chat/completions", strings.NewReader(`{"model":"chat-m","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer gho_aaa")
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatalf("answered %d", resp.StatusCode)
+	}
+	eventually(t, "the 499 access line", func() bool { return strings.Contains(h.logs.String(), "status=499") })
+	if n := len(h.f.requests("/chat/completions")); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}
+
+// The requests comet makes around a Gemini web search retry the same way.
+func TestGatewayFailureSearch(t *testing.T) {
+	t.Parallel()
+	page := gatewayReply(504, unicornPage)
+	answer := sse(`{"choices":[{"index":0,"delta":{"content":"Go 1.25"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	t.Run("follow-up fails twice", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
+		h.f.push("gho_aaa", searchCall("call_s1", "a"), reply{status: 200, body: bigSearchResp}, page, page)
+		resp, out := gdo(t, h, searchPath(false), searchBudgetBody, nil)
+		if resp.StatusCode != 504 || strings.Contains(out, "<") ||
+			!strings.Contains(out, "follow-up request after web search failed: GitHub Copilot gateway timeout (HTTP 504 from Copilot's frontend), retried once") ||
+			!strings.Contains(out, "DEADLINE_EXCEEDED") {
+			t.Fatalf("%d %.400s", resp.StatusCode, out)
+		}
+		if got := h.s.stats.attempts.snapshot()["gateway_retry"]; got != 1 {
+			t.Fatalf("gateway_retry %v", got)
+		}
+	})
+	t.Run("follow-up then success", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
+		h.f.push("gho_aaa", searchCall("call_s1", "a"), reply{status: 200, body: bigSearchResp}, page, answer)
+		resp, out := gdo(t, h, searchPath(false), searchBudgetBody, nil)
+		if resp.StatusCode != 200 || !strings.Contains(out, "Go 1.25") || len(h.f.requests("")) != 4 {
+			t.Fatalf("%d %d requests %.400s", resp.StatusCode, len(h.f.requests("")), out)
+		}
+	})
+	t.Run("search request then success", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t, []string{"gho_aaa"}, func(c *Config) { c.WebSearch = true })
+		h.f.push("gho_aaa", searchCall("call_s1", "a"), page, reply{status: 200, body: bigSearchResp}, answer)
+		resp, out := gdo(t, h, searchPath(false), searchBudgetBody, nil)
+		if resp.StatusCode != 200 || !strings.Contains(out, "Go 1.25") || len(h.f.requests("")) != 4 {
+			t.Fatalf("%d %d requests %.400s", resp.StatusCode, len(h.f.requests("")), out)
+		}
+		if got := h.s.stats.attempts.snapshot()["gateway_retry"]; got != 1 {
+			t.Fatalf("gateway_retry %v", got)
+		}
+	})
 }

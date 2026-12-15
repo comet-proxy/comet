@@ -10,12 +10,15 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 ### 修复
 
 - Copilot API 前面的 GitHub 前端出错时，Copilot 回 502、503 或 504，响应体是 GitHub 的
-  HTML 错误页或一行文字。现在 comet 会把这样的请求再发一次（计入
-  `comet_upstream_attempts_total{result="gateway_retry"}`），再失败就按入口协议的错误
-  格式回同样的状态码和一句固定说明（Gemini：504 为 `DEADLINE_EXCEEDED`，502、503 为
-  `UNAVAILABLE`），不再把整页 HTML 交给客户端。页面开头仍记在访问日志里。Copilot
-  自己的 JSON 错误原样转发，不重试。不重试的情况：图片请求、客户端已经断开、等响应头已经用掉
-  一半时限。Gemini 联网搜索之后的后续请求同样处理。
+  HTML 错误页或一行文字。现在 comet 会稍等片刻（有上游的 `Retry-After` 就按它等，最多
+  2 秒，否则 300-600 毫秒）把这样的请求再发一次（计入
+  `comet_upstream_attempts_total{result="gateway_retry"}`），再失败就回同样的状态码，
+  带上上游的 `Retry-After` 和请求 id，正文按入口协议的错误格式换成一句固定说明（Gemini：
+  504 为 `DEADLINE_EXCEEDED`，502、503 为 `UNAVAILABLE`），不再把整页 HTML 交给客户端。
+  页面开头仍记在访问日志里，GitHub 的请求 id 记为 `gh_req`。Copilot 自己的 JSON 错误
+  原样转发，不重试。不重试的情况：图片请求、客户端已经断开、这次失败用了 20 秒以上、等响应头
+  已经用掉一半时限。Gemini `googleSearch` 背后的联网搜索请求和之后的后续请求同样处理，
+  后续请求最终失败时回网关的状态码，不再是 502。
 
 ## [0.10.0] - 2026-12-14
 

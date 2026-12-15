@@ -131,11 +131,16 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 	if own {
 		defer bb.release()
 	}
-	reauthed, resent, gwRetried := false, false, false
-	var waited time.Duration
+	reauthed, force, resent, gwRetried := false, false, false, false
+	var waited, pause time.Duration
 	for {
+		if pause > 0 && !sleepCtx(ctx, pause) {
+			return nil, nil, ctx.Err()
+		}
+		pause = 0
 		sentAt := time.Now()
-		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, reauthed, waited)
+		resp, cancel, err := s.attempt(ctx, a, ri, bb, in, force, waited)
+		force = false
 		if err != nil {
 			if ctx.Err() == nil && !resent && s.mayResend(ri, err, waited+time.Since(sentAt)) {
 				resent, waited = true, waited+time.Since(sentAt)
@@ -151,17 +156,18 @@ func (s *server) sendSide(ctx context.Context, a *account, ri *reqInfo, bb *body
 		resp.Body.Close()
 		cancel()
 		if resp.StatusCode == 401 && !reauthed && a.reauth(s.gh) {
-			reauthed = true
+			reauthed, force = true, true
 			continue
 		}
 		se := &statusError{who: "Copilot", status: resp.StatusCode, body: clip(bytes.TrimSpace(b), 200)}
 		if gatewayFailure(resp.StatusCode, b) {
-			if !gwRetried && s.mayRetryGateway(ctx, ri, waited+time.Since(sentAt)) {
-				gwRetried, waited = true, waited+time.Since(sentAt)
+			took := time.Since(sentAt)
+			if p := gatewayPause(resp.Header); !gwRetried && s.mayRetryGateway(ctx, ri, took, waited+took+p) {
+				gwRetried, waited, pause = true, waited+took+p, p
 				s.noteGatewayRetry(ri, resp.StatusCode, waited)
 				continue
 			}
-			return nil, nil, &withPublic{gatewayText(resp.StatusCode, gwRetried), se}
+			return nil, nil, &gatewayError{resp.StatusCode, gatewayText(resp.StatusCode, gwRetried), se}
 		}
 		return nil, nil, se
 	}
@@ -432,7 +438,7 @@ func (s *server) serveAlphaSearch(w http.ResponseWriter, r *http.Request, ca *cl
 	res, err := s.webSearch(r.Context(), ca.a, prompt, size, sess)
 	if err != nil {
 		s.stats.searchErrors.Add(1)
-		fail(502, "web search failed: "+clientErrText(err))
+		fail(sideStatus(err), "web search failed: "+clientErrText(err))
 		le.err = "web search failed: " + err.Error() // the detail, which may name addresses
 		return
 	}
@@ -620,7 +626,7 @@ func (s *server) serveGeminiSearch(w http.ResponseWriter, r *http.Request, resp 
 		}
 		if ferr != nil {
 			le.err = ferr.Error()
-			f.fail(502, "follow-up request after web search failed: "+clientErrText(ferr))
+			f.fail(sideStatus(ferr), "follow-up request after web search failed: "+clientErrText(ferr))
 			if clientStream {
 				_ = st.write(f.out, true)
 			} else {
