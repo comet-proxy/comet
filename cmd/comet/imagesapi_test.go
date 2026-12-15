@@ -534,6 +534,12 @@ func TestMultipartModelMatchesMime(t *testing.T) {
 	for name, body := range map[string]string{
 		"junk after boundary": "--B\r\n" + pd + "x\r\n--B junk\r\n" + md + "m1\r\n--B--",
 		"delimiter in header": "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n--B\r\n" + md + "m1\r\n--B--",
+		// a bare-LF preamble line: "--B" after it is the first delimiter, so
+		// the next "--B" line is a header without a colon
+		"LF preamble":       "\n--B\r\n--B\r\n" + md + "\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n--B----B",
+		"LF preamble empty": "\n--B\r\n--B\r\n" + md + "\r\n\r\n\r\n\nfake\r\n\r\n\r\n--B--",
+		"LF preamble close": "x\n--B--\r\n--B\r\n" + md + "m1\r\n--B--",
+		"long preamble":     strings.Repeat("x", 5000) + "\r\n--B\r\n" + md + "m1\r\n--B--",
 	} {
 		if m, ok := goModel([]byte(body), "B"); ok && m != "" {
 			t.Fatalf("%s: mime/multipart reads %q", name, m)

@@ -7,6 +7,11 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+### 修复
+
+- `/v1/images/edits`：前导部分以单独 LF 结尾的畸形 multipart 请求体，可能被读出一个 mime/multipart
+  读不到的 `model` 字段；现在这类请求体不读出模型，与 mime/multipart 一致。
+
 ## [0.11.0] - 2026-12-15
 
 不需要改任何配置。断流续写默认关闭，设 `COMET_STREAM_CONTINUE=1` 才打开；网关错误重试始终生效。

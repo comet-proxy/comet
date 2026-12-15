@@ -7,6 +7,12 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `/v1/images/edits`: a malformed multipart body whose preamble ends in a bare-LF
+  line could have its `model` field read where mime/multipart reads none; such a
+  body now has no model, as mime/multipart sees it.
+
 ## [0.11.0] - 2026-12-15
 
 No configuration changes are needed. Stream continuation is off until you set `COMET_STREAM_CONTINUE=1`; the gateway-error retry is always on.

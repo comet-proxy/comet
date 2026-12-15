@@ -105,6 +105,8 @@ const (
 	mpMaxHeader = 8 << 10 // a part's header block
 	mpMaxModel  = 256     // the model field's value
 	mpMaxPad    = 256     // transport padding after a delimiter
+	// the preamble: a line as long as mime/multipart's 4 KB buffer fails it
+	mpMaxPreamble = 4<<10 - 1
 )
 
 var (
@@ -129,12 +131,23 @@ func multipartModel(body []byte, boundary string) string {
 			return ""
 		}
 	}
-	if i < 0 {
-		_, n, c, ok := mpDelim(body, delim, 0)
-		if !ok {
+	// the preamble: mime/multipart reads it line by line (lines end at LF), so
+	// the first delimiter is any line that starts "--boundary", after a bare
+	// LF too. A line past its buffer fails it: a long preamble is not read.
+	pre := body[:min(len(body), mpMaxPreamble+len(delim)-2)] // a match starts in the first mpMaxPreamble bytes
+	for from := 0; i < 0; {
+		// bodyscan: bounded: the preamble, resuming after each hit
+		j := bytes.Index(pre[from:], delim[1:])
+		if j < 0 {
 			return ""
 		}
-		i, closed = n, c
+		switch n, c, k := mpDelimLine(body, from+j+len(delim)-1); k {
+		case mpIsDelim:
+			i, closed = n, c
+		case mpBad:
+			return ""
+		}
+		from += j + 1
 	}
 	for range mpMaxParts {
 		if closed {
