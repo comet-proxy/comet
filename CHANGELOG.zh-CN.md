@@ -7,6 +7,15 @@ comet 的主要变更都记在这里，新版本在前。格式参照
 
 ## [Unreleased]
 
+### 新增
+
+- `COMET_STREAM_CONTINUE`（默认关）：Copilot 在已经发出正文之后掐断 Gemini 流时（约 10.5 分钟处的
+  `RST_STREAM`，或连接断开），comet 让模型从已发出的正文接着写，接进同一条流，按一次没断的请求计费。
+  已经发出完整函数调用之后断了的流按正常结束的一轮收尾。对 `COMET_STREAM_CONTINUE_MODELS` 开启（默认是
+  实测过的 Gemini 模型），请求体不超过 `COMET_STREAM_CONTINUE_MAX_BODY`（2 MiB），合计不超过
+  `COMET_STREAM_CONTINUE_BUDGET`；访问日志的 `cont=`、`/stats` 的 `stream_continue`、`/metrics` 的
+  `comet_stream_continue_total`。见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#流续写)。
+
 ### 修复
 
 - Copilot API 前面的 GitHub 前端出错时，Copilot 回 502、503 或 504，响应体是 GitHub 的
@@ -18,7 +27,8 @@ comet 的主要变更都记在这里，新版本在前。格式参照
   页面开头仍记在访问日志里，GitHub 的请求 id 记为 `gh_req`。Copilot 自己的 JSON 错误
   原样转发，不重试。不重试的情况：图片请求、客户端已经断开、这次失败用了 20 秒以上、等响应头
   已经用掉一半时限。Gemini `googleSearch` 背后的联网搜索请求和之后的后续请求同样处理，
-  后续请求最终失败时回网关的状态码，不再是 502。
+  后续请求最终失败时回网关的状态码，不再是 502。`COMET_STREAM_CONTINUE` 的每个续写请求也是
+  这样，之后才轮到续写自己的等待和下一次尝试。
 
 ## [0.10.0] - 2026-12-14
 

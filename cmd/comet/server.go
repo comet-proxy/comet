@@ -12,8 +12,9 @@ import (
 
 type server struct {
 	cfg      *Config
-	capture  *capturer   // nil unless COMET_CAPTURE_DIR is set
-	draining atomic.Bool // SIGTERM received: answers carry Connection: close
+	capture  *capturer    // nil unless COMET_CAPTURE_DIR is set
+	draining atomic.Bool  // SIGTERM received: answers carry Connection: close
+	contHeld atomic.Int64 // request body bytes held for stream continuation (gemini_cont.go)
 	clients  clientAccounts
 	gh       *githubClient
 	client   *clientIdent // the Copilot CLI UA and API version; nil: cfg's

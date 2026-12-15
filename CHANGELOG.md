@@ -7,6 +7,19 @@ All notable changes to comet are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `COMET_STREAM_CONTINUE` (default off): when Copilot cuts a Gemini stream after
+  text went out (an `RST_STREAM` about 10.5 minutes in, or a lost connection),
+  comet asks the model to continue from the text already sent and splices the rest
+  into the same stream, billed as one uninterrupted request. A stream cut after
+  complete function calls ends as a completed turn. On for
+  `COMET_STREAM_CONTINUE_MODELS` (by default the Gemini models it was verified
+  on), bodies up to `COMET_STREAM_CONTINUE_MAX_BODY` (2 MiB) and
+  `COMET_STREAM_CONTINUE_BUDGET` held in all; `cont=` on the access line, `stream_continue` in `/stats`,
+  `comet_stream_continue_total` in `/metrics`. See
+  [docs/configuration.md](docs/configuration.md#stream-continuation).
+
 ### Fixed
 
 - When GitHub's frontend in front of the Copilot API fails, Copilot answers
@@ -23,7 +36,9 @@ All notable changes to comet are listed here, newest first. The format follows
   failure that took 20 s or more, and a request that has used half its time for
   response headers. The web search behind Gemini's `googleSearch` and the
   follow-up requests after it do the same, and a follow-up that still fails
-  keeps the gateway's status instead of 502.
+  keeps the gateway's status instead of 502. So does each
+  `COMET_STREAM_CONTINUE` continuation request, before the continuation's own
+  pause and next try.
 
 ## [0.10.0] - 2026-12-14
 
